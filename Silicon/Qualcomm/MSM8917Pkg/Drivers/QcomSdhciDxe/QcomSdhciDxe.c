@@ -452,7 +452,7 @@ QcomSdhciPassThru (
   } else {
     switch (Packet->SdMmcCmdBlk->ResponseType) {
       case SdMmcResponseTypeR2:
-        CmdReg |= SDHCI_CMD_RESP_136;
+        CmdReg |= SDHCI_CMD_RESP_136 | SDHCI_CMD_CRC_CHK_EN;
         break;
       case SdMmcResponseTypeR3:
       case SdMmcResponseTypeR4:
@@ -1570,17 +1570,26 @@ QcomSdhciIdentifySd (
     return EFI_TIMEOUT;
   }
 
+  DEBUG ((EFI_D_ERROR, "QcomSdhci: SD ACMD41 OK ocr=0x%08x\n", Ocr));
+  MicroSecondDelay (2000);
+
   // CMD2: ALL_SEND_CID -> puts SD card into IDENT state for SdDxe CMD3
-  ZeroMem (&CmdBlk, sizeof (CmdBlk));
-  ZeroMem (&StsBlk, sizeof (StsBlk));
-  ZeroMem (&Packet, sizeof (Packet));
-  CmdBlk.CommandIndex    = 2;
-  CmdBlk.CommandArgument = 0;
-  CmdBlk.CommandType     = SdMmcCommandTypeBcr;
-  CmdBlk.ResponseType    = SdMmcResponseTypeR2;
-  Packet.SdMmcCmdBlk     = &CmdBlk;
-  Packet.SdMmcStatusBlk  = &StsBlk;
-  Status = QcomSdhciPassThru (&Private->PassThru, 0, &Packet, NULL);
+  for (UINTN Retry = 0; Retry < 3; Retry++) {
+    ZeroMem (&CmdBlk, sizeof (CmdBlk));
+    ZeroMem (&StsBlk, sizeof (StsBlk));
+    ZeroMem (&Packet, sizeof (Packet));
+    CmdBlk.CommandIndex    = 2;
+    CmdBlk.CommandArgument = 0;
+    CmdBlk.CommandType     = SdMmcCommandTypeBcr;
+    CmdBlk.ResponseType    = SdMmcResponseTypeR2;
+    Packet.SdMmcCmdBlk     = &CmdBlk;
+    Packet.SdMmcStatusBlk  = &StsBlk;
+    Status = QcomSdhciPassThru (&Private->PassThru, 0, &Packet, NULL);
+    if (!EFI_ERROR (Status)) {
+      break;
+    }
+    MicroSecondDelay (5000);
+  }
   if (EFI_ERROR (Status)) {
     DEBUG ((EFI_D_ERROR, "QcomSdhci: SD CMD2 fail (%r)\n", Status));
     return Status;
