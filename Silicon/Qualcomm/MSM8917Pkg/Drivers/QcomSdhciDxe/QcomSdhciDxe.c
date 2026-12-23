@@ -559,8 +559,7 @@ QcomSdhciPassThru (
       // CMD6: SD Switch Function -> High Speed (keep stable 19.2 MHz XO clock)
       MmioOr8 (HcBase + SDHCI_REG_HOST_CONTROL, SDHCI_HC_HS_EN);
     } else if (CmdIndex == 3) {
-      // Raise SD clock to 4.8 MHz (XO / 4) after RCA assignment for reliable PIO reads
-      SdhciMsmSetAppsClockXo (GCC_SDCC2_OFFSET, 0x00000007);
+      // Keep 400 kHz for now to verify CMD17 block reads work before raising clock
     }
     Private->LastWasAppCmd = (CmdIndex == 55);
   } else if (CmdIndex == 6) {
@@ -1701,6 +1700,76 @@ QcomSdhciInitSd2 (VOID)
   if (EFI_ERROR (Status)) {
     FreePool (SdPrivate);
     return;
+  }
+
+  // Self-test: CMD3 -> CMD7 -> CMD13 -> CMD17(0) at 400 kHz, then CMD7(0)
+  {
+    EFI_SD_MMC_COMMAND_BLOCK            CmdBlk;
+    EFI_SD_MMC_STATUS_BLOCK             StsBlk;
+    EFI_SD_MMC_PASS_THRU_COMMAND_PACKET Packet;
+    UINT8                               Buf[512];
+    UINT32                              Rca = 0;
+
+    ZeroMem (&CmdBlk, sizeof (CmdBlk));
+    ZeroMem (&StsBlk, sizeof (StsBlk));
+    ZeroMem (&Packet, sizeof (Packet));
+    CmdBlk.CommandIndex    = 3;
+    CmdBlk.CommandType     = SdMmcCommandTypeBcr;
+    CmdBlk.ResponseType    = SdMmcResponseTypeR6;
+    Packet.SdMmcCmdBlk     = &CmdBlk;
+    Packet.SdMmcStatusBlk  = &StsBlk;
+    if (!EFI_ERROR (QcomSdhciPassThru (&SdPrivate->PassThru, 0, &Packet, NULL))) {
+      Rca = StsBlk.Resp0 & 0xFFFF0000U;
+      ZeroMem (&CmdBlk, sizeof (CmdBlk));
+      ZeroMem (&StsBlk, sizeof (StsBlk));
+      ZeroMem (&Packet, sizeof (Packet));
+      CmdBlk.CommandIndex    = 7;
+      CmdBlk.CommandArgument = Rca;
+      CmdBlk.CommandType     = SdMmcCommandTypeAc;
+      CmdBlk.ResponseType    = SdMmcResponseTypeR1b;
+      Packet.SdMmcCmdBlk     = &CmdBlk;
+      Packet.SdMmcStatusBlk  = &StsBlk;
+      Status = QcomSdhciPassThru (&SdPrivate->PassThru, 0, &Packet, NULL);
+      DEBUG ((EFI_D_ERROR, "QcomSdhci: SD test CMD7(%x) %r Prs=0x%08x\n", Rca, Status, MmioRead32 (SdPrivate->HcBase + SDHCI_REG_PRESENT_STATE)));
+
+      ZeroMem (&CmdBlk, sizeof (CmdBlk));
+      ZeroMem (&StsBlk, sizeof (StsBlk));
+      ZeroMem (&Packet, sizeof (Packet));
+      CmdBlk.CommandIndex    = 13;
+      CmdBlk.CommandArgument = Rca;
+      CmdBlk.CommandType     = SdMmcCommandTypeAc;
+      CmdBlk.ResponseType    = SdMmcResponseTypeR1;
+      Packet.SdMmcCmdBlk     = &CmdBlk;
+      Packet.SdMmcStatusBlk  = &StsBlk;
+      Status = QcomSdhciPassThru (&SdPrivate->PassThru, 0, &Packet, NULL);
+      DEBUG ((EFI_D_ERROR, "QcomSdhci: SD test CMD13 %r sts=0x%08x\n", Status, StsBlk.Resp0));
+
+      ZeroMem (Buf, sizeof (Buf));
+      ZeroMem (&CmdBlk, sizeof (CmdBlk));
+      ZeroMem (&StsBlk, sizeof (StsBlk));
+      ZeroMem (&Packet, sizeof (Packet));
+      CmdBlk.CommandIndex    = 17;
+      CmdBlk.CommandArgument = 0;
+      CmdBlk.CommandType     = SdMmcCommandTypeAdtc;
+      CmdBlk.ResponseType    = SdMmcResponseTypeR1;
+      Packet.SdMmcCmdBlk     = &CmdBlk;
+      Packet.SdMmcStatusBlk  = &StsBlk;
+      Packet.InDataBuffer    = Buf;
+      Packet.InTransferLength = 512;
+      Status = QcomSdhciPassThru (&SdPrivate->PassThru, 0, &Packet, NULL);
+      DEBUG ((EFI_D_ERROR, "QcomSdhci: SD test CMD17(0) %r sig=%02x%02x\n", Status, Buf[510], Buf[511]));
+
+      // Deselect back to STBY for SdDxe
+      ZeroMem (&CmdBlk, sizeof (CmdBlk));
+      ZeroMem (&StsBlk, sizeof (StsBlk));
+      ZeroMem (&Packet, sizeof (Packet));
+      CmdBlk.CommandIndex    = 7;
+      CmdBlk.CommandArgument = 0;
+      CmdBlk.CommandType     = SdMmcCommandTypeBc;
+      Packet.SdMmcCmdBlk     = &CmdBlk;
+      Packet.SdMmcStatusBlk  = &StsBlk;
+      QcomSdhciPassThru (&SdPrivate->PassThru, 0, &Packet, NULL);
+    }
   }
 
   Status = gBS->InstallMultipleProtocolInterfaces (
