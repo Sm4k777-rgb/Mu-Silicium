@@ -452,7 +452,7 @@ QcomSdhciPassThru (
   } else {
     switch (Packet->SdMmcCmdBlk->ResponseType) {
       case SdMmcResponseTypeR2:
-        CmdReg |= SDHCI_CMD_RESP_136 | SDHCI_CMD_CRC_CHK_EN;
+        CmdReg |= SDHCI_CMD_RESP_136;
         break;
       case SdMmcResponseTypeR3:
       case SdMmcResponseTypeR4:
@@ -1629,8 +1629,8 @@ QcomSdhciInitSd2 (VOID)
   SpmiEnsureLdoOn ("L12", PM8937_L12_PPID);
   DEBUG ((EFI_D_ERROR, "QcomSdhci: SD2 LDOs ok\n"));
 
-  // Configure SDC2 TLMM pads (CLK=16mA no-pull, CMD/DATA=10mA pull-up) and CD GPIO 67
-  MmioWrite32 (TLMM_SDC2_HDRV_PULL_CTL, 0x00001FE4);
+  // Configure SDC2 TLMM pads (CLK/CMD/DATA=10mA, CLK no-pull, CMD/DATA pull-up) and CD GPIO 67
+  MmioWrite32 (TLMM_SDC2_HDRV_PULL_CTL, 0x00001F24);
   MmioWrite32 (TLMM_GPIO67_CFG, 0x00000003);
   DEBUG ((EFI_D_ERROR, "QcomSdhci: SD2 TLMM ok\n"));
 
