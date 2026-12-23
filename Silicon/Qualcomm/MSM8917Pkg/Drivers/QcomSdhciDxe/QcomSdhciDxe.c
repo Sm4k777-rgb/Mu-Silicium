@@ -553,9 +553,8 @@ QcomSdhciPassThru (
       // ACMD6: SET_BUS_WIDTH (4-bit)
       MmioOr8 (HcBase + SDHCI_REG_HOST_CONTROL, SDHCI_HC_4BIT_WIDTH);
     } else if (!Private->LastWasAppCmd && CmdIndex == 6 && (CmdArg & BIT31) != 0 && (CmdArg & 0xFU) == 1U) {
-      // CMD6: SD Switch Function -> High Speed (50 MHz)
+      // CMD6: SD Switch Function -> High Speed (keep stable 19.2 MHz XO clock)
       MmioOr8 (HcBase + SDHCI_REG_HOST_CONTROL, SDHCI_HC_HS_EN);
-      SdhciMsmSetAppsClockXo (GCC_SDCC2_OFFSET, 0x0000011F);
     } else if (CmdIndex == 3) {
       // Raise SD clock to 19.2 MHz (XO bypass) after RCA assignment
       SdhciMsmSetAppsClockXo (GCC_SDCC2_OFFSET, 0x00000000);
