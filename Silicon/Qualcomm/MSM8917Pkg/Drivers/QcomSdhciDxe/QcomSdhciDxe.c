@@ -478,9 +478,10 @@ QcomSdhciPassThru (
       Private->LastErrSts = MmioRead16 (HcBase + SDHCI_REG_ERR_INT_STATUS);
       DEBUG ((
         EFI_D_ERROR,
-        "QcomSdhci: SD=%d CMD%d Err=0x%04x Prs=0x%08x\n",
+        "QcomSdhci: SD=%d CMD%d Arg=0x%x Err=0x%04x Prs=0x%08x\n",
         Private->IsSd,
         CmdIndex,
+        CmdArg,
         Private->LastErrSts,
         MmioRead32 (HcBase + SDHCI_REG_PRESENT_STATE)
         ));
@@ -556,8 +557,8 @@ QcomSdhciPassThru (
       // CMD6: SD Switch Function -> High Speed (keep stable 19.2 MHz XO clock)
       MmioOr8 (HcBase + SDHCI_REG_HOST_CONTROL, SDHCI_HC_HS_EN);
     } else if (CmdIndex == 3) {
-      // Raise SD clock to 19.2 MHz (XO bypass) after RCA assignment
-      SdhciMsmSetAppsClockXo (GCC_SDCC2_OFFSET, 0x00000000);
+      // Raise SD clock to 4.8 MHz (XO / 4) after RCA assignment for reliable PIO reads
+      SdhciMsmSetAppsClockXo (GCC_SDCC2_OFFSET, 0x00000007);
     }
     Private->LastWasAppCmd = (CmdIndex == 55);
   } else if (CmdIndex == 6) {
