@@ -81,6 +81,11 @@
 
 [Components]
   #
+  # ACPI Tables
+  #
+  santoniPkg/AcpiTables/AcpiTables.inf
+
+  #
   # Input
   #
   SiliciumPkg/Drivers/KeypadDxe/KeypadDxe.inf
