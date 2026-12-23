@@ -487,6 +487,16 @@ QcomSdhciPassThru (
         PrsBefore,
         MmioRead32 (HcBase + SDHCI_REG_PRESENT_STATE)
         ));
+      if (Private->IsSd && (CmdIndex == 17 || CmdIndex == 18)) {
+        DEBUG ((
+          EFI_D_ERROR,
+          "QcomSdhci: SD2 Clk=0x%04x Pwr=0x%02x Hc=0x%02x Cbcr=0x%x\n",
+          MmioRead16 (HcBase + SDHCI_REG_CLOCK_CONTROL),
+          MmioRead8 (HcBase + SDHCI_REG_POWER_CONTROL),
+          MmioRead8 (HcBase + SDHCI_REG_HOST_CONTROL),
+          MmioRead32 (GCC_SDCC_APPS_CBCR (GCC_SDCC2_OFFSET))
+          ));
+      }
       MmioWrite16 (HcBase + SDHCI_REG_ERR_INT_STATUS, 0xFFFF);
       MmioWrite16 (HcBase + SDHCI_REG_INT_STATUS, 0xFFFF);
       SdhciResetCmdDat (HcBase);
@@ -552,6 +562,16 @@ QcomSdhciPassThru (
   }
 
   if (Private->IsSd) {
+    if (CmdIndex == 3 || CmdIndex == 7 || CmdIndex == 13) {
+      DEBUG ((
+        EFI_D_ERROR,
+        "QcomSdhci: SD2 CMD%d Arg=0x%x R0=0x%x Prs=0x%08x\n",
+        CmdIndex,
+        CmdArg,
+        Packet->SdMmcStatusBlk->Resp0,
+        MmioRead32 (HcBase + SDHCI_REG_PRESENT_STATE)
+        ));
+    }
     if (Private->LastWasAppCmd && CmdIndex == 6 && (CmdArg & 0x3U) == 2U) {
       // ACMD6: SET_BUS_WIDTH (4-bit)
       MmioOr8 (HcBase + SDHCI_REG_HOST_CONTROL, SDHCI_HC_4BIT_WIDTH);
