@@ -31,7 +31,7 @@
 #define PM8937_L8_PPID              0x147
 #define PM8937_L10_PPID             0x149
 #define TLMM_SDC1_HDRV_PULL_CTL     0x0110A000
-#define TLMM_SDC2_HDRV_PULL_CTL     0x0110B000
+#define TLMM_SDC2_HDRV_PULL_CTL     0x01109000
 #define TLMM_GPIO67_CFG             0x01043000
 
 //
