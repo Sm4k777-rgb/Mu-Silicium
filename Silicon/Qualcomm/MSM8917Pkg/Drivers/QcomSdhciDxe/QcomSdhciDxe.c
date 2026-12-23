@@ -1488,8 +1488,11 @@ QcomSdhciInitSd2 (VOID)
 
   Status = LocateMemoryRegionByName ("SDHCI2", &Sdhci2Region);
   if (EFI_ERROR (Status) || Sdhci2Region.Address == 0) {
+    DEBUG ((EFI_D_ERROR, "QcomSdhci: SDHCI2 not in MemoryMap\n"));
     return;
   }
+
+  DEBUG ((EFI_D_ERROR, "QcomSdhci: SD2 start Base=0x%lx\n", (UINT64)Sdhci2Region.Address));
 
   SdPrivate = AllocateZeroPool (sizeof (QCOM_SDHCI_PRIVATE));
   if (SdPrivate == NULL) {
@@ -1510,13 +1513,16 @@ QcomSdhciInitSd2 (VOID)
   // Enable PM8937 L11 (2.95V VDD) and L12 (2.95V VDD-IO) for MicroSD
   RpmSmdEnableLdo (11, 2950000);
   RpmSmdEnableLdo (12, 2950000);
+  DEBUG ((EFI_D_ERROR, "QcomSdhci: SD2 LDOs ok\n"));
 
   // Configure SDC2 TLMM pads and CD GPIO 67 (input, pull-up)
   MmioWrite32 (TLMM_SDC2_HDRV_PULL_CTL, 0x00016DB6);
   MmioWrite32 (TLMM_GPIO67_CFG, 0x00000003);
+  DEBUG ((EFI_D_ERROR, "QcomSdhci: SD2 TLMM ok\n"));
 
   // Enable GCC SDCC2 AHB + APPS clocks at 400 kHz
   SdhciMsmEnableClocks (GCC_SDCC2_OFFSET);
+  DEBUG ((EFI_D_ERROR, "QcomSdhci: SD2 clks ok\n"));
 
   // 1. Reset Qualcomm SDCC2 Core
   MmioOr32 (SdPrivate->CoreBase + MCI_POWER, MCI_POWER_SW_RST);
@@ -1574,7 +1580,7 @@ QcomSdhciInitSd2 (VOID)
     DEBUG ((EFI_D_ERROR, "QcomSdhci: SD2 install failed: %r\n", Status));
     FreePool (SdPrivate);
   } else {
-    DEBUG ((EFI_D_WARN, "QcomSdhci: SDHCI2 ready for SdDxe\n"));
+    DEBUG ((EFI_D_ERROR, "QcomSdhci: SDHCI2 ready for SdDxe\n"));
   }
 }
 
