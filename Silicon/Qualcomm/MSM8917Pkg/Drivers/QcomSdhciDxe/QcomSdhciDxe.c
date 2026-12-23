@@ -474,6 +474,14 @@ QcomSdhciPassThru (
     UINT16 IntSts = MmioRead16 (HcBase + SDHCI_REG_INT_STATUS);
     if (IntSts & SDHCI_INT_ERROR) {
       Private->LastErrSts = MmioRead16 (HcBase + SDHCI_REG_ERR_INT_STATUS);
+      DEBUG ((
+        EFI_D_ERROR,
+        "QcomSdhci: SD=%d CMD%d Err=0x%04x Prs=0x%08x\n",
+        Private->IsSd,
+        CmdIndex,
+        Private->LastErrSts,
+        MmioRead32 (HcBase + SDHCI_REG_PRESENT_STATE)
+        ));
       MmioWrite16 (HcBase + SDHCI_REG_ERR_INT_STATUS, 0xFFFF);
       MmioWrite16 (HcBase + SDHCI_REG_INT_STATUS, 0xFFFF);
       SdhciResetCmdDat (HcBase);
