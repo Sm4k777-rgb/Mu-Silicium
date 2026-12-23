@@ -30,6 +30,8 @@
 #define PM8937_L5_PPID              0x144
 #define PM8937_L8_PPID              0x147
 #define PM8937_L10_PPID             0x149
+#define PM8937_L11_PPID             0x14A
+#define PM8937_L12_PPID             0x14B
 #define TLMM_SDC1_HDRV_PULL_CTL     0x0110A000
 #define TLMM_SDC2_HDRV_PULL_CTL     0x01109000
 #define TLMM_GPIO67_CFG             0x01043000
@@ -1521,6 +1523,8 @@ QcomSdhciInitSd2 (VOID)
   // Enable PM8937 L11 (2.95V VDD) and L12 (2.95V VDD-IO) for MicroSD
   RpmSmdEnableLdo (11, 2950000);
   RpmSmdEnableLdo (12, 2950000);
+  SpmiEnsureLdoOn ("L11", PM8937_L11_PPID);
+  SpmiEnsureLdoOn ("L12", PM8937_L12_PPID);
   DEBUG ((EFI_D_ERROR, "QcomSdhci: SD2 LDOs ok\n"));
 
   // Configure SDC2 TLMM pads and CD GPIO 67 (input, pull-up)
@@ -1588,7 +1592,7 @@ QcomSdhciInitSd2 (VOID)
     DEBUG ((EFI_D_ERROR, "QcomSdhci: SD2 install failed: %r\n", Status));
     FreePool (SdPrivate);
   } else {
-    DEBUG ((EFI_D_ERROR, "QcomSdhci: SDHCI2 ready for SdDxe\n"));
+    DEBUG ((EFI_D_ERROR, "QcomSdhci: SDHCI2 ready Prs=0x%08x\n", MmioRead32 (SdPrivate->HcBase + SDHCI_REG_PRESENT_STATE)));
   }
 }
 
