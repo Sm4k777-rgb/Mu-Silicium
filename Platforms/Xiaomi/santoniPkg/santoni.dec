@@ -1,0 +1,5 @@
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = santoniPkg
+  PACKAGE_GUID                   = 9C4D1E2A-7B3F-4A88-9F10-2E6C5D8A1B34
+  PACKAGE_VERSION                = 0.1

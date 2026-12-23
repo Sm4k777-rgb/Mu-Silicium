@@ -31,18 +31,22 @@
 #define PM8937_L8_PPID              0x147
 #define PM8937_L10_PPID             0x149
 #define TLMM_SDC1_HDRV_PULL_CTL     0x0110A000
+#define TLMM_SDC2_HDRV_PULL_CTL     0x0110B000
+#define TLMM_GPIO67_CFG             0x01043000
 
 //
-// MSM8917 GCC SDCC1 Clock Registers (GCC_BASE = 0x01800000)
+// MSM8917/MSM8940 GCC SDCC1 & SDCC2 Clock Registers (GCC_BASE = 0x01800000)
 //
 #define GCC_BASE                    0x01800000
-#define GCC_SDCC1_APPS_CMD_RCGR     (GCC_BASE + 0x42004)
-#define GCC_SDCC1_APPS_CFG_RCGR     (GCC_BASE + 0x42008)
-#define GCC_SDCC1_APPS_M            (GCC_BASE + 0x4200C)
-#define GCC_SDCC1_APPS_N            (GCC_BASE + 0x42010)
-#define GCC_SDCC1_APPS_D            (GCC_BASE + 0x42014)
-#define GCC_SDCC1_APPS_CBCR         (GCC_BASE + 0x42018)
-#define GCC_SDCC1_AHB_CBCR          (GCC_BASE + 0x4201C)
+#define GCC_SDCC1_OFFSET            0x42000
+#define GCC_SDCC2_OFFSET            0x43000
+#define GCC_SDCC_APPS_CMD_RCGR(Off) (GCC_BASE + (Off) + 0x04)
+#define GCC_SDCC_APPS_CFG_RCGR(Off) (GCC_BASE + (Off) + 0x08)
+#define GCC_SDCC_APPS_M(Off)        (GCC_BASE + (Off) + 0x0C)
+#define GCC_SDCC_APPS_N(Off)        (GCC_BASE + (Off) + 0x10)
+#define GCC_SDCC_APPS_D(Off)        (GCC_BASE + (Off) + 0x14)
+#define GCC_SDCC_APPS_CBCR(Off)     (GCC_BASE + (Off) + 0x18)
+#define GCC_SDCC_AHB_CBCR(Off)      (GCC_BASE + (Off) + 0x1C)
 
 //
 // Qualcomm SDCC Core Vendor Registers (core_mem = 0x07824000)
@@ -157,6 +161,8 @@ typedef struct {
   UINTN                         CoreBase;
   UINTN                         HcBase;
   UINT16                        LastErrSts;
+  BOOLEAN                       IsSd;
+  BOOLEAN                       LastWasAppCmd;
 } QCOM_SDHCI_PRIVATE;
 
 #define QCOM_SDHCI_FROM_THIS(a) CR (a, QCOM_SDHCI_PRIVATE, PassThru, QCOM_SDHCI_SIGNATURE)
@@ -188,6 +194,28 @@ STATIC QCOM_SDHCI_DEVICE_PATH mQcomSdhciDevicePath = {
   }
 };
 
+STATIC QCOM_SDHCI_DEVICE_PATH mQcomSdhci2DevicePath = {
+  {
+    {
+      HARDWARE_DEVICE_PATH,
+      HW_VENDOR_DP,
+      {
+        (UINT8)(sizeof (VENDOR_DEVICE_PATH)),
+        (UINT8)((sizeof (VENDOR_DEVICE_PATH)) >> 8)
+      }
+    },
+    { 0x8924A110, 0x7864, 0x4900, { 0x89, 0x17, 0x53, 0x41, 0x4E, 0x54, 0x00, 0x02 } }
+  },
+  {
+    END_DEVICE_PATH_TYPE,
+    END_ENTIRE_DEVICE_PATH_SUBTYPE,
+    {
+      sizeof (EFI_DEVICE_PATH_PROTOCOL),
+      0
+    }
+  }
+};
+
 STATIC EMMC_DEVICE_PATH mEmmcDevicePathTemplate = {
   {
     MESSAGING_DEVICE_PATH,
@@ -195,6 +223,18 @@ STATIC EMMC_DEVICE_PATH mEmmcDevicePathTemplate = {
     {
       (UINT8)(sizeof (EMMC_DEVICE_PATH)),
       (UINT8)((sizeof (EMMC_DEVICE_PATH)) >> 8)
+    }
+  },
+  0
+};
+
+STATIC SD_DEVICE_PATH mSdDevicePathTemplate = {
+  {
+    MESSAGING_DEVICE_PATH,
+    MSG_SD_DP,
+    {
+      (UINT8)(sizeof (SD_DEVICE_PATH)),
+      (UINT8)((sizeof (SD_DEVICE_PATH)) >> 8)
     }
   },
   0
@@ -297,6 +337,19 @@ SdhciTransferPio (
   return EFI_TIMEOUT;
 }
 
+STATIC
+VOID
+SdhciMsmSetAppsClockXo (
+  IN UINTN  GccOffset,
+  IN UINT32 CfgRcgr
+  );
+
+STATIC
+VOID
+SdhciMsmSetAppsClock400k (
+  IN UINTN GccOffset
+  );
+
 EFI_STATUS
 EFIAPI
 QcomSdhciPassThru (
@@ -345,6 +398,9 @@ QcomSdhciPassThru (
     UINT8 Hc = MmioRead8 (HcBase + SDHCI_REG_HOST_CONTROL);
     Hc &= ~(SDHCI_HC_4BIT_WIDTH | SDHCI_HC_8BIT_WIDTH | SDHCI_HC_HS_EN);
     MmioWrite8 (HcBase + SDHCI_REG_HOST_CONTROL, Hc);
+    if (Private->IsSd) {
+      SdhciMsmSetAppsClock400k (GCC_SDCC2_OFFSET);
+    }
   }
 
   Status = SdhciWaitInhibit (HcBase, HasData || (Packet->SdMmcCmdBlk->ResponseType == SdMmcResponseTypeR1b));
@@ -482,8 +538,21 @@ QcomSdhciPassThru (
     }
   }
 
-  // Track eMMC CMD6 to update host bus width & speed
-  if (CmdIndex == 6) {
+  if (Private->IsSd) {
+    if (Private->LastWasAppCmd && CmdIndex == 6 && (CmdArg & 0x3U) == 2U) {
+      // ACMD6: SET_BUS_WIDTH (4-bit)
+      MmioOr8 (HcBase + SDHCI_REG_HOST_CONTROL, SDHCI_HC_4BIT_WIDTH);
+    } else if (!Private->LastWasAppCmd && CmdIndex == 6 && (CmdArg & BIT31) != 0 && (CmdArg & 0xFU) == 1U) {
+      // CMD6: SD Switch Function -> High Speed (50 MHz)
+      MmioOr8 (HcBase + SDHCI_REG_HOST_CONTROL, SDHCI_HC_HS_EN);
+      SdhciMsmSetAppsClockXo (GCC_SDCC2_OFFSET, 0x0000011F);
+    } else if (CmdIndex == 3) {
+      // Raise SD clock to 19.2 MHz (XO bypass) after RCA assignment
+      SdhciMsmSetAppsClockXo (GCC_SDCC2_OFFSET, 0x00000000);
+    }
+    Private->LastWasAppCmd = (CmdIndex == 55);
+  } else if (CmdIndex == 6) {
+    // Track eMMC CMD6 to update host bus width & speed
     UINT8 Access = (CmdArg >> 24) & 0x3;
     UINT8 Index  = (CmdArg >> 16) & 0xFF;
     UINT8 Value  = (CmdArg >> 8)  & 0xFF;
@@ -538,18 +607,27 @@ QcomSdhciBuildDevicePath (
   IN OUT EFI_DEVICE_PATH_PROTOCOL     **DevicePath
   )
 {
-  EMMC_DEVICE_PATH *EmmcNode;
+  QCOM_SDHCI_PRIVATE *Private;
 
   if (This == NULL || DevicePath == NULL || Slot != 0) {
     return EFI_INVALID_PARAMETER;
   }
 
-  EmmcNode = AllocateCopyPool (sizeof (EMMC_DEVICE_PATH), &mEmmcDevicePathTemplate);
-  if (EmmcNode == NULL) {
-    return EFI_OUT_OF_RESOURCES;
+  Private = QCOM_SDHCI_FROM_THIS (This);
+  if (Private->IsSd) {
+    SD_DEVICE_PATH *SdNode = AllocateCopyPool (sizeof (SD_DEVICE_PATH), &mSdDevicePathTemplate);
+    if (SdNode == NULL) {
+      return EFI_OUT_OF_RESOURCES;
+    }
+    *DevicePath = (EFI_DEVICE_PATH_PROTOCOL *)SdNode;
+  } else {
+    EMMC_DEVICE_PATH *EmmcNode = AllocateCopyPool (sizeof (EMMC_DEVICE_PATH), &mEmmcDevicePathTemplate);
+    if (EmmcNode == NULL) {
+      return EFI_OUT_OF_RESOURCES;
+    }
+    *DevicePath = (EFI_DEVICE_PATH_PROTOCOL *)EmmcNode;
   }
 
-  *DevicePath = (EFI_DEVICE_PATH_PROTOCOL *)EmmcNode;
   return EFI_SUCCESS;
 }
 
@@ -561,14 +639,25 @@ QcomSdhciGetSlotNumber (
   OUT UINT8                         *Slot
   )
 {
+  QCOM_SDHCI_PRIVATE *Private;
+
   if (This == NULL || DevicePath == NULL || Slot == NULL) {
     return EFI_INVALID_PARAMETER;
   }
 
-  if (DevicePath->Type != MESSAGING_DEVICE_PATH ||
-      DevicePath->SubType != MSG_EMMC_DP ||
-      DevicePathNodeLength (DevicePath) != sizeof (EMMC_DEVICE_PATH)) {
-    return EFI_UNSUPPORTED;
+  Private = QCOM_SDHCI_FROM_THIS (This);
+  if (Private->IsSd) {
+    if (DevicePath->Type != MESSAGING_DEVICE_PATH ||
+        DevicePath->SubType != MSG_SD_DP ||
+        DevicePathNodeLength (DevicePath) != sizeof (SD_DEVICE_PATH)) {
+      return EFI_UNSUPPORTED;
+    }
+  } else {
+    if (DevicePath->Type != MESSAGING_DEVICE_PATH ||
+        DevicePath->SubType != MSG_EMMC_DP ||
+        DevicePathNodeLength (DevicePath) != sizeof (EMMC_DEVICE_PATH)) {
+      return EFI_UNSUPPORTED;
+    }
   }
 
   *Slot = 0;
@@ -704,17 +793,18 @@ QcomSdhciIdentifyEmmc (
 STATIC
 VOID
 SdhciMsmSetAppsClockXo (
+  IN UINTN  GccOffset,
   IN UINT32 CfgRcgr
   )
 {
   // Clear M/N/D for bypass/divider mode on XO (19.2 MHz, source 0)
-  MmioWrite32 (GCC_SDCC1_APPS_M, 0);
-  MmioWrite32 (GCC_SDCC1_APPS_N, 0);
-  MmioWrite32 (GCC_SDCC1_APPS_D, 0);
-  MmioWrite32 (GCC_SDCC1_APPS_CFG_RCGR, CfgRcgr);
-  MmioOr32 (GCC_SDCC1_APPS_CMD_RCGR, BIT0);
+  MmioWrite32 (GCC_SDCC_APPS_M (GccOffset), 0);
+  MmioWrite32 (GCC_SDCC_APPS_N (GccOffset), 0);
+  MmioWrite32 (GCC_SDCC_APPS_D (GccOffset), 0);
+  MmioWrite32 (GCC_SDCC_APPS_CFG_RCGR (GccOffset), CfgRcgr);
+  MmioOr32 (GCC_SDCC_APPS_CMD_RCGR (GccOffset), BIT0);
   for (UINTN i = 0; i < 10000; i++) {
-    if ((MmioRead32 (GCC_SDCC1_APPS_CMD_RCGR) & BIT0) == 0) {
+    if ((MmioRead32 (GCC_SDCC_APPS_CMD_RCGR (GccOffset)) & BIT0) == 0) {
       break;
     }
     MicroSecondDelay (1);
@@ -723,16 +813,18 @@ SdhciMsmSetAppsClockXo (
 
 STATIC
 VOID
-SdhciMsmSetAppsClock400k (VOID)
+SdhciMsmSetAppsClock400k (
+  IN UINTN GccOffset
+  )
 {
   // Official gcc-msm8916/8917 F(400000, P_XO, 12, 1, 4): 19.2 MHz / 12 * (1/4) = 400 kHz
-  MmioWrite32 (GCC_SDCC1_APPS_M, 0x00000001);
-  MmioWrite32 (GCC_SDCC1_APPS_N, 0x000000FC); // ~(4 - 1) & 0xFF
-  MmioWrite32 (GCC_SDCC1_APPS_D, 0x000000FB); // ~4 & 0xFF
-  MmioWrite32 (GCC_SDCC1_APPS_CFG_RCGR, (2 << 12) | 0x17);
-  MmioOr32 (GCC_SDCC1_APPS_CMD_RCGR, BIT0);
+  MmioWrite32 (GCC_SDCC_APPS_M (GccOffset), 0x00000001);
+  MmioWrite32 (GCC_SDCC_APPS_N (GccOffset), 0x000000FC); // ~(4 - 1) & 0xFF
+  MmioWrite32 (GCC_SDCC_APPS_D (GccOffset), 0x000000FB); // ~4 & 0xFF
+  MmioWrite32 (GCC_SDCC_APPS_CFG_RCGR (GccOffset), (2 << 12) | 0x17);
+  MmioOr32 (GCC_SDCC_APPS_CMD_RCGR (GccOffset), BIT0);
   for (UINTN i = 0; i < 10000; i++) {
-    if ((MmioRead32 (GCC_SDCC1_APPS_CMD_RCGR) & BIT0) == 0) {
+    if ((MmioRead32 (GCC_SDCC_APPS_CMD_RCGR (GccOffset)) & BIT0) == 0) {
       break;
     }
     MicroSecondDelay (1);
@@ -901,7 +993,10 @@ SmemGetGlobalItem (
 
 STATIC
 VOID
-RpmSmdEnableLdo10 (VOID)
+RpmSmdEnableLdo (
+  IN UINT32 ResourceId,
+  IN UINT32 MicroVolts
+  )
 {
   STATIC CONST UINT32 AllocTblIds[2]  = { 13, 266 };
   STATIC CONST UINT32 InfoBaseIds[2]  = { 14, 138 };
@@ -1024,14 +1119,14 @@ RpmSmdEnableLdo10 (VOID)
   Packet[4]  = 0U;
   Packet[5]  = 0x00716572U;  // service_type = "req\0"
   Packet[6]  = 44U;          // request_len = 20 + 24
-  Packet[7]  = 0x52495601U;  // msg_id
+  Packet[7]  = 0x52495600U | (ResourceId & 0xFFU);  // msg_id
   Packet[8]  = 0U;           // set = ACTIVE_SET
   Packet[9]  = 0x616F646CU;  // resource_type = "ldoa"
-  Packet[10] = 10U;          // resource_id = 10 (pm8937_l10)
+  Packet[10] = ResourceId;   // resource_id (pm8937_lX)
   Packet[11] = 24U;          // data_len = 2 KVPs (24 bytes)
   Packet[12] = 0x00007675U;  // KVP 1 key = "uv\0\0"
   Packet[13] = 4U;           // KVP 1 len = 4
-  Packet[14] = 2800000U;     // KVP 1 val = 2.80V (2800000 uV)
+  Packet[14] = MicroVolts;   // KVP 1 val in uV
   Packet[15] = 0x6E657773U;  // KVP 2 key = "swen"
   Packet[16] = 4U;           // KVP 2 len = 4
   Packet[17] = 1U;           // KVP 2 val = 1 (ENABLE)
@@ -1075,6 +1170,7 @@ RpmSmdEnableLdo10 (VOID)
 
   MicroSecondDelay (5000);
 }
+#ifndef QCOM_NO_BQ25601
 
 //
 // TI BQ25601 OTG 5V Boost via BLSP2_QUP1 (0x07AF5000, I2C slave 0x6B)
@@ -1312,14 +1408,17 @@ Bq25601EnableOtg5v (VOID)
     Qup2WriteReg (Base, BQ25601_I2C_ADDR, 0x01, (UINT8)(RegVal | 0x20U));
   }
 }
+#endif
 
 STATIC
 VOID
 SdhciMsmEnsureLdo8On (VOID)
 {
   SpmiEnsureLdoOn ("L8",  PM8937_L8_PPID);
-  RpmSmdEnableLdo10 ();
+  RpmSmdEnableLdo (10, 2800000);
+#ifndef QCOM_NO_BQ25601
   Bq25601EnableOtg5v ();
+#endif
 
   // Ensure SDC1 TLMM pads have active drive/pull (CLK=16mA no-pull, CMD/DATA=10mA pull-up)
   MmioWrite32 (TLMM_SDC1_HDRV_PULL_CTL, 0x00016DB6);
@@ -1327,24 +1426,26 @@ SdhciMsmEnsureLdo8On (VOID)
 
 STATIC
 VOID
-SdhciMsmEnableClocks (VOID)
+SdhciMsmEnableClocks (
+  IN UINTN GccOffset
+  )
 {
   // Enable AHB clock
-  MmioOr32 (GCC_SDCC1_AHB_CBCR, BIT0);
+  MmioOr32 (GCC_SDCC_AHB_CBCR (GccOffset), BIT0);
   for (UINTN i = 0; i < 10000; i++) {
-    if ((MmioRead32 (GCC_SDCC1_AHB_CBCR) & BIT31) == 0) {
+    if ((MmioRead32 (GCC_SDCC_AHB_CBCR (GccOffset)) & BIT31) == 0) {
       break;
     }
     MicroSecondDelay (1);
   }
 
-  // Configure APPS clock to 400 kHz (required for eMMC open-drain CMD1)
-  SdhciMsmSetAppsClock400k ();
+  // Configure APPS clock to 400 kHz (required for initial identification)
+  SdhciMsmSetAppsClock400k (GccOffset);
 
   // Enable APPS clock
-  MmioOr32 (GCC_SDCC1_APPS_CBCR, BIT0);
+  MmioOr32 (GCC_SDCC_APPS_CBCR (GccOffset), BIT0);
   for (UINTN i = 0; i < 10000; i++) {
-    if ((MmioRead32 (GCC_SDCC1_APPS_CBCR) & BIT31) == 0) {
+    if ((MmioRead32 (GCC_SDCC_APPS_CBCR (GccOffset)) & BIT31) == 0) {
       break;
     }
     MicroSecondDelay (1);
@@ -1374,6 +1475,106 @@ SdhciMsmAckPwrIrq (
       return;
     }
     MicroSecondDelay (10);
+  }
+}
+
+STATIC
+VOID
+QcomSdhciInitSd2 (VOID)
+{
+  EFI_STATUS                   Status;
+  EFI_MEMORY_REGION_DESCRIPTOR Sdhci2Region;
+  QCOM_SDHCI_PRIVATE          *SdPrivate;
+
+  Status = LocateMemoryRegionByName ("SDHCI2", &Sdhci2Region);
+  if (EFI_ERROR (Status) || Sdhci2Region.Address == 0) {
+    return;
+  }
+
+  SdPrivate = AllocateZeroPool (sizeof (QCOM_SDHCI_PRIVATE));
+  if (SdPrivate == NULL) {
+    return;
+  }
+
+  SdPrivate->Signature                = QCOM_SDHCI_SIGNATURE;
+  SdPrivate->CoreBase                 = (UINTN)Sdhci2Region.Address;
+  SdPrivate->HcBase                   = SdPrivate->CoreBase + 0x900;
+  SdPrivate->IsSd                     = TRUE;
+  SdPrivate->PassThru.IoAlign         = sizeof (UINT32);
+  SdPrivate->PassThru.PassThru        = QcomSdhciPassThru;
+  SdPrivate->PassThru.GetNextSlot     = QcomSdhciGetNextSlot;
+  SdPrivate->PassThru.BuildDevicePath = QcomSdhciBuildDevicePath;
+  SdPrivate->PassThru.GetSlotNumber   = QcomSdhciGetSlotNumber;
+  SdPrivate->PassThru.ResetDevice     = QcomSdhciResetDevice;
+
+  // Enable PM8937 L11 (2.95V VDD) and L12 (2.95V VDD-IO) for MicroSD
+  RpmSmdEnableLdo (11, 2950000);
+  RpmSmdEnableLdo (12, 2950000);
+
+  // Configure SDC2 TLMM pads and CD GPIO 67 (input, pull-up)
+  MmioWrite32 (TLMM_SDC2_HDRV_PULL_CTL, 0x00016DB6);
+  MmioWrite32 (TLMM_GPIO67_CFG, 0x00000003);
+
+  // Enable GCC SDCC2 AHB + APPS clocks at 400 kHz
+  SdhciMsmEnableClocks (GCC_SDCC2_OFFSET);
+
+  // 1. Reset Qualcomm SDCC2 Core
+  MmioOr32 (SdPrivate->CoreBase + MCI_POWER, MCI_POWER_SW_RST);
+  for (UINTN i = 0; i < 10000; i++) {
+    if ((MmioRead32 (SdPrivate->CoreBase + MCI_POWER) & MCI_POWER_SW_RST) == 0) {
+      break;
+    }
+    MicroSecondDelay (10);
+  }
+
+  // 2. Enable Qualcomm SDHCI Mode
+  MmioWrite32 (SdPrivate->CoreBase + MCI_HC_MODE, MCI_HC_MODE_EN | MCI_HC_FF_CLK_SW_RST_DIS);
+
+  // 3. SDHCI SW_RST_ALL
+  MmioWrite8 (SdPrivate->HcBase + SDHCI_REG_SOFTWARE_RESET, SDHCI_SW_RST_ALL);
+  for (UINTN i = 0; i < 10000; i++) {
+    if ((MmioRead8 (SdPrivate->HcBase + SDHCI_REG_SOFTWARE_RESET) & SDHCI_SW_RST_ALL) == 0) {
+      break;
+    }
+    MicroSecondDelay (10);
+  }
+  SdhciMsmAckPwrIrq (SdPrivate->CoreBase);
+
+  // 4. Configure VENDOR_SPEC (3.0V IO pad, no 1.8V switch) and 3.3V Bus Power
+  MmioWrite32 (SdPrivate->HcBase + SDHCI_REG_VENDOR_SPEC, CORE_VENDOR_SPEC_POR_VAL | SDHCI_VENDOR_IO_PAD_SW_EN);
+  MmioWrite8 (SdPrivate->HcBase + SDHCI_REG_POWER_CONTROL, 0x0F);
+  SdhciMsmAckPwrIrq (SdPrivate->CoreBase);
+  MicroSecondDelay (2000);
+
+  // 5. Enable Internal Clock & SD Clock
+  MmioWrite16 (SdPrivate->HcBase + SDHCI_REG_CLOCK_CONTROL, SDHCI_CC_INT_CLK_EN);
+  for (UINTN i = 0; i < 10000; i++) {
+    if (MmioRead16 (SdPrivate->HcBase + SDHCI_REG_CLOCK_CONTROL) & SDHCI_CC_INT_CLK_STABLE) {
+      break;
+    }
+    MicroSecondDelay (1);
+  }
+  MmioWrite16 (SdPrivate->HcBase + SDHCI_REG_CLOCK_CONTROL, SDHCI_CC_INT_CLK_EN | SDHCI_CC_SD_CLK_EN);
+
+  // 6. Enable status bits (polling mode: Signal Enable = 0)
+  MmioWrite16 (SdPrivate->HcBase + SDHCI_REG_INT_STATUS_EN, 0xFFFF);
+  MmioWrite16 (SdPrivate->HcBase + SDHCI_REG_ERR_INT_STATUS_EN, 0xFFFF);
+  MmioWrite16 (SdPrivate->HcBase + SDHCI_REG_INT_SIGNAL_EN, 0x0000);
+  MmioWrite8  (SdPrivate->HcBase + SDHCI_REG_TIMEOUT_CONTROL, 0x0E);
+
+  Status = gBS->InstallMultipleProtocolInterfaces (
+                  &SdPrivate->ControllerHandle,
+                  &gEfiDevicePathProtocolGuid,
+                  &mQcomSdhci2DevicePath,
+                  &gEfiSdMmcPassThruProtocolGuid,
+                  &SdPrivate->PassThru,
+                  NULL
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, "QcomSdhci: SD2 install failed: %r\n", Status));
+    FreePool (SdPrivate);
+  } else {
+    DEBUG ((EFI_D_WARN, "QcomSdhci: SDHCI2 ready for SdDxe\n"));
   }
 }
 
@@ -1413,7 +1614,7 @@ QcomSdhciEntryPoint (
   SdhciMsmEnsureLdo8On ();
 
   // Enable GCC SDCC1 AHB + APPS clocks (LK disables them in platform_uninit)
-  SdhciMsmEnableClocks ();
+  SdhciMsmEnableClocks (GCC_SDCC1_OFFSET);
 
   // 1. Reset Qualcomm SDCC Core (MCI_POWER_SW_RST)
   MmioOr32 (Private->CoreBase + MCI_POWER, MCI_POWER_SW_RST);
@@ -1491,7 +1692,7 @@ QcomSdhciEntryPoint (
   }
 
   // Raise APPS clock to 19.2 MHz (XO bypass) first, then switch eMMC to 8-bit High Speed (50 MHz)
-  SdhciMsmSetAppsClockXo (0x00000000);
+  SdhciMsmSetAppsClockXo (GCC_SDCC1_OFFSET, 0x00000000);
   {
     EFI_SD_MMC_COMMAND_BLOCK            CmdBlk;
     EFI_SD_MMC_STATUS_BLOCK             StsBlk;
@@ -1534,7 +1735,7 @@ QcomSdhciEntryPoint (
       Packet.SdMmcStatusBlk  = &StsBlk;
       if (!EFI_ERROR (QcomSdhciPassThru (&Private->PassThru, 0, &Packet, NULL))) {
         MmioOr8 (Private->HcBase + SDHCI_REG_HOST_CONTROL, BIT2); // High Speed enable
-        SdhciMsmSetAppsClockXo (0x0000011F);                      // GPLL0 / 16 = 50 MHz
+        SdhciMsmSetAppsClockXo (GCC_SDCC1_OFFSET, 0x0000011F);    // GPLL0 / 16 = 50 MHz
       }
 
       // CMD7: DESELECT_CARD (RCA=0) -> Standby state for EmmcDxe
@@ -1565,7 +1766,11 @@ QcomSdhciEntryPoint (
   if (EFI_ERROR (Status)) {
     DEBUG ((EFI_D_ERROR, "QcomSdhci: InstallMultipleProtocolInterfaces failed: %r\n", Status));
     FreePool (Private);
+    return Status;
   }
+
+  // Initialize MicroSD controller (SDC2) if present in memory map
+  QcomSdhciInitSd2 ();
 
   return Status;
 }
