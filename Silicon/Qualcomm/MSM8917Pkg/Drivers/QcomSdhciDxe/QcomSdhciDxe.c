@@ -412,6 +412,7 @@ QcomSdhciPassThru (
   }
 
   // Clear pending interrupts
+  UINT32 PrsBefore = MmioRead32 (HcBase + SDHCI_REG_PRESENT_STATE);
   MmioWrite16 (HcBase + SDHCI_REG_ERR_INT_STATUS, 0xFFFF);
   MmioWrite16 (HcBase + SDHCI_REG_INT_STATUS, 0xFFFF);
 
@@ -478,11 +479,12 @@ QcomSdhciPassThru (
       Private->LastErrSts = MmioRead16 (HcBase + SDHCI_REG_ERR_INT_STATUS);
       DEBUG ((
         EFI_D_ERROR,
-        "QcomSdhci: SD=%d CMD%d Arg=0x%x Err=0x%04x Prs=0x%08x\n",
+        "QcomSdhci: SD=%d CMD%d Arg=0x%x Err=0x%04x PrsB=0x%08x PrsA=0x%08x\n",
         Private->IsSd,
         CmdIndex,
         CmdArg,
         Private->LastErrSts,
+        PrsBefore,
         MmioRead32 (HcBase + SDHCI_REG_PRESENT_STATE)
         ));
       MmioWrite16 (HcBase + SDHCI_REG_ERR_INT_STATUS, 0xFFFF);
@@ -1669,8 +1671,8 @@ QcomSdhciInitSd2 (VOID)
   }
   SdhciMsmAckPwrIrq (SdPrivate->CoreBase);
 
-  // 4. Configure VENDOR_SPEC (3.0V IO pad, no 1.8V switch) and 3.3V Bus Power
-  MmioWrite32 (SdPrivate->HcBase + SDHCI_REG_VENDOR_SPEC, CORE_VENDOR_SPEC_POR_VAL | SDHCI_VENDOR_IO_PAD_SW_EN);
+  // 4. Configure VENDOR_SPEC (POR 0xA9C for 3.0V SD, no 1.8V IO pad override) and 3.3V Bus Power
+  MmioWrite32 (SdPrivate->HcBase + SDHCI_REG_VENDOR_SPEC, CORE_VENDOR_SPEC_POR_VAL);
   MmioWrite8 (SdPrivate->HcBase + SDHCI_REG_POWER_CONTROL, 0x0F);
   SdhciMsmAckPwrIrq (SdPrivate->CoreBase);
   MicroSecondDelay (2000);
