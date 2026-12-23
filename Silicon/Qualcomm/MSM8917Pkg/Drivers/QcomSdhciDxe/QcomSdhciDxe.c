@@ -1489,6 +1489,108 @@ SdhciMsmAckPwrIrq (
 }
 
 STATIC
+EFI_STATUS
+QcomSdhciIdentifySd (
+  IN QCOM_SDHCI_PRIVATE *Private
+  )
+{
+  EFI_SD_MMC_COMMAND_BLOCK            CmdBlk;
+  EFI_SD_MMC_STATUS_BLOCK             StsBlk;
+  EFI_SD_MMC_PASS_THRU_COMMAND_PACKET Packet;
+  EFI_STATUS                          Status;
+  UINT32                              Ocr = 0;
+
+  // CMD0: GO_IDLE_STATE
+  ZeroMem (&CmdBlk, sizeof (CmdBlk));
+  ZeroMem (&StsBlk, sizeof (StsBlk));
+  ZeroMem (&Packet, sizeof (Packet));
+  CmdBlk.CommandIndex    = 0;
+  CmdBlk.CommandArgument = 0;
+  CmdBlk.CommandType     = SdMmcCommandTypeBc;
+  Packet.SdMmcCmdBlk     = &CmdBlk;
+  Packet.SdMmcStatusBlk  = &StsBlk;
+  Status = QcomSdhciPassThru (&Private->PassThru, 0, &Packet, NULL);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, "QcomSdhci: SD CMD0 fail (%r)\n", Status));
+    return Status;
+  }
+  MicroSecondDelay (2000);
+
+  // CMD8: SEND_IF_COND (2.7-3.6V, check pattern 0xAA)
+  ZeroMem (&CmdBlk, sizeof (CmdBlk));
+  ZeroMem (&StsBlk, sizeof (StsBlk));
+  ZeroMem (&Packet, sizeof (Packet));
+  CmdBlk.CommandIndex    = 8;
+  CmdBlk.CommandArgument = 0x000001AA;
+  CmdBlk.CommandType     = SdMmcCommandTypeBcr;
+  CmdBlk.ResponseType    = SdMmcResponseTypeR7;
+  Packet.SdMmcCmdBlk     = &CmdBlk;
+  Packet.SdMmcStatusBlk  = &StsBlk;
+  Status = QcomSdhciPassThru (&Private->PassThru, 0, &Packet, NULL);
+  DEBUG ((EFI_D_ERROR, "QcomSdhci: SD CMD8 %r resp=0x%08x\n", Status, StsBlk.Resp0));
+
+  // CMD55 + ACMD41: SD_SEND_OP_COND (HCS=1, 2.7-3.6V, S18R=0)
+  for (UINTN Retry = 0; Retry < 200; Retry++) {
+    ZeroMem (&CmdBlk, sizeof (CmdBlk));
+    ZeroMem (&StsBlk, sizeof (StsBlk));
+    ZeroMem (&Packet, sizeof (Packet));
+    CmdBlk.CommandIndex    = 55;
+    CmdBlk.CommandArgument = 0;
+    CmdBlk.CommandType     = SdMmcCommandTypeAc;
+    CmdBlk.ResponseType    = SdMmcResponseTypeR1;
+    Packet.SdMmcCmdBlk     = &CmdBlk;
+    Packet.SdMmcStatusBlk  = &StsBlk;
+    Status = QcomSdhciPassThru (&Private->PassThru, 0, &Packet, NULL);
+    if (EFI_ERROR (Status)) {
+      MicroSecondDelay (10000);
+      continue;
+    }
+
+    ZeroMem (&CmdBlk, sizeof (CmdBlk));
+    ZeroMem (&StsBlk, sizeof (StsBlk));
+    ZeroMem (&Packet, sizeof (Packet));
+    CmdBlk.CommandIndex    = 41;
+    CmdBlk.CommandArgument = 0x40FF8000;
+    CmdBlk.CommandType     = SdMmcCommandTypeBcr;
+    CmdBlk.ResponseType    = SdMmcResponseTypeR3;
+    Packet.SdMmcCmdBlk     = &CmdBlk;
+    Packet.SdMmcStatusBlk  = &StsBlk;
+    Status = QcomSdhciPassThru (&Private->PassThru, 0, &Packet, NULL);
+    if (!EFI_ERROR (Status)) {
+      Ocr = StsBlk.Resp0;
+      if ((Ocr & BIT31) != 0) {
+        break;
+      }
+    }
+    MicroSecondDelay (10000);
+  }
+
+  if ((Ocr & BIT31) == 0) {
+    DEBUG ((EFI_D_ERROR, "QcomSdhci: SD ACMD41 timeout ocr=0x%08x\n", Ocr));
+    return EFI_TIMEOUT;
+  }
+
+  // CMD2: ALL_SEND_CID -> puts SD card into IDENT state for SdDxe CMD3
+  ZeroMem (&CmdBlk, sizeof (CmdBlk));
+  ZeroMem (&StsBlk, sizeof (StsBlk));
+  ZeroMem (&Packet, sizeof (Packet));
+  CmdBlk.CommandIndex    = 2;
+  CmdBlk.CommandArgument = 0;
+  CmdBlk.CommandType     = SdMmcCommandTypeBcr;
+  CmdBlk.ResponseType    = SdMmcResponseTypeR2;
+  Packet.SdMmcCmdBlk     = &CmdBlk;
+  Packet.SdMmcStatusBlk  = &StsBlk;
+  Status = QcomSdhciPassThru (&Private->PassThru, 0, &Packet, NULL);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, "QcomSdhci: SD CMD2 fail (%r)\n", Status));
+    return Status;
+  }
+
+  DEBUG ((EFI_D_ERROR, "QcomSdhci: SD identified ocr=0x%08x\n", Ocr));
+  return EFI_SUCCESS;
+}
+
+STATIC
 VOID
 QcomSdhciInitSd2 (VOID)
 {
@@ -1527,8 +1629,8 @@ QcomSdhciInitSd2 (VOID)
   SpmiEnsureLdoOn ("L12", PM8937_L12_PPID);
   DEBUG ((EFI_D_ERROR, "QcomSdhci: SD2 LDOs ok\n"));
 
-  // Configure SDC2 TLMM pads and CD GPIO 67 (input, pull-up)
-  MmioWrite32 (TLMM_SDC2_HDRV_PULL_CTL, 0x00016DB6);
+  // Configure SDC2 TLMM pads (CLK=16mA no-pull, CMD/DATA=10mA pull-up) and CD GPIO 67
+  MmioWrite32 (TLMM_SDC2_HDRV_PULL_CTL, 0x00001FE4);
   MmioWrite32 (TLMM_GPIO67_CFG, 0x00000003);
   DEBUG ((EFI_D_ERROR, "QcomSdhci: SD2 TLMM ok\n"));
 
@@ -1579,6 +1681,16 @@ QcomSdhciInitSd2 (VOID)
   MmioWrite16 (SdPrivate->HcBase + SDHCI_REG_ERR_INT_STATUS_EN, 0xFFFF);
   MmioWrite16 (SdPrivate->HcBase + SDHCI_REG_INT_SIGNAL_EN, 0x0000);
   MmioWrite8  (SdPrivate->HcBase + SDHCI_REG_TIMEOUT_CONTROL, 0x0E);
+
+  MicroSecondDelay (10000);
+  DEBUG ((EFI_D_ERROR, "QcomSdhci: SD2 Prs=0x%08x\n", MmioRead32 (SdPrivate->HcBase + SDHCI_REG_PRESENT_STATE)));
+
+  // Identify SD card (CMD0 -> CMD8 -> ACMD41 -> CMD2) so SdDxe CMD3 succeeds
+  Status = QcomSdhciIdentifySd (SdPrivate);
+  if (EFI_ERROR (Status)) {
+    FreePool (SdPrivate);
+    return;
+  }
 
   Status = gBS->InstallMultipleProtocolInterfaces (
                   &SdPrivate->ControllerHandle,
