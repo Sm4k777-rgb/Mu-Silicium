@@ -42,17 +42,17 @@ EFI_ACPI_6_6_MULTIPLE_APIC_DESCRIPTION_TABLE MadtTable = {
   },
 
   //
-  // GIC CPU Interfaces (8x Cortex-A53: Cluster 0 MPIDR 0x000-0x003 first per boot_cpuid_phys=0, Cluster 1 0x100-0x103)
+  // GIC CPU Interfaces (8x Cortex-A53: Cluster 1 MPIDR 0x100-0x103 first per DTB /cpus order, Cluster 0 0x000-0x003)
   //
   .GicC = {
-    [0] = MSM8940_GICC (0, 0x000, 23),
-    [1] = MSM8940_GICC (1, 0x001, 23),
-    [2] = MSM8940_GICC (2, 0x002, 23),
-    [3] = MSM8940_GICC (3, 0x003, 23),
-    [4] = MSM8940_GICC (4, 0x100, 23),
-    [5] = MSM8940_GICC (5, 0x101, 23),
-    [6] = MSM8940_GICC (6, 0x102, 23),
-    [7] = MSM8940_GICC (7, 0x103, 23)
+    [0] = MSM8940_GICC (0, 0x100, 23),
+    [1] = MSM8940_GICC (1, 0x101, 23),
+    [2] = MSM8940_GICC (2, 0x102, 23),
+    [3] = MSM8940_GICC (3, 0x103, 23),
+    [4] = MSM8940_GICC (4, 0x000, 23),
+    [5] = MSM8940_GICC (5, 0x001, 23),
+    [6] = MSM8940_GICC (6, 0x002, 23),
+    [7] = MSM8940_GICC (7, 0x003, 23)
   },
 
   //

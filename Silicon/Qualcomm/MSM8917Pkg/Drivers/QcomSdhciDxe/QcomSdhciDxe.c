@@ -1744,6 +1744,10 @@ QcomSdhciEntryPoint (
   EFI_STATUS                   Status;
   EFI_MEMORY_REGION_DESCRIPTOR Sdhci1Region;
   QCOM_SDHCI_PRIVATE          *Private;
+  UINT64                       Mpidr = 0;
+
+  __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (Mpidr));
+  DEBUG ((EFI_D_ERROR, "QcomSdhci: Boot CPU MPIDR=0x%lx\n", Mpidr));
 
   Status = LocateMemoryRegionByName ("SDHCI1", &Sdhci1Region);
   if (EFI_ERROR (Status) || Sdhci1Region.Address == 0) {
