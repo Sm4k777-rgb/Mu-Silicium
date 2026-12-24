@@ -57,6 +57,28 @@ KepParseAllocatedMemory (
   return FALSE;
 }
 
+STATIC UINTN mPostWinloadAllocCount = 0;
+
+EFI_STATUS
+EFIAPI
+KepPostWinloadAllocatePagesHook (
+  IN     EFI_ALLOCATE_TYPE     Type,
+  IN     EFI_MEMORY_TYPE       MemoryType,
+  IN     UINTN                 Pages,
+  IN OUT EFI_PHYSICAL_ADDRESS *Memory)
+{
+  EFI_STATUS Status = mOrigAllocatePages (Type, MemoryType, Pages, Memory);
+  mPostWinloadAllocCount++;
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, "[KEP] Alloc#%u FAIL %r T=%u M=%u P=%u A=0x%lx\n",
+            (UINT32)mPostWinloadAllocCount, Status, (UINT32)Type, (UINT32)MemoryType, (UINT32)Pages,
+            (UINT64)((Memory != NULL) ? *Memory : 0)));
+  } else if (mPostWinloadAllocCount == 1 || mPostWinloadAllocCount == 10 || mPostWinloadAllocCount == 50 || (mPostWinloadAllocCount % 100) == 0) {
+    DEBUG ((EFI_D_WARN, "[KEP] Alloc#%u ok\n", (UINT32)mPostWinloadAllocCount));
+  }
+  return Status;
+}
+
 EFI_STATUS
 EFIAPI
 KepAllocatePagesHook (
@@ -78,8 +100,8 @@ KepAllocatePagesHook (
     return EFI_SUCCESS;
   }
 
-  // Restore Original AllocatePages
-  gBS->AllocatePages = mOrigAllocatePages;
+  // Switch AllocatePages to lightweight post-winload diagnostic hook
+  gBS->AllocatePages = KepPostWinloadAllocatePagesHook;
 
   // Calculate new CRC32
   gBS->Hdr.CRC32 = 0;
@@ -117,12 +139,15 @@ KepExitBootServicesHook (
   UINT8      *ShellCode;
   UINTN       ShellCodeSize;
 
-  // Restore Original EBS
+  // Restore Original AllocatePages and EBS
+  gBS->AllocatePages    = mOrigAllocatePages;
   gBS->ExitBootServices = mOrigExitBootServices;
 
   // Calculate new CRC32
   gBS->Hdr.CRC32 = 0;
   gBS->CalculateCrc32 (gBS, sizeof (EFI_BOOT_SERVICES), &gBS->Hdr.CRC32);
+
+  DEBUG ((EFI_D_WARN, "[KEP] ExitBootServices (Allocs=%u)\n", (UINT32)mPostWinloadAllocCount));
 
   // Verify Winload Memory Range
   if (mWinloadBase == 0 || mWinloadEnd == 0) {
