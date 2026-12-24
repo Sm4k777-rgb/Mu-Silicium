@@ -40,6 +40,15 @@ SetWinloadProtection (IN BOOLEAN Enable)
   // Set Memory Length
   UINTN WinloadLength = ALIGN_VALUE ((mWinloadEnd - mWinloadBase), EFI_PAGE_SIZE);
 
+  // Allow ShellCode placed immediately before .text (in the PE header padding page) to be written and executed
+  if (mWinloadBase >= EFI_PAGE_SIZE) {
+    if (!Enable) {
+      mMemoryAttributeProtocol->ClearMemoryAttributes (mMemoryAttributeProtocol, mWinloadBase - EFI_PAGE_SIZE, EFI_PAGE_SIZE, EFI_MEMORY_RO | EFI_MEMORY_XP);
+    } else {
+      mMemoryAttributeProtocol->SetMemoryAttributes (mMemoryAttributeProtocol, mWinloadBase - EFI_PAGE_SIZE, EFI_PAGE_SIZE, EFI_MEMORY_RO);
+    }
+  }
+
   // Set / Clear Read-Only Memory Attribute
   return Enable ? mMemoryAttributeProtocol->SetMemoryAttributes   (mMemoryAttributeProtocol, mWinloadBase, WinloadLength, EFI_MEMORY_RO)
                 : mMemoryAttributeProtocol->ClearMemoryAttributes (mMemoryAttributeProtocol, mWinloadBase, WinloadLength, EFI_MEMORY_RO);
