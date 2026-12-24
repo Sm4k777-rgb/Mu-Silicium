@@ -23,7 +23,7 @@
 
 typedef struct {
   EFI_ACPI_6_6_MULTIPLE_APIC_DESCRIPTION_TABLE_HEADER MadtHeader;
-  EFI_ACPI_6_6_GIC_STRUCTURE                          GicC[8];
+  EFI_ACPI_6_6_GIC_STRUCTURE                          GicC[1];
   EFI_ACPI_6_6_GIC_DISTRIBUTOR_STRUCTURE              GicD;
 } EFI_ACPI_6_6_MULTIPLE_APIC_DESCRIPTION_TABLE;
 
@@ -42,17 +42,10 @@ EFI_ACPI_6_6_MULTIPLE_APIC_DESCRIPTION_TABLE MadtTable = {
   },
 
   //
-  // GIC CPU Interfaces (8x Cortex-A53: Cluster 1 MPIDR 0x100-0x103 first per DTB /cpus order, Cluster 0 0x000-0x003)
+  // Stage 1 bringup: single boot core (MPIDR 0x100 confirmed on hardware)
   //
   .GicC = {
-    [0] = MSM8940_GICC (0, 0x100, 23),
-    [1] = MSM8940_GICC (1, 0x101, 23),
-    [2] = MSM8940_GICC (2, 0x102, 23),
-    [3] = MSM8940_GICC (3, 0x103, 23),
-    [4] = MSM8940_GICC (4, 0x000, 23),
-    [5] = MSM8940_GICC (5, 0x001, 23),
-    [6] = MSM8940_GICC (6, 0x002, 23),
-    [7] = MSM8940_GICC (7, 0x003, 23)
+    [0] = MSM8940_GICC (0, 0x100, 23)
   },
 
   //
