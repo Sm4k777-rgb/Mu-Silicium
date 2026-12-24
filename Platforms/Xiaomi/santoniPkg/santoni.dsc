@@ -70,11 +70,6 @@
 
 [LibraryClasses]
   #
-  # Errata Patches (ACTLR_EL1 + PSCI_MEMPROTECT for Windows kernel bringup)
-  #
-  ErrataPatchesLib|QcomPkg/Library/ErrataPatchesLib/ErrataPatchesLib.inf
-
-  #
   # Memory Libraries
   #
   MemoryMapLib|santoniPkg/Library/MemoryMapLib/MemoryMapLib.inf
