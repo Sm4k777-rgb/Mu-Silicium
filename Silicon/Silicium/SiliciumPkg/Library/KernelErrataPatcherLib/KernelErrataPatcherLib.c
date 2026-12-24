@@ -20,9 +20,6 @@
 //
 STATIC EFI_ALLOCATE_PAGES     mOrigAllocatePages    = NULL;
 STATIC EFI_EXIT_BOOT_SERVICES mOrigExitBootServices = NULL;
-STATIC EFI_GET_MEMORY_MAP     mOrigGetMemoryMap     = NULL;
-STATIC EFI_FREE_PAGES         mOrigFreePages        = NULL;
-STATIC EFI_LOCATE_PROTOCOL    mOrigLocateProtocol   = NULL;
 
 //
 // Winload Memory
@@ -60,77 +57,6 @@ KepParseAllocatedMemory (
   return FALSE;
 }
 
-STATIC UINTN mPostWinloadAllocCount = 0;
-STATIC UINTN mTrace76Count          = 0;
-
-STATIC
-EFI_STATUS
-EFIAPI
-KepGetMemoryMapHook (
-  IN OUT UINTN                 *MemoryMapSize,
-  OUT    EFI_MEMORY_DESCRIPTOR *MemoryMap,
-  OUT    UINTN                 *MapKey,
-  OUT    UINTN                 *DescriptorSize,
-  OUT    UINT32                *DescriptorVersion)
-{
-  EFI_STATUS Status = mOrigGetMemoryMap (MemoryMapSize, MemoryMap, MapKey, DescriptorSize, DescriptorVersion);
-  if (mPostWinloadAllocCount >= 76 && mTrace76Count < 20) {
-    mTrace76Count++;
-    DEBUG ((EFI_D_WARN, "[KEP] GetMemMap %r sz=%u\n", Status, (UINT32)((MemoryMapSize != NULL) ? *MemoryMapSize : 0)));
-  }
-  return Status;
-}
-
-STATIC
-EFI_STATUS
-EFIAPI
-KepFreePagesHook (
-  IN EFI_PHYSICAL_ADDRESS Memory,
-  IN UINTN                Pages)
-{
-  if (mPostWinloadAllocCount >= 76 && mTrace76Count < 20) {
-    mTrace76Count++;
-    DEBUG ((EFI_D_WARN, "[KEP] Free 0x%lx P=%u\n", (UINT64)Memory, (UINT32)Pages));
-  }
-  return mOrigFreePages (Memory, Pages);
-}
-
-STATIC
-EFI_STATUS
-EFIAPI
-KepLocateProtocolHook (
-  IN  EFI_GUID *Protocol,
-  IN  VOID     *Registration OPTIONAL,
-  OUT VOID    **Interface)
-{
-  EFI_STATUS Status = mOrigLocateProtocol (Protocol, Registration, Interface);
-  if (mPostWinloadAllocCount >= 76 && mTrace76Count < 20) {
-    mTrace76Count++;
-    DEBUG ((EFI_D_WARN, "[KEP] LocProto %g %r\n", Protocol, Status));
-  }
-  return Status;
-}
-
-EFI_STATUS
-EFIAPI
-KepPostWinloadAllocatePagesHook (
-  IN     EFI_ALLOCATE_TYPE     Type,
-  IN     EFI_MEMORY_TYPE       MemoryType,
-  IN     UINTN                 Pages,
-  IN OUT EFI_PHYSICAL_ADDRESS *Memory)
-{
-  EFI_STATUS Status = mOrigAllocatePages (Type, MemoryType, Pages, Memory);
-  mPostWinloadAllocCount++;
-  if (EFI_ERROR (Status)) {
-    DEBUG ((EFI_D_ERROR, "[KEP] Alloc#%u FAIL %r T=%u M=%u P=%u A=0x%lx\n",
-            (UINT32)mPostWinloadAllocCount, Status, (UINT32)Type, (UINT32)MemoryType, (UINT32)Pages,
-            (UINT64)((Memory != NULL) ? *Memory : 0)));
-  } else if (mPostWinloadAllocCount == 1 || (mPostWinloadAllocCount % 100) == 0) {
-    DEBUG ((EFI_D_WARN, "[KEP] Alloc#%u ok\n", (UINT32)mPostWinloadAllocCount));
-  }
-  return Status;
-}
-
 EFI_STATUS
 EFIAPI
 KepAllocatePagesHook (
@@ -152,14 +78,8 @@ KepAllocatePagesHook (
     return EFI_SUCCESS;
   }
 
-  // Switch BootServices to lightweight post-winload diagnostic hooks
-  mOrigGetMemoryMap    = gBS->GetMemoryMap;
-  mOrigFreePages       = gBS->FreePages;
-  mOrigLocateProtocol  = gBS->LocateProtocol;
-  gBS->AllocatePages   = KepPostWinloadAllocatePagesHook;
-  gBS->GetMemoryMap    = KepGetMemoryMapHook;
-  gBS->FreePages       = KepFreePagesHook;
-  gBS->LocateProtocol  = KepLocateProtocolHook;
+  // Restore Original AllocatePages
+  gBS->AllocatePages = mOrigAllocatePages;
 
   // Calculate new CRC32
   gBS->Hdr.CRC32 = 0;
@@ -197,24 +117,12 @@ KepExitBootServicesHook (
   UINT8      *ShellCode;
   UINTN       ShellCodeSize;
 
-  // Restore Original BootServices
-  gBS->AllocatePages    = mOrigAllocatePages;
-  if (mOrigGetMemoryMap != NULL) {
-    gBS->GetMemoryMap   = mOrigGetMemoryMap;
-  }
-  if (mOrigFreePages != NULL) {
-    gBS->FreePages      = mOrigFreePages;
-  }
-  if (mOrigLocateProtocol != NULL) {
-    gBS->LocateProtocol = mOrigLocateProtocol;
-  }
+  // Restore Original EBS
   gBS->ExitBootServices = mOrigExitBootServices;
 
   // Calculate new CRC32
   gBS->Hdr.CRC32 = 0;
   gBS->CalculateCrc32 (gBS, sizeof (EFI_BOOT_SERVICES), &gBS->Hdr.CRC32);
-
-  DEBUG ((EFI_D_WARN, "[KEP] ExitBootServices (Allocs=%u)\n", (UINT32)mPostWinloadAllocCount));
 
   // Verify Winload Memory Range
   if (mWinloadBase == 0 || mWinloadEnd == 0) {
@@ -233,9 +141,6 @@ KepExitBootServicesHook (
     DEBUG ((EFI_D_ERROR, "[KEP] Failed to Unprotect Winload .text Section! Status = %r\n", Status));
     goto exit;
   }
-
-  // Re-apply platform errata patches in case AllocatePages matched stale RAM before winload was copied
-  ApplyPlatformErrataPatches (mWinloadBase, mWinloadEnd);
 
   // Patch Transfer to Kernel
   PatchWinloadTransferToKernel (ShellCode, ShellCodeSize);

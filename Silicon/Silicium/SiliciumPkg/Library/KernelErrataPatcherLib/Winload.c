@@ -183,16 +183,6 @@ PatchWinloadTransferToKernel (
     // Set TransferToKernel Function Locations
     EFI_PHYSICAL_ADDRESS TransferToKernelAddr    = mWinloadBase + CodebaseSemester[i].TransferToKernelOffset;
     EFI_PHYSICAL_ADDRESS NewTransferToKernelAddr = TransferToKernelAddr - ShellCodeSize;
-    BOOLEAN              NeedJumpBack            = FALSE;
-
-    // If ShellCode does not fit before TransferToKernel inside .text, place it in the trailing page slack of .text
-    if (NewTransferToKernelAddr < mWinloadBase) {
-      EFI_PHYSICAL_ADDRESS TextPageEnd = ALIGN_VALUE (mWinloadEnd, EFI_PAGE_SIZE);
-      if (mWinloadEnd + ShellCodeSize + ARM64_INSTRUCTION_LENGTH <= TextPageEnd) {
-        NewTransferToKernelAddr = mWinloadEnd;
-        NeedJumpBack            = TRUE;
-      }
-    }
 
     // Parse TransferToKernel Function
     for (EFI_PHYSICAL_ADDRESS Current = TransferToKernelAddr; Current < TransferToKernelAddr + (mWinloadEnd - TransferToKernelAddr); Current += ARM64_INSTRUCTION_LENGTH) {
@@ -211,19 +201,13 @@ PatchWinloadTransferToKernel (
 
       // Inject Shell Code
       CopyMem ((VOID *)NewTransferToKernelAddr, (CONST VOID *)ShellCode, ShellCodeSize);
-      if (NeedJumpBack) {
-        EFI_PHYSICAL_ADDRESS JumpBackAddr = NewTransferToKernelAddr + ShellCodeSize;
-        INT64                JumpDelta    = (INT64)TransferToKernelAddr - (INT64)JumpBackAddr;
-        ARM64_INSTRUCTION (JumpBackAddr)  = 0x14000000U | ((UINT32)(JumpDelta / ARM64_INSTRUCTION_LENGTH) & 0x03FFFFFFU);
-      }
 
       // Patch Jump Instruction
       ARM64_INSTRUCTION (Current) = ARM64_BRANCH_LOCATION_INSTRUCTION (Current, NewTransferToKernelAddr);
 
       // Flush Cache
-      UINTN FlushSize = NeedJumpBack ? (ShellCodeSize + ARM64_INSTRUCTION_LENGTH) : ShellCodeSize;
-      WriteBackInvalidateDataCacheRange ((VOID *)NewTransferToKernelAddr, FlushSize);
-      InvalidateInstructionCacheRange   ((VOID *)NewTransferToKernelAddr, FlushSize);
+      WriteBackInvalidateDataCacheRange ((VOID *)NewTransferToKernelAddr, ShellCodeSize);
+      InvalidateInstructionCacheRange   ((VOID *)NewTransferToKernelAddr, ShellCodeSize);
       WriteBackInvalidateDataCacheRange ((VOID *)Current, ARM64_INSTRUCTION_LENGTH);
       InvalidateInstructionCacheRange   ((VOID *)Current, ARM64_INSTRUCTION_LENGTH);
 

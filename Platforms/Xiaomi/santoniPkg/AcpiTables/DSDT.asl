@@ -121,6 +121,25 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
         }
 
+        // FocalTech FT5336/FT5x06 Touchscreen (Standalone Direct-MMIO Mode)
+        // - Memory[0]: BLSP1 QUP3 I2C v2 Controller (0x078B7000, 0x1000)
+        // - Memory[1]: TLMM GPIO 64 (Reset) & GPIO 65 (INT) (0x01040000, 0x2000)
+        Device (TCS0)
+        {
+            Name (_HID, "FTSC5346")
+            Name (_CID, "MSHW1003")
+            Name (_UID, 0)
+            Name (_CCA, 0)
+
+            Name (_CRS, ResourceTemplate ()
+            {
+                Memory32Fixed (ReadWrite, 0x078B7000, 0x00001000)
+                Memory32Fixed (ReadWrite, 0x01040000, 0x00002000)
+            })
+
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+        }
+
         // UART (0x078B0000)
         Device (UAR0)
         {
