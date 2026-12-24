@@ -1747,7 +1747,7 @@ QcomSdhciEntryPoint (
   UINT64                       Mpidr = 0;
 
   __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (Mpidr));
-  DEBUG ((EFI_D_ERROR, "QcomSdhci: Boot CPU MPIDR=0x%lx\n", Mpidr));
+  DEBUG ((EFI_D_ERROR, "QcomSdhci: Boot CPU MPIDR=0x%lx GicTarget=0x%x\n", Mpidr, MmioRead32 (0x0B000800) & 0xFF));
 
   Status = LocateMemoryRegionByName ("SDHCI1", &Sdhci1Region);
   if (EFI_ERROR (Status) || Sdhci1Region.Address == 0) {

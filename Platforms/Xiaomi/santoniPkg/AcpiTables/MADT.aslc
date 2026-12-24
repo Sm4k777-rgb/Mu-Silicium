@@ -4,8 +4,10 @@
 
 //
 // MSM8940 (santoni): 8x Cortex-A53 (2 Clusters), QGIC2 (GICv2), ACPI 6.2 (80-byte GICC)
+// Cluster 0 (MPIDR 0x000-0x003) -> GICv2 CPU Interface 0..3
+// Cluster 1 (MPIDR 0x100-0x103, boot cluster) -> GICv2 CPU Interface 4..7
 //
-#define MSM8940_GICC(Index, Mpidr, PmuGsiv)                                     \
+#define MSM8940_GICC(Uid, GicId, Mpidr, PmuGsiv)                                \
   {                                                                             \
     .Type                          = EFI_ACPI_6_2_GIC,                          \
     .Length                        = sizeof (EFI_ACPI_6_2_GIC_STRUCTURE),       \
@@ -16,8 +18,8 @@
     .MPIDR                         = Mpidr,                                     \
     .PerformanceInterruptGsiv      = PmuGsiv,                                   \
     .VGICMaintenanceInterrupt      = 0,                                         \
-    .CPUInterfaceNumber            = Index,                                     \
-    .AcpiProcessorUid              = Index,                                     \
+    .CPUInterfaceNumber            = GicId,                                     \
+    .AcpiProcessorUid              = Uid,                                       \
     .ProcessorPowerEfficiencyClass = 0                                          \
   }
 
@@ -42,17 +44,17 @@ EFI_ACPI_6_2_MULTIPLE_APIC_DESCRIPTION_TABLE MadtTable = {
   },
 
   //
-  // GIC CPU Interfaces (8x Cortex-A53: MPIDR 0x100-0x103 & 0x000-0x003, PMU = PPI 7 -> GSIV 23)
+  // GIC CPU Interfaces (8x Cortex-A53: Cluster 1 = 0x100-0x103 / GIC 4-7, Cluster 0 = 0x000-0x003 / GIC 0-3)
   //
   .GicC = {
-    [0] = MSM8940_GICC (0, 0x100, 23),
-    [1] = MSM8940_GICC (1, 0x101, 23),
-    [2] = MSM8940_GICC (2, 0x102, 23),
-    [3] = MSM8940_GICC (3, 0x103, 23),
-    [4] = MSM8940_GICC (4, 0x000, 23),
-    [5] = MSM8940_GICC (5, 0x001, 23),
-    [6] = MSM8940_GICC (6, 0x002, 23),
-    [7] = MSM8940_GICC (7, 0x003, 23)
+    [0] = MSM8940_GICC (0, 4, 0x100, 23),
+    [1] = MSM8940_GICC (1, 5, 0x101, 23),
+    [2] = MSM8940_GICC (2, 6, 0x102, 23),
+    [3] = MSM8940_GICC (3, 7, 0x103, 23),
+    [4] = MSM8940_GICC (4, 0, 0x000, 23),
+    [5] = MSM8940_GICC (5, 1, 0x001, 23),
+    [6] = MSM8940_GICC (6, 2, 0x002, 23),
+    [7] = MSM8940_GICC (7, 3, 0x003, 23)
   },
 
   //
