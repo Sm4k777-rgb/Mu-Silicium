@@ -20,6 +20,9 @@
 //
 STATIC EFI_ALLOCATE_PAGES     mOrigAllocatePages    = NULL;
 STATIC EFI_EXIT_BOOT_SERVICES mOrigExitBootServices = NULL;
+STATIC EFI_GET_MEMORY_MAP     mOrigGetMemoryMap     = NULL;
+STATIC EFI_FREE_PAGES         mOrigFreePages        = NULL;
+STATIC EFI_LOCATE_PROTOCOL    mOrigLocateProtocol   = NULL;
 
 //
 // Winload Memory
@@ -58,6 +61,55 @@ KepParseAllocatedMemory (
 }
 
 STATIC UINTN mPostWinloadAllocCount = 0;
+STATIC UINTN mTrace76Count          = 0;
+
+STATIC
+EFI_STATUS
+EFIAPI
+KepGetMemoryMapHook (
+  IN OUT UINTN                 *MemoryMapSize,
+  OUT    EFI_MEMORY_DESCRIPTOR *MemoryMap,
+  OUT    UINTN                 *MapKey,
+  OUT    UINTN                 *DescriptorSize,
+  OUT    UINT32                *DescriptorVersion)
+{
+  EFI_STATUS Status = mOrigGetMemoryMap (MemoryMapSize, MemoryMap, MapKey, DescriptorSize, DescriptorVersion);
+  if (mPostWinloadAllocCount >= 76 && mTrace76Count < 20) {
+    mTrace76Count++;
+    DEBUG ((EFI_D_WARN, "[KEP] GetMemMap %r sz=%u\n", Status, (UINT32)((MemoryMapSize != NULL) ? *MemoryMapSize : 0)));
+  }
+  return Status;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+KepFreePagesHook (
+  IN EFI_PHYSICAL_ADDRESS Memory,
+  IN UINTN                Pages)
+{
+  if (mPostWinloadAllocCount >= 76 && mTrace76Count < 20) {
+    mTrace76Count++;
+    DEBUG ((EFI_D_WARN, "[KEP] Free 0x%lx P=%u\n", (UINT64)Memory, (UINT32)Pages));
+  }
+  return mOrigFreePages (Memory, Pages);
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+KepLocateProtocolHook (
+  IN  EFI_GUID *Protocol,
+  IN  VOID     *Registration OPTIONAL,
+  OUT VOID    **Interface)
+{
+  EFI_STATUS Status = mOrigLocateProtocol (Protocol, Registration, Interface);
+  if (mPostWinloadAllocCount >= 76 && mTrace76Count < 20) {
+    mTrace76Count++;
+    DEBUG ((EFI_D_WARN, "[KEP] LocProto %g %r\n", Protocol, Status));
+  }
+  return Status;
+}
 
 EFI_STATUS
 EFIAPI
@@ -104,8 +156,14 @@ KepAllocatePagesHook (
     return EFI_SUCCESS;
   }
 
-  // Switch AllocatePages to lightweight post-winload diagnostic hook
-  gBS->AllocatePages = KepPostWinloadAllocatePagesHook;
+  // Switch BootServices to lightweight post-winload diagnostic hooks
+  mOrigGetMemoryMap    = gBS->GetMemoryMap;
+  mOrigFreePages       = gBS->FreePages;
+  mOrigLocateProtocol  = gBS->LocateProtocol;
+  gBS->AllocatePages   = KepPostWinloadAllocatePagesHook;
+  gBS->GetMemoryMap    = KepGetMemoryMapHook;
+  gBS->FreePages       = KepFreePagesHook;
+  gBS->LocateProtocol  = KepLocateProtocolHook;
 
   // Calculate new CRC32
   gBS->Hdr.CRC32 = 0;
@@ -143,8 +201,17 @@ KepExitBootServicesHook (
   UINT8      *ShellCode;
   UINTN       ShellCodeSize;
 
-  // Restore Original AllocatePages and EBS
+  // Restore Original BootServices
   gBS->AllocatePages    = mOrigAllocatePages;
+  if (mOrigGetMemoryMap != NULL) {
+    gBS->GetMemoryMap   = mOrigGetMemoryMap;
+  }
+  if (mOrigFreePages != NULL) {
+    gBS->FreePages      = mOrigFreePages;
+  }
+  if (mOrigLocateProtocol != NULL) {
+    gBS->LocateProtocol = mOrigLocateProtocol;
+  }
   gBS->ExitBootServices = mOrigExitBootServices;
 
   // Calculate new CRC32
