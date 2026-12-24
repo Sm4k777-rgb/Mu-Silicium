@@ -142,6 +142,9 @@ KepExitBootServicesHook (
     goto exit;
   }
 
+  // Re-apply platform errata patches in case AllocatePages matched stale RAM before winload was copied
+  ApplyPlatformErrataPatches (mWinloadBase, mWinloadEnd);
+
   // Patch Transfer to Kernel
   PatchWinloadTransferToKernel (ShellCode, ShellCodeSize);
 
