@@ -1,17 +1,16 @@
 #include <Library/MemoryMapLib.h>
 
 //
-// Memory Map for Xiaomi Redmi 4X (santoni / MSM8940), limited to the first 2 GB
-// DDR Base: 0x80000000 - 0xFFFFFFFF
-// Reserved regions taken from the LineageOS msm8937 kernel device tree
+// Memory Map for Xiaomi Redmi 4X (santoni / MSM8940) - 3 GB RAM Variant
+// Verified from /proc/iomem: 0x20000000-0x849FFFFF and 0x8EA00000-0xDFFFFFFF
 //
 STATIC
 EFI_MEMORY_REGION_DESCRIPTOR
 gMemoryDescriptor[] = {
   // Name, Address, Length, HobOption, ResourceType, ResourceAttribute, MemoryType, ArmAttribute
 
-  // DDR Regions
-  {"RAM Partition",      0x80000000, 0x04A00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK},
+  // DDR Regions (3072 MB: 0x20000000 - 0xDFFFFFFF)
+  {"RAM Partition",      0x20000000, 0x64A00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK},
   {"Other Ext Region",   0x84A00000, 0x01900000, HobOnlyNoCacheSetting, MEM_RES, SYS_MEM_CAP, Reserv, UNCACHED_UNBUFFERED_XN},
   {"SMEM",               0x86300000, 0x00100000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, UNCACHED_UNBUFFERED_XN},
   {"Other Ext Region 2", 0x86400000, 0x00400000, HobOnlyNoCacheSetting, MEM_RES, SYS_MEM_CAP, Reserv, UNCACHED_UNBUFFERED_XN},
@@ -25,7 +24,7 @@ gMemoryDescriptor[] = {
   {"DXE Heap",           0x92240000, 0x04000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK},
   {"RAM Partition",      0x96240000, 0x19DC0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK},
   {"Ramoops",            0xB0000000, 0x00800000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},
-  {"RAM Partition",      0xB0800000, 0x4E000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK},
+  {"RAM Partition",      0xB0800000, 0x2F800000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK},
 
   // Register Regions
   {"RPM_MSG_RAM",        0x00060000, 0x00008000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},

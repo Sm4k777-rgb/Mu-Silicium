@@ -125,11 +125,7 @@ KepPostWinloadAllocatePagesHook (
     DEBUG ((EFI_D_ERROR, "[KEP] Alloc#%u FAIL %r T=%u M=%u P=%u A=0x%lx\n",
             (UINT32)mPostWinloadAllocCount, Status, (UINT32)Type, (UINT32)MemoryType, (UINT32)Pages,
             (UINT64)((Memory != NULL) ? *Memory : 0)));
-  } else if (mPostWinloadAllocCount >= 70 && mPostWinloadAllocCount <= 105) {
-    DEBUG ((EFI_D_WARN, "[KEP] A#%u M=%u P=%u 0x%lx\n",
-            (UINT32)mPostWinloadAllocCount, (UINT32)MemoryType, (UINT32)Pages,
-            (UINT64)((Memory != NULL) ? *Memory : 0)));
-  } else if (mPostWinloadAllocCount == 1 || mPostWinloadAllocCount == 50 || (mPostWinloadAllocCount % 50) == 0) {
+  } else if (mPostWinloadAllocCount == 1 || (mPostWinloadAllocCount % 100) == 0) {
     DEBUG ((EFI_D_WARN, "[KEP] Alloc#%u ok\n", (UINT32)mPostWinloadAllocCount));
   }
   return Status;

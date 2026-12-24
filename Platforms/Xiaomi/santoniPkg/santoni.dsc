@@ -24,9 +24,9 @@
 
 [PcdsFixedAtBuild]
   #
-  # DDR Memory
+  # DDR Memory (3 GB variant: 0x20000000 - 0xDFFFFFFF)
   #
-  gArmTokenSpaceGuid.PcdSystemMemoryBase|0x80000000
+  gArmTokenSpaceGuid.PcdSystemMemoryBase|0x20000000
 
   #
   # UEFI Stack
@@ -69,11 +69,6 @@
   *_*_AARCH64_CC_FLAGS = -D QCOM_NO_BQ25601
 
 [LibraryClasses]
-  #
-  # BDS / Winload Errata Patches
-  #
-  ErrataPatchesLib|QcomPkg/Library/ErrataPatchesLib/ErrataPatchesLib.inf
-
   #
   # Memory Libraries
   #
