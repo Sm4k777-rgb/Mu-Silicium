@@ -45,11 +45,50 @@ SetWinloadProtection (IN BOOLEAN Enable)
                 : mMemoryAttributeProtocol->ClearMemoryAttributes (mMemoryAttributeProtocol, mWinloadBase, WinloadLength, EFI_MEMORY_RO);
 }
 
+STATIC EFI_SET_MEMORY_ATTRIBUTES   mOrigSetMemAttr   = NULL;
+STATIC EFI_CLEAR_MEMORY_ATTRIBUTES mOrigClearMemAttr = NULL;
+
+STATIC
+EFI_STATUS
+EFIAPI
+KepSetMemAttrHook (
+  IN EFI_MEMORY_ATTRIBUTE_PROTOCOL *This,
+  IN EFI_PHYSICAL_ADDRESS           BaseAddress,
+  IN UINT64                         Length,
+  IN UINT64                         Attributes)
+{
+  if (mWinloadBase != 0) {
+    DEBUG ((EFI_D_WARN, "[KEP] SetAttr 0x%lx+0x%lx A=0x%lx\n", BaseAddress, Length, Attributes));
+  }
+  return mOrigSetMemAttr (This, BaseAddress, Length, Attributes);
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+KepClearMemAttrHook (
+  IN EFI_MEMORY_ATTRIBUTE_PROTOCOL *This,
+  IN EFI_PHYSICAL_ADDRESS           BaseAddress,
+  IN UINT64                         Length,
+  IN UINT64                         Attributes)
+{
+  if (mWinloadBase != 0) {
+    DEBUG ((EFI_D_WARN, "[KEP] ClrAttr 0x%lx+0x%lx A=0x%lx\n", BaseAddress, Length, Attributes));
+  }
+  return mOrigClearMemAttr (This, BaseAddress, Length, Attributes);
+}
+
 EFI_STATUS
 LocateMemoryAttributeProtocol (VOID)
 {
   // Locate Memory Attribute Protocol
   gBS->LocateProtocol (&gEfiMemoryAttributeProtocolGuid, NULL, (VOID *)&mMemoryAttributeProtocol);
+  if (mMemoryAttributeProtocol != NULL) {
+    mOrigSetMemAttr                               = mMemoryAttributeProtocol->SetMemoryAttributes;
+    mOrigClearMemAttr                             = mMemoryAttributeProtocol->ClearMemoryAttributes;
+    mMemoryAttributeProtocol->SetMemoryAttributes   = KepSetMemAttrHook;
+    mMemoryAttributeProtocol->ClearMemoryAttributes = KepClearMemAttrHook;
+  }
 
   return EFI_SUCCESS;
 }
