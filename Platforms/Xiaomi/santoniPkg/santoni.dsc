@@ -57,10 +57,10 @@
   gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemRevision|0x8940
 
   #
-  # CPU (Stage 1 bringup: 1x Cortex-A53 boot core)
+  # CPU (MSM8940: 8x Cortex-A53, two Clusters)
   #
-  gArmPlatformTokenSpaceGuid.PcdCoreCount|1
-  gArmPlatformTokenSpaceGuid.PcdClusterCount|1
+  gArmPlatformTokenSpaceGuid.PcdCoreCount|8
+  gArmPlatformTokenSpaceGuid.PcdClusterCount|2
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorModel|"Snapdragon (TM) 435 @ 1.40 GHz"
   gSiliciumPkgTokenSpaceGuid.PcdSmbiosProcessorPartNumber|"MSM8940"
 
@@ -69,11 +69,6 @@
   *_*_AARCH64_CC_FLAGS = -D QCOM_NO_BQ25601
 
 [LibraryClasses]
-  #
-  # BDS / Winload Errata Patches
-  #
-  ErrataPatchesLib|QcomPkg/Library/ErrataPatchesLib/ErrataPatchesLib.inf
-
   #
   # Memory Libraries
   #
