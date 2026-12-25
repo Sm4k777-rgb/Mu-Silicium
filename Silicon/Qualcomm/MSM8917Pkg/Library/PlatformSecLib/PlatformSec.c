@@ -155,14 +155,15 @@ InitTouchscreenHardware (VOID)
 #define APCS_C0_CFG_RCGR                  0x0B111054
 #define APCS_PLL0_BASE                    0x0B116000
 
-// Qualcomm Stromer A53 PLL register offsets
+// Qualcomm SR2 A53 PLL register offsets (MSM8937 / MSM8940)
 #define A53_PLL_MODE                      0x00
 #define A53_PLL_L_VAL                     0x04
-#define A53_PLL_ALPHA_VAL                 0x08
-#define A53_PLL_ALPHA_VAL_U               0x0C
+#define A53_PLL_M_VAL                     0x08
+#define A53_PLL_N_VAL                     0x0C
 #define A53_PLL_USER_CTL                  0x10
-#define A53_PLL_CONFIG_CTL                0x18
-#define A53_PLL_STATUS                    0x20
+#define A53_PLL_CONFIG_CTL                0x14
+#define A53_PLL_STATUS                    0x18
+#define A53_PLL_TEST_CTL                  0x1C
 
 #define A53_PLL_MODE_OUTCTRL              BIT0
 #define A53_PLL_MODE_BYPASSNL             BIT1
@@ -196,16 +197,17 @@ EnableA53PllAndSwitch (
   // Park RCG on safe 800 MHz GPLL0 before touching PLL
   SwitchApcsRcg (CmdRcgr, SafeGpll0Cfg);
 
-  // Power down PLL cleanly
-  MmioWrite32 (PllBase + A53_PLL_MODE,        0x00000000);
+  // Power down SR2 PLL cleanly
+  MmioWrite32 (PllBase + A53_PLL_MODE,       0x00000000);
   MicroSecondDelay (5);
 
-  // Program Stromer PLL for LVal * 19.2 MHz (L=57 -> 1094.4 MHz)
-  MmioWrite32 (PllBase + A53_PLL_L_VAL,       LVal);
-  MmioWrite32 (PllBase + A53_PLL_ALPHA_VAL,   0x00000000);
-  MmioWrite32 (PllBase + A53_PLL_ALPHA_VAL_U, 0x00000000);
-  MmioWrite32 (PllBase + A53_PLL_CONFIG_CTL,  0x4001055B);
-  MmioWrite32 (PllBase + A53_PLL_USER_CTL,    0x00000009); // LVMAIN + LVEARLY, post-div 1
+  // Program SR2 PLL for LVal * 19.2 MHz (L=57 -> 1094.4 MHz)
+  MmioWrite32 (PllBase + A53_PLL_L_VAL,      LVal);
+  MmioWrite32 (PllBase + A53_PLL_M_VAL,      0x00000000);
+  MmioWrite32 (PllBase + A53_PLL_N_VAL,      0x00000001);
+  MmioWrite32 (PllBase + A53_PLL_CONFIG_CTL, 0x4001055B);
+  MmioWrite32 (PllBase + A53_PLL_TEST_CTL,   0x00000000);
+  MmioWrite32 (PllBase + A53_PLL_USER_CTL,   0x0000000F); // LVMAIN + LVAUX + LVAUX2 + LVEARLY, post-div 1
 
   // Enable sequence: BYPASSNL -> 5us -> RESET_N -> wait lock -> OUTCTRL
   MmioWrite32 (PllBase + A53_PLL_MODE, A53_PLL_MODE_BYPASSNL);
