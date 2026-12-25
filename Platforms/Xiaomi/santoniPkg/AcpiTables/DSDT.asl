@@ -369,5 +369,23 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
 
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
         }
+
+        // Qualcomm WCN3620 / Pronto Bluetooth HCI-over-SMD Controller (BthX Lower Filter)
+        // - Memory[0]: SMEM shared memory (0x86300000, 0x100000) -> APPS_RIVA_BT_CMD / BT_ACL
+        // - Memory[1]: APCS IPC doorbell (0x0B011000, 0x1000) -> +0x08 BIT17 (WCNSS SMD)
+        Device (BTH0)
+        {
+            Name (_HID, "SANTBT01")
+            Name (_UID, 0)
+            Name (_CCA, 0)
+
+            Name (_CRS, ResourceTemplate ()
+            {
+                Memory32Fixed (ReadWrite, 0x86300000, 0x00100000)
+                Memory32Fixed (ReadWrite, 0x0B011000, 0x00001000)
+            })
+
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+        }
     }
 }

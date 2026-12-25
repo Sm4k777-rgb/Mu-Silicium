@@ -1,0 +1,64 @@
+;
+; SantoniBt.inf
+; Qualcomm WCN3620 / Pronto Bluetooth HCI-over-SMD Driver (BthX Lower Filter)
+; for Xiaomi Redmi 4X (santoni / MSM8940) - Windows 11 ARM64
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Bluetooth
+ClassGuid   = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
+Provider    = %ManufacturerName%
+CatalogFile = SantoniBt.cat
+DriverVer   = 12/25/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir      = 12
+SantoniBt_CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+SantoniBt.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = SantoniBt_Device, ACPI\SANTBT01
+
+[SantoniBt_Device.NTARM64]
+Include   = Bth.inf
+Needs     = BthMini.NT
+CopyFiles = SantoniBt_CopyFiles
+
+[SantoniBt_Device.NTARM64.HW]
+Include = Bth.inf
+Needs   = BthMini.NT.HW
+AddReg  = SantoniBt_HW_AddReg
+
+[SantoniBt_HW_AddReg]
+HKR,,"LowerFilters",0x00010008,"SantoniBt"
+
+[SantoniBt_Device.NTARM64.Services]
+Include    = Bth.inf
+Needs      = BthMini.NT.Services
+AddService = SantoniBt,, SantoniBt_Service_Inst
+
+[SantoniBt_CopyFiles]
+SantoniBt.sys
+
+[SantoniBt_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\SantoniBt.sys
+
+[Strings]
+ManufacturerName = "Santoni WoA Project"
+DiskName         = "Santoni Bluetooth SMD Driver Disk"
+DeviceDesc       = "Qualcomm WCN3620 Bluetooth Radio (Santoni SMD)"
+ServiceDesc      = "Santoni Qualcomm WCN3620 Bluetooth SMD Transport"

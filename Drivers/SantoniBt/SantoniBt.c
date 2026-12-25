@@ -1,0 +1,961 @@
+//
+// SantoniBt.c
+// Windows 11 ARM64 Bluetooth Extensible Transport (BthX) Lower Filter Driver
+// for Xiaomi Redmi 4X (santoni / MSM8940 / WCN3620 Pronto Bluetooth over Qualcomm SMD).
+//
+// Interfaces Microsoft BthMini.sys (IOCTL_BTHX_*) directly to the running WCNSS
+// firmware's SMD channels APPS_RIVA_BT_CMD and APPS_RIVA_BT_ACL in SMEM partition (0,4).
+//
+
+#include <ntddk.h>
+#include <bthxddi.h>
+
+#define SANTONI_BT_TAG              'tBnS'
+
+// Hardware physical addresses (fallback if ACPI resources are omitted)
+#define SMEM_PHYS_BASE              0x86300000ULL
+#define SMEM_PHYS_SIZE              0x00100000UL
+#define APCS_IPC_PHYS_BASE          0x0B011000ULL
+#define APCS_IPC_PHYS_SIZE          0x00001000UL
+#define APCS_IPC_OFFSET             0x08UL
+#define APCS_IPC_WCNSS_SMD_BIT      (1UL << 17)
+
+// SMD constants (word-aligned channel info, 44 bytes per half)
+#define SMD_STATE_CLOSED            0U
+#define SMD_STATE_OPENING           1U
+#define SMD_STATE_OPENED            2U
+#define SMD_STATE_FLUSHING          3U
+#define SMD_STATE_CLOSING           4U
+#define SMD_STATE_RESET             5U
+#define SMD_STATE_RESET_OPENING     6U
+
+#define SMD_W_STATE                 0x00U
+#define SMD_W_FDSR                  0x04U
+#define SMD_W_FCTS                  0x08U
+#define SMD_W_FCD                   0x0CU
+#define SMD_W_FRI                   0x10U
+#define SMD_W_FHEAD                 0x14U
+#define SMD_W_FTAIL                 0x18U
+#define SMD_W_FSTATE                0x1CU
+#define SMD_W_TAIL                  0x24U
+#define SMD_W_HEAD                  0x28U
+#define SMD_W_HALF_SIZE             44U
+#define SMD_PKT_HDR_SIZE            20U
+
+#define MAX_HCI_PACKET_SIZE         1040U
+#define RX_QUEUE_CAPACITY           64U
+
+#pragma pack(push, 1)
+typedef struct _SMEM_PTABLE_ENTRY {
+    ULONG  Offset;
+    ULONG  Size;
+    ULONG  Flags;
+    USHORT Host0;
+    USHORT Host1;
+    ULONG  Cacheline;
+    ULONG  Reserved[7];
+} SMEM_PTABLE_ENTRY;
+
+typedef struct _SMEM_PTABLE {
+    ULONG             Magic;       // "$TOC" = 0x434F5424
+    ULONG             Version;
+    ULONG             NumEntries;
+    ULONG             Reserved[5];
+    SMEM_PTABLE_ENTRY Entries[16];
+} SMEM_PTABLE;
+
+typedef struct _SMEM_PARTITION_HEADER {
+    ULONG  Magic;                  // "$PRT" = 0x54525024
+    USHORT Host0;
+    USHORT Host1;
+    ULONG  Size;
+    ULONG  OffsetFreeUncached;
+    ULONG  OffsetFreeCached;
+    ULONG  Reserved[3];
+} SMEM_PARTITION_HEADER;
+
+typedef struct _SMEM_PRIVATE_ENTRY {
+    USHORT Canary;                 // 0xA5A5
+    USHORT Item;
+    ULONG  Size;
+    USHORT PaddingData;
+    USHORT PaddingHdr;
+    ULONG  Reserved;
+} SMEM_PRIVATE_ENTRY;
+
+typedef struct _SMD_ALLOC_ENTRY {
+    CHAR  Name[20];
+    ULONG Cid;
+    ULONG Flags;
+    ULONG RefCount;
+} SMD_ALLOC_ENTRY;
+#pragma pack(pop)
+
+typedef struct _SMD_CHANNEL {
+    BOOLEAN         Valid;
+    ULONG           Cid;
+    volatile UCHAR *TxInfo;
+    volatile UCHAR *RxInfo;
+    volatile UCHAR *TxFifo;
+    volatile UCHAR *RxFifo;
+    ULONG           FifoHalf;
+} SMD_CHANNEL;
+
+typedef struct _RX_PACKET {
+    UCHAR Type;
+    ULONG Length;
+    UCHAR Data[MAX_HCI_PACKET_SIZE];
+} RX_PACKET;
+
+typedef struct _SANTONI_BT_EXT {
+    PDEVICE_OBJECT LowerDevice;
+    PDEVICE_OBJECT Pdo;
+
+    PUCHAR         SmemBase;
+    ULONG          SmemSize;
+    PUCHAR         ApcsIpcBase;
+    ULONG          ApcsIpcSize;
+
+    SMD_CHANNEL    CmdCh;          // APPS_RIVA_BT_CMD
+    SMD_CHANNEL    AclCh;          // APPS_RIVA_BT_ACL
+
+    KSPIN_LOCK     Lock;
+    LIST_ENTRY     PendingReadIrps;
+
+    RX_PACKET      RxRing[RX_QUEUE_CAPACITY];
+    ULONG          RxHead;
+    ULONG          RxTail;
+    ULONG          RxCount;
+
+    KTIMER         PollTimer;
+    KDPC           PollDpc;
+    BOOLEAN        Started;
+    BOOLEAN        Stopping;
+} SANTONI_BT_EXT, *PSANTONI_BT_EXT;
+
+// ============================================================================
+// Low-Level MMIO & APCS IPC Doorbell Helpers
+// ============================================================================
+
+static __inline ULONG Rd32(volatile VOID *Base, ULONG Off)
+{
+    return READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Base + Off));
+}
+
+static __inline VOID Wr32(volatile VOID *Base, ULONG Off, ULONG Val)
+{
+    WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Base + Off), Val);
+}
+
+static __inline VOID RingWcnssDoorbell(PSANTONI_BT_EXT Ext)
+{
+    if (Ext->ApcsIpcBase != NULL) {
+        KeMemoryBarrier();
+        Wr32(Ext->ApcsIpcBase, APCS_IPC_OFFSET, APCS_IPC_WCNSS_SMD_BIT);
+    }
+}
+
+// ============================================================================
+// SMEM Private Partition (0, 4) & SMD Channel Discovery / Open
+// ============================================================================
+
+static PUCHAR SmemFindPrivateItem(
+    PUCHAR PartBase,
+    ULONG  PartSize,
+    USHORT ItemId,
+    PULONG OutSize
+)
+{
+    volatile SMEM_PARTITION_HEADER *Hdr = (volatile SMEM_PARTITION_HEADER *)PartBase;
+    if (Hdr->Magic != 0x54525024UL) { // "$PRT"
+        return NULL;
+    }
+
+    ULONG FreeUncached = Hdr->OffsetFreeUncached;
+    if (FreeUncached > PartSize) {
+        FreeUncached = PartSize;
+    }
+
+    ULONG Off = sizeof(SMEM_PARTITION_HEADER);
+    while (Off + sizeof(SMEM_PRIVATE_ENTRY) <= FreeUncached) {
+        volatile SMEM_PRIVATE_ENTRY *Ent = (volatile SMEM_PRIVATE_ENTRY *)(PartBase + Off);
+        if (Ent->Canary != 0xA5A5U) {
+            break;
+        }
+        ULONG DataOff = Off + sizeof(SMEM_PRIVATE_ENTRY) + (ULONG)Ent->PaddingHdr;
+        ULONG NextOff = DataOff + Ent->Size;
+        if (NextOff <= Off || NextOff > PartSize) {
+            break;
+        }
+        if (Ent->Item == ItemId) {
+            if (OutSize != NULL) {
+                *OutSize = (Ent->Size >= Ent->PaddingData) ? (Ent->Size - Ent->PaddingData) : Ent->Size;
+            }
+            return PartBase + DataOff;
+        }
+        Off = NextOff;
+    }
+    return NULL;
+}
+
+static BOOLEAN SmdLocateChannel(
+    PSANTONI_BT_EXT Ext,
+    PCSTR           TargetName,
+    SMD_CHANNEL    *OutCh
+)
+{
+    RtlZeroMemory(OutCh, sizeof(*OutCh));
+    if (Ext->SmemBase == NULL || Ext->SmemSize < 0x10000UL) {
+        return FALSE;
+    }
+
+    volatile SMEM_PTABLE *Ptable = (volatile SMEM_PTABLE *)(Ext->SmemBase + Ext->SmemSize - 0x1000UL);
+    if (Ptable->Magic != 0x434F5424UL) { // "$TOC"
+        return FALSE;
+    }
+
+    ULONG Num = Ptable->NumEntries;
+    if (Num > 16UL) Num = 16UL;
+
+    static const USHORT AllocTblIds[2] = { 13, 266 };
+    static const USHORT InfoBaseIds[2] = { 14, 267 };
+    static const USHORT FifoBaseIds[2] = { 338, 268 };
+
+    for (ULONG p = 0; p < Num; p++) {
+        ULONG  POff  = Ptable->Entries[p].Offset;
+        ULONG  PSize = Ptable->Entries[p].Size;
+        USHORT H0    = Ptable->Entries[p].Host0;
+        USHORT H1    = Ptable->Entries[p].Host1;
+        if (POff == 0 || PSize < sizeof(SMEM_PARTITION_HEADER) || (POff + PSize) > Ext->SmemSize) {
+            continue;
+        }
+        if (H0 != 0 && H1 != 0) {
+            continue;
+        }
+
+        PUCHAR PartBase = Ext->SmemBase + POff;
+        for (ULONG t = 0; t < 2; t++) {
+            ULONG  TblSize = 0;
+            PUCHAR TblPtr  = SmemFindPrivateItem(PartBase, PSize, AllocTblIds[t], &TblSize);
+            if (TblPtr == NULL || TblSize < sizeof(SMD_ALLOC_ENTRY)) {
+                continue;
+            }
+            ULONG Count = TblSize / sizeof(SMD_ALLOC_ENTRY);
+            if (Count > 64UL) Count = 64UL;
+
+            for (ULONG i = 0; i < Count; i++) {
+                volatile SMD_ALLOC_ENTRY *Ent = (volatile SMD_ALLOC_ENTRY *)(TblPtr + i * sizeof(SMD_ALLOC_ENTRY));
+                if (Ent->RefCount == 0) {
+                    continue;
+                }
+                CHAR NameBuf[21];
+                for (ULONG k = 0; k < 20; k++) NameBuf[k] = Ent->Name[k];
+                NameBuf[20] = '\0';
+
+                if (strcmp(NameBuf, TargetName) == 0) {
+                    ULONG  Cid      = Ent->Cid;
+                    ULONG  InfoSize = 0;
+                    ULONG  FifoSize = 0;
+                    PUCHAR InfoPtr  = SmemFindPrivateItem(PartBase, PSize, (USHORT)(InfoBaseIds[t] + Cid), &InfoSize);
+                    PUCHAR FifoPtr  = SmemFindPrivateItem(PartBase, PSize, (USHORT)(FifoBaseIds[t] + Cid), &FifoSize);
+                    if (InfoPtr != NULL && FifoPtr != NULL &&
+                        InfoSize == (2UL * SMD_W_HALF_SIZE) && FifoSize >= 512UL)
+                    {
+                        OutCh->Valid    = TRUE;
+                        OutCh->Cid      = Cid;
+                        OutCh->TxInfo   = InfoPtr;
+                        OutCh->RxInfo   = InfoPtr + SMD_W_HALF_SIZE;
+                        OutCh->FifoHalf = FifoSize / 2UL;
+                        OutCh->TxFifo   = FifoPtr;
+                        OutCh->RxFifo   = FifoPtr + OutCh->FifoHalf;
+                        return TRUE;
+                    }
+                }
+            }
+        }
+    }
+
+    return FALSE;
+}
+
+static VOID SmdOpenChannel(PSANTONI_BT_EXT Ext, SMD_CHANNEL *Ch)
+{
+    if (!Ch->Valid) {
+        return;
+    }
+
+    ULONG TxState = Rd32(Ch->TxInfo, SMD_W_STATE);
+    if (TxState == SMD_STATE_OPENED) {
+        return;
+    }
+
+    Wr32(Ch->TxInfo, SMD_W_HEAD, 0);
+    Wr32(Ch->TxInfo, SMD_W_TAIL, 0);
+    Wr32(Ch->TxInfo, SMD_W_FDSR, 1);
+    Wr32(Ch->TxInfo, SMD_W_FCTS, 1);
+    Wr32(Ch->TxInfo, SMD_W_FCD,  1);
+    Wr32(Ch->TxInfo, SMD_W_FRI,  0);
+    Wr32(Ch->TxInfo, SMD_W_STATE, SMD_STATE_OPENING);
+    Wr32(Ch->TxInfo, SMD_W_FSTATE, 1);
+    RingWcnssDoorbell(Ext);
+
+    // Wait up to 200 ms for WCNSS to be OPENING or OPENED
+    for (ULONG i = 0; i < 200; i++) {
+        ULONG RxSt = Rd32(Ch->RxInfo, SMD_W_STATE);
+        if (RxSt == SMD_STATE_OPENING || RxSt == SMD_STATE_OPENED) {
+            break;
+        }
+        KeStallExecutionProcessor(1000);
+    }
+
+    // Drain any stale RX bytes and advance to OPENED
+    Wr32(Ch->RxInfo, SMD_W_TAIL, Rd32(Ch->RxInfo, SMD_W_HEAD));
+    Wr32(Ch->TxInfo, SMD_W_STATE, SMD_STATE_OPENED);
+    Wr32(Ch->TxInfo, SMD_W_FSTATE, 1);
+    RingWcnssDoorbell(Ext);
+
+    for (ULONG i = 0; i < 200; i++) {
+        if (Rd32(Ch->RxInfo, SMD_W_STATE) == SMD_STATE_OPENED) {
+            break;
+        }
+        KeStallExecutionProcessor(1000);
+    }
+}
+
+static BOOLEAN SmdWritePacket(
+    PSANTONI_BT_EXT Ext,
+    SMD_CHANNEL    *Ch,
+    const UCHAR    *Payload,
+    ULONG           PayloadLen
+)
+{
+    if (!Ch->Valid || PayloadLen == 0 || PayloadLen > MAX_HCI_PACKET_SIZE) {
+        return FALSE;
+    }
+
+    // Keep handshake alive if WCNSS transitioned state
+    ULONG RxSt = Rd32(Ch->RxInfo, SMD_W_STATE);
+    if (Rd32(Ch->TxInfo, SMD_W_STATE) != SMD_STATE_OPENED &&
+        (RxSt == SMD_STATE_OPENING || RxSt == SMD_STATE_OPENED))
+    {
+        Wr32(Ch->TxInfo, SMD_W_STATE, SMD_STATE_OPENED);
+        Wr32(Ch->TxInfo, SMD_W_FSTATE, 1);
+        RingWcnssDoorbell(Ext);
+    }
+
+    ULONG Mask      = Ch->FifoHalf - 1UL;
+    ULONG TotalNeed = SMD_PKT_HDR_SIZE + PayloadLen;
+    ULONG Head      = Rd32(Ch->TxInfo, SMD_W_HEAD);
+    ULONG Tail      = Rd32(Ch->TxInfo, SMD_W_TAIL);
+    ULONG Avail     = (Head == Tail) ? (Ch->FifoHalf - 4UL) : ((Tail - Head - 4UL) & Mask);
+
+    if (Avail < TotalNeed) {
+        return FALSE;
+    }
+
+    // Write 20-byte SMD packet header: [PayloadLen, 0, 0, 0, 0]
+    UCHAR Hdr[SMD_PKT_HDR_SIZE];
+    RtlZeroMemory(Hdr, sizeof(Hdr));
+    Hdr[0] = (UCHAR)(PayloadLen & 0xFF);
+    Hdr[1] = (UCHAR)((PayloadLen >> 8) & 0xFF);
+    Hdr[2] = (UCHAR)((PayloadLen >> 16) & 0xFF);
+    Hdr[3] = (UCHAR)((PayloadLen >> 24) & 0xFF);
+
+    ULONG Pos = Head;
+    for (ULONG i = 0; i < SMD_PKT_HDR_SIZE; i++) {
+        WRITE_REGISTER_UCHAR((volatile UCHAR *)(Ch->TxFifo + Pos), Hdr[i]);
+        Pos = (Pos + 1UL) & Mask;
+    }
+    for (ULONG i = 0; i < PayloadLen; i++) {
+        WRITE_REGISTER_UCHAR((volatile UCHAR *)(Ch->TxFifo + Pos), Payload[i]);
+        Pos = (Pos + 1UL) & Mask;
+    }
+
+    KeMemoryBarrier();
+    Wr32(Ch->TxInfo, SMD_W_HEAD, Pos);
+    Wr32(Ch->TxInfo, SMD_W_FHEAD, 1);
+    RingWcnssDoorbell(Ext);
+    return TRUE;
+}
+
+static BOOLEAN SmdReadPacket(
+    PSANTONI_BT_EXT Ext,
+    SMD_CHANNEL    *Ch,
+    UCHAR          *OutBuf,
+    ULONG           MaxLen,
+    PULONG          OutLen
+)
+{
+    if (!Ch->Valid) {
+        return FALSE;
+    }
+
+    // Handle remote SMD state notifications cleanly
+    if (Rd32(Ch->RxInfo, SMD_W_FSTATE) != 0) {
+        Wr32(Ch->RxInfo, SMD_W_FSTATE, 0);
+        ULONG RxSt = Rd32(Ch->RxInfo, SMD_W_STATE);
+        if (RxSt == SMD_STATE_OPENING || RxSt == SMD_STATE_OPENED) {
+            if (Rd32(Ch->TxInfo, SMD_W_STATE) != SMD_STATE_OPENED) {
+                Wr32(Ch->TxInfo, SMD_W_STATE, SMD_STATE_OPENED);
+                Wr32(Ch->TxInfo, SMD_W_FSTATE, 1);
+                RingWcnssDoorbell(Ext);
+            }
+        }
+    }
+
+    ULONG Mask = Ch->FifoHalf - 1UL;
+    ULONG Head = Rd32(Ch->RxInfo, SMD_W_HEAD);
+    ULONG Tail = Rd32(Ch->RxInfo, SMD_W_TAIL);
+    ULONG Have = (Head - Tail) & Mask;
+
+    if (Have < SMD_PKT_HDR_SIZE) {
+        return FALSE;
+    }
+
+    KeMemoryBarrier();
+    UCHAR Hdr[SMD_PKT_HDR_SIZE];
+    ULONG Pos = Tail;
+    for (ULONG i = 0; i < SMD_PKT_HDR_SIZE; i++) {
+        Hdr[i] = READ_REGISTER_UCHAR((volatile UCHAR *)(Ch->RxFifo + Pos));
+        Pos = (Pos + 1UL) & Mask;
+    }
+
+    ULONG PktLen = (ULONG)Hdr[0] | ((ULONG)Hdr[1] << 8) | ((ULONG)Hdr[2] << 16) | ((ULONG)Hdr[3] << 24);
+    if (PktLen == 0 || PktLen > Ch->FifoHalf - SMD_PKT_HDR_SIZE) {
+        // Desync recovery: flush RX FIFO
+        Wr32(Ch->RxInfo, SMD_W_TAIL, Head);
+        Wr32(Ch->RxInfo, SMD_W_FTAIL, 1);
+        RingWcnssDoorbell(Ext);
+        return FALSE;
+    }
+
+    if (Have < (SMD_PKT_HDR_SIZE + PktLen)) {
+        return FALSE; // Wait for full packet
+    }
+
+    ULONG CopyLen = (PktLen <= MaxLen) ? PktLen : MaxLen;
+    for (ULONG i = 0; i < PktLen; i++) {
+        UCHAR b = READ_REGISTER_UCHAR((volatile UCHAR *)(Ch->RxFifo + Pos));
+        if (i < CopyLen) {
+            OutBuf[i] = b;
+        }
+        Pos = (Pos + 1UL) & Mask;
+    }
+
+    KeMemoryBarrier();
+    Wr32(Ch->RxInfo, SMD_W_TAIL, Pos);
+    Wr32(Ch->RxInfo, SMD_W_FTAIL, 1);
+    RingWcnssDoorbell(Ext);
+
+    // Patch all-zero BD_ADDR in HCI Command Complete for Read_BD_ADDR (0x1009)
+    // Event: [0x0E, len>=10, ncmd, 0x09, 0x10, 0x00, bd0..bd5]
+    if (CopyLen >= 12 &&
+        OutBuf[0] == 0x0E && OutBuf[3] == 0x09 && OutBuf[4] == 0x10 && OutBuf[5] == 0x00)
+    {
+        BOOLEAN AllZero = TRUE;
+        for (ULONG k = 6; k < 12; k++) {
+            if (OutBuf[k] != 0) {
+                AllZero = FALSE;
+                break;
+            }
+        }
+        if (AllZero) {
+            // Deterministic valid Xiaomi OUI MAC: 64:CC:2E:89:40:01 (LSB first)
+            OutBuf[6]  = 0x01;
+            OutBuf[7]  = 0x40;
+            OutBuf[8]  = 0x89;
+            OutBuf[9]  = 0x2E;
+            OutBuf[10] = 0xCC;
+            OutBuf[11] = 0x64;
+        }
+    }
+
+    *OutLen = CopyLen;
+    return TRUE;
+}
+
+// ============================================================================
+// Pending READ_HCI IRP Queue & 2 ms Polling DPC
+// ============================================================================
+
+static VOID SantoniBtReadCancelRoutine(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    PSANTONI_BT_EXT Ext = (PSANTONI_BT_EXT)DeviceObject->DeviceExtension;
+    KIRQL OldIrql;
+
+    IoReleaseCancelSpinLock(Irp->CancelIrql);
+
+    KeAcquireSpinLock(&Ext->Lock, &OldIrql);
+    RemoveEntryList(&Irp->Tail.Overlay.ListEntry);
+    KeReleaseSpinLock(&Ext->Lock, OldIrql);
+
+    Irp->IoStatus.Status      = STATUS_CANCELLED;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+}
+
+static PIRP DequeuePendingReadIrpLocked(PSANTONI_BT_EXT Ext)
+{
+    while (!IsListEmpty(&Ext->PendingReadIrps)) {
+        PLIST_ENTRY Entry = RemoveHeadList(&Ext->PendingReadIrps);
+        PIRP Irp = CONTAINING_RECORD(Entry, IRP, Tail.Overlay.ListEntry);
+        if (IoSetCancelRoutine(Irp, NULL) != NULL) {
+            return Irp;
+        }
+        // Cancel routine already running; re-initialize link safely so it can unlink cleanly
+        InitializeListHead(&Irp->Tail.Overlay.ListEntry);
+    }
+    return NULL;
+}
+
+static VOID CompleteReadIrpWithPacket(PIRP Irp, UCHAR Type, const UCHAR *Data, ULONG Len)
+{
+    PIO_STACK_LOCATION Sp = IoGetCurrentIrpStackLocation(Irp);
+    ULONG OutLen = Sp->Parameters.DeviceIoControl.OutputBufferLength;
+    PBTHX_HCI_READ_WRITE_CONTEXT Ctx = (PBTHX_HCI_READ_WRITE_CONTEXT)Irp->UserBuffer;
+    ULONG Needed = FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + Len;
+
+    if (Ctx == NULL || OutLen < Needed) {
+        Irp->IoStatus.Status      = STATUS_BUFFER_TOO_SMALL;
+        Irp->IoStatus.Information = 0;
+    } else {
+        Ctx->DataLen = Len;
+        Ctx->Type    = Type;
+        RtlCopyMemory(Ctx->Data, Data, Len);
+        Irp->IoStatus.Status      = STATUS_SUCCESS;
+        Irp->IoStatus.Information = Needed;
+    }
+
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+}
+
+static VOID DeliverOrQueueRxPacket(PSANTONI_BT_EXT Ext, UCHAR Type, const UCHAR *Data, ULONG Len)
+{
+    KIRQL OldIrql;
+    PIRP  Irp = NULL;
+
+    KeAcquireSpinLock(&Ext->Lock, &OldIrql);
+    Irp = DequeuePendingReadIrpLocked(Ext);
+    if (Irp == NULL && Ext->RxCount < RX_QUEUE_CAPACITY) {
+        RX_PACKET *Slot = &Ext->RxRing[Ext->RxHead];
+        Slot->Type   = Type;
+        Slot->Length = Len;
+        RtlCopyMemory(Slot->Data, Data, Len);
+        Ext->RxHead = (Ext->RxHead + 1UL) % RX_QUEUE_CAPACITY;
+        Ext->RxCount++;
+    }
+    KeReleaseSpinLock(&Ext->Lock, OldIrql);
+
+    if (Irp != NULL) {
+        CompleteReadIrpWithPacket(Irp, Type, Data, Len);
+    }
+}
+
+static VOID SantoniBtPollDpc(
+    PKDPC Dpc,
+    PVOID DeferredContext,
+    PVOID SystemArgument1,
+    PVOID SystemArgument2
+)
+{
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+
+    PSANTONI_BT_EXT Ext = (PSANTONI_BT_EXT)DeferredContext;
+    if (!Ext->Started || Ext->Stopping) {
+        return;
+    }
+
+    UCHAR Buf[MAX_HCI_PACKET_SIZE];
+    ULONG Len = 0;
+
+    // Drain up to 8 HCI Event packets from APPS_RIVA_BT_CMD
+    for (ULONG n = 0; n < 8; n++) {
+        if (!SmdReadPacket(Ext, &Ext->CmdCh, Buf, sizeof(Buf), &Len)) {
+            break;
+        }
+        DeliverOrQueueRxPacket(Ext, (UCHAR)HciPacketEvent, Buf, Len);
+    }
+
+    // Drain up to 8 HCI ACL packets from APPS_RIVA_BT_ACL
+    for (ULONG n = 0; n < 8; n++) {
+        if (!SmdReadPacket(Ext, &Ext->AclCh, Buf, sizeof(Buf), &Len)) {
+            break;
+        }
+        DeliverOrQueueRxPacket(Ext, (UCHAR)HciPacketAclData, Buf, Len);
+    }
+}
+
+// ============================================================================
+// BthX IOCTL Dispatcher
+// ============================================================================
+
+static NTSTATUS HandleBthxIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    PSANTONI_BT_EXT    Ext = (PSANTONI_BT_EXT)DeviceObject->DeviceExtension;
+    PIO_STACK_LOCATION Sp  = IoGetCurrentIrpStackLocation(Irp);
+    ULONG              Code = Sp->Parameters.DeviceIoControl.IoControlCode;
+    ULONG              InLen  = Sp->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG              OutLen = Sp->Parameters.DeviceIoControl.OutputBufferLength;
+    PVOID              InBuf  = Sp->Parameters.DeviceIoControl.Type3InputBuffer;
+    PVOID              OutBuf = Irp->UserBuffer;
+
+    switch (Code) {
+        case IOCTL_BTHX_GET_VERSION: {
+            if (OutBuf == NULL || OutLen < sizeof(BTHX_VERSION)) {
+                Irp->IoStatus.Status      = STATUS_BUFFER_TOO_SMALL;
+                Irp->IoStatus.Information = 0;
+            } else {
+                PBTHX_VERSION Ver = (PBTHX_VERSION)OutBuf;
+                Ver->Version = BTHX_DDI_VERSION_1;
+                Irp->IoStatus.Status      = STATUS_SUCCESS;
+                Irp->IoStatus.Information = sizeof(BTHX_VERSION);
+            }
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return Irp->IoStatus.Status;
+        }
+
+        case IOCTL_BTHX_SET_VERSION: {
+            Irp->IoStatus.Status      = STATUS_SUCCESS;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_SUCCESS;
+        }
+
+        case IOCTL_BTHX_QUERY_CAPABILITIES: {
+            if (OutBuf == NULL || OutLen < sizeof(BTHX_CAPABILITIES)) {
+                Irp->IoStatus.Status      = STATUS_BUFFER_TOO_SMALL;
+                Irp->IoStatus.Information = 0;
+            } else {
+                PBTHX_CAPABILITIES Caps = (PBTHX_CAPABILITIES)OutBuf;
+                RtlZeroMemory(Caps, sizeof(*Caps));
+                Caps->MaxAclTransferInSize = 1024;
+                Caps->ScoSupport           = ScoSupportHCIBypass;
+                Caps->MaxScoChannels       = 1;
+                Caps->IsDeviceIdleCapable  = FALSE;
+                Caps->IsDeviceWakeCapable  = FALSE;
+                Irp->IoStatus.Status      = STATUS_SUCCESS;
+                Irp->IoStatus.Information = sizeof(BTHX_CAPABILITIES);
+            }
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return Irp->IoStatus.Status;
+        }
+
+        case IOCTL_BTHX_WRITE_HCI: {
+            if (InBuf == NULL || InLen < FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data)) {
+                Irp->IoStatus.Status      = STATUS_INVALID_PARAMETER;
+                Irp->IoStatus.Information = 0;
+                IoCompleteRequest(Irp, IO_NO_INCREMENT);
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            PBTHX_HCI_READ_WRITE_CONTEXT Ctx = (PBTHX_HCI_READ_WRITE_CONTEXT)InBuf;
+            ULONG PktLen = Ctx->DataLen;
+            if (PktLen == 0 || (FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + PktLen) > InLen) {
+                Irp->IoStatus.Status      = STATUS_INVALID_PARAMETER;
+                Irp->IoStatus.Information = 0;
+                IoCompleteRequest(Irp, IO_NO_INCREMENT);
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            BOOLEAN Ok = FALSE;
+            if (Ctx->Type == (UCHAR)HciPacketCommand) {
+                Ok = SmdWritePacket(Ext, &Ext->CmdCh, Ctx->Data, PktLen);
+            } else if (Ctx->Type == (UCHAR)HciPacketAclData) {
+                Ok = SmdWritePacket(Ext, &Ext->AclCh, Ctx->Data, PktLen);
+            }
+
+            if (Ok) {
+                if (OutBuf != NULL && OutLen >= sizeof(ULONG)) {
+                    *(PULONG)OutBuf = PktLen;
+                    Irp->IoStatus.Information = sizeof(ULONG);
+                } else {
+                    Irp->IoStatus.Information = PktLen;
+                }
+                Irp->IoStatus.Status = STATUS_SUCCESS;
+            } else {
+                Irp->IoStatus.Status      = STATUS_DEVICE_NOT_READY;
+                Irp->IoStatus.Information = 0;
+            }
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return Irp->IoStatus.Status;
+        }
+
+        case IOCTL_BTHX_READ_HCI: {
+            KIRQL OldIrql;
+            BOOLEAN HasPkt = FALSE;
+            RX_PACKET LocalPkt;
+
+            KeAcquireSpinLock(&Ext->Lock, &OldIrql);
+            if (Ext->Stopping) {
+                KeReleaseSpinLock(&Ext->Lock, OldIrql);
+                Irp->IoStatus.Status      = STATUS_CANCELLED;
+                Irp->IoStatus.Information = 0;
+                IoCompleteRequest(Irp, IO_NO_INCREMENT);
+                return STATUS_CANCELLED;
+            }
+
+            if (Ext->RxCount > 0) {
+                LocalPkt = Ext->RxRing[Ext->RxTail];
+                Ext->RxTail = (Ext->RxTail + 1UL) % RX_QUEUE_CAPACITY;
+                Ext->RxCount--;
+                HasPkt = TRUE;
+            } else {
+                IoMarkIrpPending(Irp);
+                IoSetCancelRoutine(Irp, SantoniBtReadCancelRoutine);
+                if (Irp->Cancel && IoSetCancelRoutine(Irp, NULL) != NULL) {
+                    KeReleaseSpinLock(&Ext->Lock, OldIrql);
+                    Irp->IoStatus.Status      = STATUS_CANCELLED;
+                    Irp->IoStatus.Information = 0;
+                    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+                    return STATUS_CANCELLED;
+                }
+                InsertTailList(&Ext->PendingReadIrps, &Irp->Tail.Overlay.ListEntry);
+            }
+            KeReleaseSpinLock(&Ext->Lock, OldIrql);
+
+            if (HasPkt) {
+                CompleteReadIrpWithPacket(Irp, LocalPkt.Type, LocalPkt.Data, LocalPkt.Length);
+                return STATUS_SUCCESS;
+            }
+            return STATUS_PENDING;
+        }
+
+        default:
+            IoSkipCurrentIrpStackLocation(Irp);
+            return IoCallDriver(Ext->LowerDevice, Irp);
+    }
+}
+
+// ============================================================================
+// Hardware Start / Stop
+// ============================================================================
+
+static NTSTATUS SantoniBtStartHardware(PSANTONI_BT_EXT Ext, PCM_RESOURCE_LIST Translated)
+{
+    PHYSICAL_ADDRESS SmemPhys;
+    PHYSICAL_ADDRESS ApcsPhys;
+    ULONG SmemLen = SMEM_PHYS_SIZE;
+    ULONG ApcsLen = APCS_IPC_PHYS_SIZE;
+
+    SmemPhys.QuadPart = SMEM_PHYS_BASE;
+    ApcsPhys.QuadPart = APCS_IPC_PHYS_BASE;
+
+    if (Translated != NULL && Translated->Count > 0) {
+        PCM_PARTIAL_RESOURCE_LIST List = &Translated->List[0].PartialResourceList;
+        ULONG MemIdx = 0;
+        for (ULONG i = 0; i < List->Count; i++) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR Desc = &List->PartialDescriptors[i];
+            if (Desc->Type == CmResourceTypeMemory) {
+                if (MemIdx == 0) {
+                    SmemPhys = Desc->u.Memory.Start;
+                    SmemLen  = Desc->u.Memory.Length;
+                } else if (MemIdx == 1) {
+                    ApcsPhys = Desc->u.Memory.Start;
+                    ApcsLen  = Desc->u.Memory.Length;
+                }
+                MemIdx++;
+            }
+        }
+    }
+
+    Ext->SmemBase = (PUCHAR)MmMapIoSpace(SmemPhys, SmemLen, MmNonCached);
+    Ext->SmemSize = SmemLen;
+    Ext->ApcsIpcBase = (PUCHAR)MmMapIoSpace(ApcsPhys, ApcsLen, MmNonCached);
+    Ext->ApcsIpcSize = ApcsLen;
+
+    if (Ext->SmemBase == NULL || Ext->ApcsIpcBase == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    if (!SmdLocateChannel(Ext, "APPS_RIVA_BT_CMD", &Ext->CmdCh) ||
+        !SmdLocateChannel(Ext, "APPS_RIVA_BT_ACL", &Ext->AclCh))
+    {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    SmdOpenChannel(Ext, &Ext->CmdCh);
+    SmdOpenChannel(Ext, &Ext->AclCh);
+
+    Ext->Stopping = FALSE;
+    Ext->Started  = TRUE;
+
+    LARGE_INTEGER DueTime;
+    DueTime.QuadPart = -20000LL; // 2 ms
+    KeSetTimerEx(&Ext->PollTimer, DueTime, 2, &Ext->PollDpc);
+    return STATUS_SUCCESS;
+}
+
+static VOID SantoniBtStopHardware(PSANTONI_BT_EXT Ext)
+{
+    KIRQL OldIrql;
+    LIST_ENTRY CancelList;
+    InitializeListHead(&CancelList);
+
+    Ext->Stopping = TRUE;
+    Ext->Started  = FALSE;
+
+    KeCancelTimer(&Ext->PollTimer);
+    KeFlushQueuedDpcs();
+
+    KeAcquireSpinLock(&Ext->Lock, &OldIrql);
+    PIRP Irp;
+    while ((Irp = DequeuePendingReadIrpLocked(Ext)) != NULL) {
+        InsertTailList(&CancelList, &Irp->Tail.Overlay.ListEntry);
+    }
+    Ext->RxHead = Ext->RxTail = Ext->RxCount = 0;
+    KeReleaseSpinLock(&Ext->Lock, OldIrql);
+
+    while (!IsListEmpty(&CancelList)) {
+        PLIST_ENTRY E = RemoveHeadList(&CancelList);
+        PIRP P = CONTAINING_RECORD(E, IRP, Tail.Overlay.ListEntry);
+        P->IoStatus.Status      = STATUS_CANCELLED;
+        P->IoStatus.Information = 0;
+        IoCompleteRequest(P, IO_NO_INCREMENT);
+    }
+
+    if (Ext->SmemBase != NULL) {
+        MmUnmapIoSpace(Ext->SmemBase, Ext->SmemSize);
+        Ext->SmemBase = NULL;
+    }
+    if (Ext->ApcsIpcBase != NULL) {
+        MmUnmapIoSpace(Ext->ApcsIpcBase, Ext->ApcsIpcSize);
+        Ext->ApcsIpcBase = NULL;
+    }
+}
+
+// ============================================================================
+// WDM PnP / Power / Dispatch Boilerplate
+// ============================================================================
+
+static NTSTATUS ForwardSyncCompletion(PDEVICE_OBJECT DevObj, PIRP Irp, PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DevObj);
+    UNREFERENCED_PARAMETER(Irp);
+    KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+static NTSTATUS ForwardIrpSynchronously(PDEVICE_OBJECT LowerDevice, PIRP Irp)
+{
+    KEVENT Event;
+    KeInitializeEvent(&Event, NotificationEvent, FALSE);
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoSetCompletionRoutine(Irp, ForwardSyncCompletion, &Event, TRUE, TRUE, TRUE);
+    NTSTATUS Status = IoCallDriver(LowerDevice, Irp);
+    if (Status == STATUS_PENDING) {
+        KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
+        Status = Irp->IoStatus.Status;
+    }
+    return Status;
+}
+
+static NTSTATUS SantoniBtDispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    PSANTONI_BT_EXT    Ext = (PSANTONI_BT_EXT)DeviceObject->DeviceExtension;
+    PIO_STACK_LOCATION Sp  = IoGetCurrentIrpStackLocation(Irp);
+    NTSTATUS           Status;
+
+    switch (Sp->MinorFunction) {
+        case IRP_MN_START_DEVICE:
+            Status = ForwardIrpSynchronously(Ext->LowerDevice, Irp);
+            if (NT_SUCCESS(Status)) {
+                Status = SantoniBtStartHardware(Ext, Sp->Parameters.StartDevice.AllocatedResourcesTranslated);
+            }
+            Irp->IoStatus.Status = Status;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return Status;
+
+        case IRP_MN_STOP_DEVICE:
+        case IRP_MN_SURPRISE_REMOVAL:
+            SantoniBtStopHardware(Ext);
+            IoSkipCurrentIrpStackLocation(Irp);
+            return IoCallDriver(Ext->LowerDevice, Irp);
+
+        case IRP_MN_REMOVE_DEVICE:
+            SantoniBtStopHardware(Ext);
+            IoSkipCurrentIrpStackLocation(Irp);
+            Status = IoCallDriver(Ext->LowerDevice, Irp);
+            IoDetachDevice(Ext->LowerDevice);
+            IoDeleteDevice(DeviceObject);
+            return Status;
+
+        default:
+            IoSkipCurrentIrpStackLocation(Irp);
+            return IoCallDriver(Ext->LowerDevice, Irp);
+    }
+}
+
+static NTSTATUS SantoniBtDispatchPower(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    PSANTONI_BT_EXT Ext = (PSANTONI_BT_EXT)DeviceObject->DeviceExtension;
+    PoStartNextPowerIrp(Irp);
+    IoSkipCurrentIrpStackLocation(Irp);
+    return PoCallDriver(Ext->LowerDevice, Irp);
+}
+
+static NTSTATUS SantoniBtDispatchPassThrough(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    PSANTONI_BT_EXT Ext = (PSANTONI_BT_EXT)DeviceObject->DeviceExtension;
+    IoSkipCurrentIrpStackLocation(Irp);
+    return IoCallDriver(Ext->LowerDevice, Irp);
+}
+
+static NTSTATUS SantoniBtAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Pdo)
+{
+    PDEVICE_OBJECT Fdo = NULL;
+    NTSTATUS Status = IoCreateDevice(
+        DriverObject,
+        sizeof(SANTONI_BT_EXT),
+        NULL,
+        FILE_DEVICE_BLUETOOTH,
+        0,
+        FALSE,
+        &Fdo
+    );
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+
+    PSANTONI_BT_EXT Ext = (PSANTONI_BT_EXT)Fdo->DeviceExtension;
+    RtlZeroMemory(Ext, sizeof(*Ext));
+    Ext->Pdo = Pdo;
+    KeInitializeSpinLock(&Ext->Lock);
+    InitializeListHead(&Ext->PendingReadIrps);
+    KeInitializeTimer(&Ext->PollTimer);
+    KeInitializeDpc(&Ext->PollDpc, SantoniBtPollDpc, Ext);
+
+    Ext->LowerDevice = IoAttachDeviceToDeviceStack(Fdo, Pdo);
+    if (Ext->LowerDevice == NULL) {
+        IoDeleteDevice(Fdo);
+        return STATUS_NO_SUCH_DEVICE;
+    }
+
+    Fdo->Flags |= (Ext->LowerDevice->Flags & (DO_POWER_PAGABLE | DO_POWER_INRUSH));
+    Fdo->Flags &= ~DO_DEVICE_INITIALIZING;
+    return STATUS_SUCCESS;
+}
+
+static VOID SantoniBtUnload(PDRIVER_OBJECT DriverObject)
+{
+    UNREFERENCED_PARAMETER(DriverObject);
+}
+
+NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
+{
+    UNREFERENCED_PARAMETER(RegistryPath);
+
+    for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) {
+        DriverObject->MajorFunction[i] = SantoniBtDispatchPassThrough;
+    }
+
+    DriverObject->MajorFunction[IRP_MJ_PNP]                     = SantoniBtDispatchPnp;
+    DriverObject->MajorFunction[IRP_MJ_POWER]                   = SantoniBtDispatchPower;
+    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL]          = HandleBthxIoctl;
+    DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = HandleBthxIoctl;
+    DriverObject->DriverExtension->AddDevice                    = SantoniBtAddDevice;
+    DriverObject->DriverUnload                                  = SantoniBtUnload;
+
+    return STATUS_SUCCESS;
+}

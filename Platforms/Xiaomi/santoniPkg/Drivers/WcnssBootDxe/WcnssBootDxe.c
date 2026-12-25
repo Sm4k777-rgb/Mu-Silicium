@@ -809,7 +809,6 @@ TryBootWcnssFromRoot (
     "WCNSS: 7.DONE auth=%ld/%lu BT=%d/%d C=%d p%u=%x/%x\n",
     AuthRet, AuthRes, BtCmdCh, BtAclCh, CtrlCh, WcnHost, WcnPartU, WcnPartC
     ));
-  MicroSecondDelay (3000000);
 }
 
 STATIC
