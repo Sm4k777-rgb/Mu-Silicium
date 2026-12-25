@@ -79,6 +79,12 @@
   #
   KeypadDeviceLib|santoniPkg/Library/KeypadDeviceLib/KeypadDeviceLib.inf
 
+  #
+  # Hardware Reset / Shutdown (PM8937 PON + PS_HOLD)
+  #
+  HwResetSystemLib|santoniPkg/Library/QcomResetSystemLib/QcomResetSystemLib.inf
+  ResetSystemLib|santoniPkg/Library/QcomResetSystemLib/QcomResetSystemLib.inf
+
 [Components]
   #
   # ACPI Tables
