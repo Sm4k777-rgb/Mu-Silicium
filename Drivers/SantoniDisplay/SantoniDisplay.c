@@ -222,8 +222,14 @@ static VOID WledInit(PSANTONI_DEVICE_CONTEXT Ctx)
                 if (SpmiReadByte(Ctx->WledSinkVa, WLED4_SINK_REG_BRIGHT(s), &lsb) &&
                     SpmiReadByte(Ctx->WledSinkVa, (UCHAR)(WLED4_SINK_REG_BRIGHT(s) + 1), &msb)) {
                     ULONG raw = ((ULONG)(msb & 0x0FU) << 8) | (ULONG)lsb;
+                    ULONG pct;
                     if (raw > 4095) raw = 4095;
-                    Ctx->CurrentBrightness = (UCHAR)((raw * 100UL + 2047UL) / 4095UL);
+                    for (pct = 0; pct < 100; pct++) {
+                        if (24UL + (pct * pct * 4071UL) / 10000UL >= raw) {
+                            break;
+                        }
+                    }
+                    Ctx->CurrentBrightness = (UCHAR)pct;
                 }
                 break;
             }
@@ -861,10 +867,11 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
         case DXGKQAITYPE_DRIVERCAPS:
         {
             DXGK_DRIVERCAPS *caps = (DXGK_DRIVERCAPS *)pQueryAdapterInfo->pOutputData;
-            if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_DRIVERCAPS)) {
+            SIZE_T minSize = RTL_SIZEOF_THROUGH_FIELD(DXGK_DRIVERCAPS, SupportSmoothRotation);
+            if (pQueryAdapterInfo->OutputDataSize < minSize) {
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            RtlZeroMemory(caps, sizeof(DXGK_DRIVERCAPS));
+            RtlZeroMemory(caps, pQueryAdapterInfo->OutputDataSize);
             caps->HighestAcceptableAddress.QuadPart = -1;
             caps->WDDMVersion = DXGKDDI_WDDMv1_2;
             caps->SupportNonVGA = TRUE;
@@ -872,6 +879,11 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
             caps->MaxPointerWidth = 0;
             caps->MaxPointerHeight = 0;
             caps->PointerCaps.Value = 0;
+            return STATUS_SUCCESS;
+        }
+        case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:
+        {
+            RtlZeroMemory(pQueryAdapterInfo->pOutputData, pQueryAdapterInfo->OutputDataSize);
             return STATUS_SUCCESS;
         }
         default:
@@ -1130,23 +1142,35 @@ static NTSTATUS APIENTRY SantoniEnumVidPnCofuncModality(
             AddTargetModeForPath(ctx, vidPnIf, pArg->hConstrainingVidPn, path->VidPnTargetId);
         }
 
-        // Report rotation & scaling support
+        // Report rotation & scaling support when unpinned and not pivot
         {
-            D3DKMDT_VIDPN_PRESENT_PATH_SCALING_SUPPORT scaling;
-            D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT rotation;
-            RtlZeroMemory(&scaling, sizeof(scaling));
-            RtlZeroMemory(&rotation, sizeof(rotation));
-            scaling.Identity = 1;
-            rotation.Identity = 1;
-            rotation.Rotate90 = 1;
-            rotation.Rotate180 = 1;
-            rotation.Rotate270 = 1;
+            BOOLEAN updatePath = FALSE;
+            D3DKMDT_VIDPN_PRESENT_PATH updated = *path;
 
-            if (path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED ||
-                path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED) {
-                D3DKMDT_VIDPN_PRESENT_PATH updated = *path;
-                updated.ContentTransformation.ScalingSupport = scaling;
-                updated.ContentTransformation.RotationSupport = rotation;
+            if (path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED &&
+                !(pArg->EnumPivotType == D3DKMDT_EPT_SCALING &&
+                  pArg->EnumPivot.VidPnSourceId == path->VidPnSourceId &&
+                  pArg->EnumPivot.VidPnTargetId == path->VidPnTargetId)) {
+                RtlZeroMemory(&updated.ContentTransformation.ScalingSupport,
+                              sizeof(updated.ContentTransformation.ScalingSupport));
+                updated.ContentTransformation.ScalingSupport.Identity = 1;
+                updatePath = TRUE;
+            }
+
+            if (path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED &&
+                !(pArg->EnumPivotType == D3DKMDT_EPT_ROTATION &&
+                  pArg->EnumPivot.VidPnSourceId == path->VidPnSourceId &&
+                  pArg->EnumPivot.VidPnTargetId == path->VidPnTargetId)) {
+                RtlZeroMemory(&updated.ContentTransformation.RotationSupport,
+                              sizeof(updated.ContentTransformation.RotationSupport));
+                updated.ContentTransformation.RotationSupport.Identity = 1;
+                updated.ContentTransformation.RotationSupport.Rotate90 = 1;
+                updated.ContentTransformation.RotationSupport.Rotate180 = 1;
+                updated.ContentTransformation.RotationSupport.Rotate270 = 1;
+                updatePath = TRUE;
+            }
+
+            if (updatePath) {
                 topoIf->pfnUpdatePathSupportInfo(topo, &updated);
             }
         }
