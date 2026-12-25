@@ -247,9 +247,9 @@ InitClusterClocks (VOID)
   UINT32 C1Cfg = MmioRead32 (APCS_C1_CFG_RCGR);
   UINT32 SafeCfg = ((C1Cfg & 0x700) != 0) ? C1Cfg : 0x00000401;
 
-  // Raise both clusters safely to 1094.4 MHz (L = 57 * 19.2 MHz, nominal boot voltage)
+  // Cluster 0: 1094.4 MHz (L = 57, max spec), Cluster 1: 1401.6 MHz (L = 73, max spec)
   EnableA53PllAndSwitch (APCS_PLL0_BASE, APCS_C0_CMD_RCGR, SafeCfg, 57);
-  EnableA53PllAndSwitch (APCS_PLL1_BASE, APCS_C1_CMD_RCGR, SafeCfg, 57);
+  EnableA53PllAndSwitch (APCS_PLL1_BASE, APCS_C1_CMD_RCGR, SafeCfg, 73);
 }
 
 VOID
