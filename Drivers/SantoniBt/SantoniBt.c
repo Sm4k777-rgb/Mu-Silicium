@@ -60,7 +60,7 @@
 #define SMD_PKT_HDR_SIZE            20U
 
 #define MAX_HCI_PACKET_SIZE         1040U
-#define RX_QUEUE_CAPACITY           64U
+#define RX_QUEUE_CAPACITY           32U
 
 #pragma pack(push, 1)
 typedef struct _SMEM_PTABLE_ENTRY {
@@ -125,6 +125,14 @@ typedef struct _RX_PACKET {
     UCHAR Data[MAX_HCI_PACKET_SIZE];
 } RX_PACKET;
 
+typedef struct _RX_CHANNEL_QUEUE {
+    LIST_ENTRY PendingIrps;
+    RX_PACKET  Ring[RX_QUEUE_CAPACITY];
+    ULONG      Head;
+    ULONG      Tail;
+    ULONG      Count;
+} RX_CHANNEL_QUEUE, *PRX_CHANNEL_QUEUE;
+
 typedef struct _SANTONI_BT_EXT {
     PDEVICE_OBJECT LowerDevice;
     PDEVICE_OBJECT Pdo;
@@ -138,12 +146,8 @@ typedef struct _SANTONI_BT_EXT {
     SMD_CHANNEL    AclCh;          // APPS_RIVA_BT_ACL
 
     KSPIN_LOCK     Lock;
-    LIST_ENTRY     PendingReadIrps;
-
-    RX_PACKET      RxRing[RX_QUEUE_CAPACITY];
-    ULONG          RxHead;
-    ULONG          RxTail;
-    ULONG          RxCount;
+    RX_CHANNEL_QUEUE EventQ;       // IOCTL_BTHX_READ_HCI (Type == HciPacketEvent)
+    RX_CHANNEL_QUEUE AclQ;         // IOCTL_BTHX_READ_HCI (Type == HciPacketAclData)
 
     KTIMER         PollTimer;
     KDPC           PollDpc;
@@ -631,10 +635,10 @@ static VOID SantoniBtReadCancelRoutine(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
 }
 
-static PIRP DequeuePendingReadIrpLocked(PSANTONI_BT_EXT Ext)
+static PIRP DequeuePendingReadIrpLocked(PRX_CHANNEL_QUEUE Q)
 {
-    while (!IsListEmpty(&Ext->PendingReadIrps)) {
-        PLIST_ENTRY Entry = RemoveHeadList(&Ext->PendingReadIrps);
+    while (!IsListEmpty(&Q->PendingIrps)) {
+        PLIST_ENTRY Entry = RemoveHeadList(&Q->PendingIrps);
         PIRP Irp = CONTAINING_RECORD(Entry, IRP, Tail.Overlay.ListEntry);
         if (IoSetCancelRoutine(Irp, NULL) != NULL) {
             return Irp;
@@ -672,16 +676,17 @@ static VOID DeliverOrQueueRxPacket(PSANTONI_BT_EXT Ext, UCHAR Type, const UCHAR 
 {
     KIRQL OldIrql;
     PIRP  Irp = NULL;
+    PRX_CHANNEL_QUEUE Q = (Type == (UCHAR)HciPacketAclData) ? &Ext->AclQ : &Ext->EventQ;
 
     KeAcquireSpinLock(&Ext->Lock, &OldIrql);
-    Irp = DequeuePendingReadIrpLocked(Ext);
-    if (Irp == NULL && Ext->RxCount < RX_QUEUE_CAPACITY) {
-        RX_PACKET *Slot = &Ext->RxRing[Ext->RxHead];
+    Irp = DequeuePendingReadIrpLocked(Q);
+    if (Irp == NULL && Q->Count < RX_QUEUE_CAPACITY) {
+        RX_PACKET *Slot = &Q->Ring[Q->Head];
         Slot->Type   = Type;
         Slot->Length = Len;
         RtlCopyMemory(Slot->Data, Data, Len);
-        Ext->RxHead = (Ext->RxHead + 1UL) % RX_QUEUE_CAPACITY;
-        Ext->RxCount++;
+        Q->Head = (Q->Head + 1UL) % RX_QUEUE_CAPACITY;
+        Q->Count++;
     }
     KeReleaseSpinLock(&Ext->Lock, OldIrql);
 
@@ -849,6 +854,13 @@ static NTSTATUS HandleBthxIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             BOOLEAN HasPkt = FALSE;
             RX_PACKET LocalPkt;
 
+            // IOCTL_BTHX_READ_HCI input buffer specifies the requested HCI packet type (Event vs ACL)
+            UCHAR ReqType = (UCHAR)HciPacketEvent;
+            if (InBuf != NULL && InLen >= sizeof(UCHAR)) {
+                ReqType = *(PUCHAR)InBuf;
+            }
+            PRX_CHANNEL_QUEUE Q = (ReqType == (UCHAR)HciPacketAclData) ? &Ext->AclQ : &Ext->EventQ;
+
             KeAcquireSpinLock(&Ext->Lock, &OldIrql);
             if (Ext->Stopping) {
                 KeReleaseSpinLock(&Ext->Lock, OldIrql);
@@ -858,10 +870,10 @@ static NTSTATUS HandleBthxIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
                 return STATUS_CANCELLED;
             }
 
-            if (Ext->RxCount > 0) {
-                LocalPkt = Ext->RxRing[Ext->RxTail];
-                Ext->RxTail = (Ext->RxTail + 1UL) % RX_QUEUE_CAPACITY;
-                Ext->RxCount--;
+            if (Q->Count > 0) {
+                LocalPkt = Q->Ring[Q->Tail];
+                Q->Tail = (Q->Tail + 1UL) % RX_QUEUE_CAPACITY;
+                Q->Count--;
                 HasPkt = TRUE;
             } else {
                 IoMarkIrpPending(Irp);
@@ -873,7 +885,7 @@ static NTSTATUS HandleBthxIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
                     IoCompleteRequest(Irp, IO_NO_INCREMENT);
                     return STATUS_CANCELLED;
                 }
-                InsertTailList(&Ext->PendingReadIrps, &Irp->Tail.Overlay.ListEntry);
+                InsertTailList(&Q->PendingIrps, &Irp->Tail.Overlay.ListEntry);
             }
             KeReleaseSpinLock(&Ext->Lock, OldIrql);
 
@@ -968,10 +980,14 @@ static VOID SantoniBtStopHardware(PSANTONI_BT_EXT Ext)
 
     KeAcquireSpinLock(&Ext->Lock, &OldIrql);
     PIRP Irp;
-    while ((Irp = DequeuePendingReadIrpLocked(Ext)) != NULL) {
+    while ((Irp = DequeuePendingReadIrpLocked(&Ext->EventQ)) != NULL) {
         InsertTailList(&CancelList, &Irp->Tail.Overlay.ListEntry);
     }
-    Ext->RxHead = Ext->RxTail = Ext->RxCount = 0;
+    while ((Irp = DequeuePendingReadIrpLocked(&Ext->AclQ)) != NULL) {
+        InsertTailList(&CancelList, &Irp->Tail.Overlay.ListEntry);
+    }
+    Ext->EventQ.Head = Ext->EventQ.Tail = Ext->EventQ.Count = 0;
+    Ext->AclQ.Head   = Ext->AclQ.Tail   = Ext->AclQ.Count   = 0;
     KeReleaseSpinLock(&Ext->Lock, OldIrql);
 
     while (!IsListEmpty(&CancelList)) {
@@ -1092,7 +1108,8 @@ static NTSTATUS SantoniBtAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT P
     RtlZeroMemory(Ext, sizeof(*Ext));
     Ext->Pdo = Pdo;
     KeInitializeSpinLock(&Ext->Lock);
-    InitializeListHead(&Ext->PendingReadIrps);
+    InitializeListHead(&Ext->EventQ.PendingIrps);
+    InitializeListHead(&Ext->AclQ.PendingIrps);
     KeInitializeTimer(&Ext->PollTimer);
     KeInitializeDpc(&Ext->PollDpc, SantoniBtPollDpc, Ext);
 
