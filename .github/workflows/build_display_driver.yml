@@ -23,9 +23,9 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path packages | Out-Null
-          nuget install Microsoft.Windows.WDK.ARM64 -OutputDirectory packages -NonInteractive
-          nuget install Microsoft.Windows.SDK.CPP.arm64 -OutputDirectory packages -NonInteractive
-          nuget install Microsoft.Windows.SDK.CPP -OutputDirectory packages -NonInteractive
+          nuget install Microsoft.Windows.WDK.ARM64 -Version 10.0.26100.3323 -OutputDirectory packages -NonInteractive
+          nuget install Microsoft.Windows.SDK.CPP.arm64 -Version 10.0.26100.3323 -OutputDirectory packages -NonInteractive
+          nuget install Microsoft.Windows.SDK.CPP -Version 10.0.26100.3323 -OutputDirectory packages -NonInteractive
 
       - name: Compile SantoniDisplay.sys (ARM64) and Test-Sign Package
         shell: pwsh
@@ -45,12 +45,15 @@ jobs:
             throw "vcvarsamd64_arm64.bat not found at $vcVars"
           }
 
-          # Locate unpacked WDK/SDK headers & ARM64 kernel libs
-          $kmInc   = (Get-ChildItem packages -Recurse -Directory -Filter "km"     | Where-Object { Test-Path (Join-Path $_.FullName "dispmprt.h") } | Select-Object -First 1).FullName
+          # Locate unpacked WDK/SDK headers & ARM64 kernel libs (prefer WDK headers first so versions match!)
+          $wdkPkg  = (Get-ChildItem packages -Directory -Filter "Microsoft.Windows.WDK.ARM64.*" | Select-Object -First 1).FullName
+          $sdkPkg  = (Get-ChildItem packages -Directory -Filter "Microsoft.Windows.SDK.CPP.*" | Where-Object { $_.Name -notlike "*arm64*" } | Select-Object -First 1).FullName
+          $kmInc   = (Get-ChildItem $wdkPkg -Recurse -Directory -Filter "km"     | Where-Object { Test-Path (Join-Path $_.FullName "dispmprt.h") } | Select-Object -First 1).FullName
           $crtInc  = Join-Path $kmInc "crt"
-          $shrInc  = (Get-ChildItem packages -Recurse -Directory -Filter "shared" | Where-Object { Test-Path (Join-Path $_.FullName "d3dkmddi.h") } | Select-Object -First 1).FullName
-          $umInc   = (Get-ChildItem packages -Recurse -Directory -Filter "um"     | Where-Object { Test-Path (Join-Path $_.FullName "winapifamily.h") } | Select-Object -First 1).FullName
-          $kmLib   = (Get-ChildItem packages -Recurse -Directory -Filter "arm64"  | Where-Object { Test-Path (Join-Path $_.FullName "displib.lib") } | Select-Object -First 1).FullName
+          $wdkShr  = (Get-ChildItem $wdkPkg -Recurse -Directory -Filter "shared" | Select-Object -First 1).FullName
+          $sdkShr  = (Get-ChildItem $sdkPkg -Recurse -Directory -Filter "shared" | Select-Object -First 1).FullName
+          $sdkUm   = (Get-ChildItem $sdkPkg -Recurse -Directory -Filter "um"     | Select-Object -First 1).FullName
+          $kmLib   = (Get-ChildItem $wdkPkg -Recurse -Directory -Filter "arm64"  | Where-Object { Test-Path (Join-Path $_.FullName "displib.lib") } | Select-Object -First 1).FullName
           $inf2cat = (Get-ChildItem packages -Recurse -Filter "inf2cat.exe"       | Select-Object -First 1).FullName
           $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*\x64\*" } | Select-Object -First 1).FullName
           if (-not $signtool) {
@@ -58,7 +61,8 @@ jobs:
           }
 
           Write-Host "KM Inc:   $kmInc"
-          Write-Host "Shared:   $shrInc"
+          Write-Host "WDK Shr:  $wdkShr"
+          Write-Host "SDK Shr:  $sdkShr"
           Write-Host "KM Lib:   $kmLib"
           Write-Host "Inf2Cat:  $inf2cat"
           Write-Host "SignTool: $signtool"
@@ -73,8 +77,8 @@ jobs:
           call "$vcVars"
           if errorlevel 1 exit /b 1
           cl.exe /nologo /TC /kernel /GS- /W3 /O2 /Oi /Gy /GF ^
-            /D_ARM64_ /DARM64 /D_KERNEL_MODE /DNTDDI_VERSION=0x0A00000C /D_WIN32_WINNT=0x0A00 ^
-            /I"$kmInc" /I"$crtInc" /I"$shrInc" /I"$umInc" ^
+            /D_ARM64_ /DARM64 /DNTDDI_VERSION=0x0A00000C /D_WIN32_WINNT=0x0A00 ^
+            /I"$kmInc" /I"$crtInc" /I"$wdkShr" /I"$sdkShr" /I"$sdkUm" ^
             /c /Fo"$outDir\SantoniDisplay.obj" "Drivers\SantoniDisplay\SantoniDisplay.c"
           if errorlevel 1 exit /b 1
           link.exe /nologo /MACHINE:ARM64 /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:DriverEntry ^

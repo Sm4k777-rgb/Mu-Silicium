@@ -1313,7 +1313,7 @@ static NTSTATUS APIENTRY SantoniPresentDisplayOnly(
         return STATUS_SUCCESS;
     }
 
-    rot = pArg->Flags.Rotate ? pArg->Rotate : ctx->CurrentRotation;
+    rot = pArg->Flags.Rotate ? ctx->CurrentRotation : D3DKMDT_VPPR_IDENTITY;
     if (rot == D3DKMDT_VPPR_UNINITIALIZED || rot == D3DKMDT_VPPR_UNPINNED) {
         rot = D3DKMDT_VPPR_IDENTITY;
     }
