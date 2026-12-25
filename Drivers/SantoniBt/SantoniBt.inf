@@ -10,7 +10,7 @@ Class       = Bluetooth
 ClassGuid   = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
 Provider    = %ManufacturerName%
 CatalogFile = SantoniBt.cat
-DriverVer   = 12/25/2026,1.0.2.0
+DriverVer   = 12/25/2026,1.0.3.0
 PnpLockdown = 1
 
 [DestinationDirs]

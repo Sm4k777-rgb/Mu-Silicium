@@ -168,7 +168,7 @@ static VOID WriteRegDword(PCWSTR Name, ULONG Value)
     }
     RtlWriteRegistryValue(
         RTL_REGISTRY_SERVICES,
-        L"SantoniBt\\Parameters",
+        L"SantoniBt",
         Name,
         REG_DWORD,
         &Value,
@@ -181,24 +181,24 @@ static VOID FlushTelemetry(PSANTONI_BT_EXT Ext)
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return;
     }
-    WriteRegDword(L"InfoSize",  Ext->DbgInfoSize);
-    WriteRegDword(L"Swapped",   Ext->DbgSwapped);
-    WriteRegDword(L"OpenSt",    Ext->DbgOpenSt);
-    WriteRegDword(L"IoctlMask", Ext->DbgIoctlMask);
-    WriteRegDword(L"TxCount",   Ext->DbgTxCount);
-    WriteRegDword(L"RxCount",   Ext->DbgRxCount);
-    WriteRegDword(L"LastTx",    Ext->DbgLastTx);
-    WriteRegDword(L"LastRx",    Ext->DbgLastRx);
-    if (Ext->CmdCh.Valid) {
+    WriteRegDword(L"DbgInfoSize",  Ext->DbgInfoSize);
+    WriteRegDword(L"DbgSwapped",   Ext->DbgSwapped);
+    WriteRegDword(L"DbgOpenSt",    Ext->DbgOpenSt);
+    WriteRegDword(L"DbgIoctlMask", Ext->DbgIoctlMask);
+    WriteRegDword(L"DbgTxCount",   Ext->DbgTxCount);
+    WriteRegDword(L"DbgRxCount",   Ext->DbgRxCount);
+    WriteRegDword(L"DbgLastTx",    Ext->DbgLastTx);
+    WriteRegDword(L"DbgLastRx",    Ext->DbgLastRx);
+    if (Ext->SmemBase != NULL && Ext->CmdCh.Valid) {
         ULONG CurSt = (SmdGetState(&Ext->CmdCh, Ext->CmdCh.TxInfo) << 16) |
                       (SmdGetState(&Ext->CmdCh, Ext->CmdCh.RxInfo) & 0xFFFFUL);
         ULONG TxP   = (SmdGetHead(&Ext->CmdCh, Ext->CmdCh.TxInfo) << 16) |
                       (SmdGetTail(&Ext->CmdCh, Ext->CmdCh.TxInfo) & 0xFFFFUL);
         ULONG RxP   = (SmdGetHead(&Ext->CmdCh, Ext->CmdCh.RxInfo) << 16) |
                       (SmdGetTail(&Ext->CmdCh, Ext->CmdCh.RxInfo) & 0xFFFFUL);
-        WriteRegDword(L"CmdSt",     CurSt);
-        WriteRegDword(L"CmdTxPtrs", TxP);
-        WriteRegDword(L"CmdRxPtrs", RxP);
+        WriteRegDword(L"DbgCmdSt",     CurSt);
+        WriteRegDword(L"DbgCmdTxPtrs", TxP);
+        WriteRegDword(L"DbgCmdRxPtrs", RxP);
     }
 }
 
@@ -981,6 +981,9 @@ static VOID SantoniBtStopHardware(PSANTONI_BT_EXT Ext)
         P->IoStatus.Information = 0;
         IoCompleteRequest(P, IO_NO_INCREMENT);
     }
+
+    Ext->CmdCh.Valid = FALSE;
+    Ext->AclCh.Valid = FALSE;
 
     if (Ext->SmemBase != NULL) {
         MmUnmapIoSpace(Ext->SmemBase, Ext->SmemSize);
