@@ -103,6 +103,14 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
             })
 
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
+
+            // Mark slot 0 memory function as non-removable so Windows sdbus.sys
+            // probes the MicroSD card without requiring a TLMM GPIO CD driver.
+            Device (SDCD)
+            {
+                Name (_ADR, 8)
+                Name (_RMV, 0)
+            }
         }
 
         // USB HS (0x078DB100)

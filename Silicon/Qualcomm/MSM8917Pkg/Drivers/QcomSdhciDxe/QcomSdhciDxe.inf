@@ -25,6 +25,9 @@
   DebugLib
   IoLib
 
+[Guids]
+  gEfiEventExitBootServicesGuid
+
 [Protocols]
   gEfiSdMmcPassThruProtocolGuid
   gEfiDevicePathProtocolGuid

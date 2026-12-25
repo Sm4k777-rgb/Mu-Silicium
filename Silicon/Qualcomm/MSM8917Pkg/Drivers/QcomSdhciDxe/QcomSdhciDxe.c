@@ -1,5 +1,6 @@
 #include <Uefi.h>
 
+#include <Guid/EventGroup.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
@@ -1618,11 +1619,24 @@ QcomSdhciIdentifySd (
 
 STATIC
 VOID
+EFIAPI
+QcomSdhciSd2ExitBootServices (
+  IN EFI_EVENT Event,
+  IN VOID     *Context
+  )
+{
+  // Hand off GCC_SDCC2_APPS at 50 MHz (GPLL0 / 16) for Windows sdbus.sys (matching SDC1)
+  SdhciMsmSetAppsClockXo (GCC_SDCC2_OFFSET, 0x0000011F);
+}
+
+STATIC
+VOID
 QcomSdhciInitSd2 (VOID)
 {
   EFI_STATUS                   Status;
   EFI_MEMORY_REGION_DESCRIPTOR Sdhci2Region;
   QCOM_SDHCI_PRIVATE          *SdPrivate;
+  EFI_EVENT                    ExitBootServicesEvent;
 
   Status = LocateMemoryRegionByName ("SDHCI2", &Sdhci2Region);
   if (EFI_ERROR (Status) || Sdhci2Region.Address == 0) {
@@ -1663,6 +1677,16 @@ QcomSdhciInitSd2 (VOID)
   // Enable GCC SDCC2 AHB + APPS clocks at 400 kHz
   SdhciMsmEnableClocks (GCC_SDCC2_OFFSET);
   DEBUG ((EFI_D_ERROR, "QcomSdhci: SD2 clks ok\n"));
+
+  // Ensure SDCC2 APPS clock is raised to 50 MHz before handing off to Windows
+  gBS->CreateEventEx (
+         EVT_NOTIFY_SIGNAL,
+         TPL_CALLBACK,
+         QcomSdhciSd2ExitBootServices,
+         NULL,
+         &gEfiEventExitBootServicesGuid,
+         &ExitBootServicesEvent
+         );
 
   // 1. Reset Qualcomm SDCC2 Core
   MmioOr32 (SdPrivate->CoreBase + MCI_POWER, MCI_POWER_SW_RST);
