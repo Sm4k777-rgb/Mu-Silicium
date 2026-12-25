@@ -70,6 +70,8 @@
 #define CORE_PWRCTL_BUS_SUCCESS     BIT0
 #define CORE_PWRCTL_IO_SUCCESS      BIT2
 #define SDHCI_REG_VENDOR_SPEC       0x10C
+#define SDHCI_REG_VENDOR_SPEC_CAP0  0x11C
+#define SDHCI_REG_VENDOR_SPEC_CAP1  0x120
 #define CORE_VENDOR_SPEC_POR_VAL    0x00000A9C
 #define SDHCI_VENDOR_IO_PAD_SW_EN   BIT15
 #define SDHCI_VENDOR_IO_PAD_SW_1P8V BIT16
@@ -101,6 +103,8 @@
 #define SDHCI_REG_ERR_INT_STATUS_EN 0x36
 #define SDHCI_REG_INT_SIGNAL_EN     0x38
 #define SDHCI_REG_HOST_CONTROL2     0x3E
+#define SDHCI_REG_CAPABILITIES      0x40
+#define SDHCI_REG_CAPABILITIES_1    0x44
 
 //
 // Present State Bits
@@ -1617,6 +1621,24 @@ QcomSdhciIdentifySd (
   return EFI_SUCCESS;
 }
 
+STATIC UINTN mSd2HcBase = 0;
+
+STATIC
+VOID
+SdhciMsmDisableSd2Uhs18v (
+  IN UINTN HcBase
+  )
+{
+  // Strip 1.8V (BIT26) and UHS-I SDR50/SDR104/DDR50 (CAP1 bits 0..2, 13) so Windows
+  // sdbus.sys stays at 3.0V High Speed and never sends CMD11 (PM8937 L12 has no Win PMIC driver).
+  UINT32 Cap0 = MmioRead32 (HcBase + SDHCI_REG_CAPABILITIES);
+  UINT32 Cap1 = MmioRead32 (HcBase + SDHCI_REG_CAPABILITIES_1);
+  Cap0 = (Cap0 & ~BIT26) | BIT24 | BIT25;
+  Cap1 = Cap1 & ~(BIT0 | BIT1 | BIT2 | BIT13);
+  MmioWrite32 (HcBase + SDHCI_REG_VENDOR_SPEC_CAP0, Cap0);
+  MmioWrite32 (HcBase + SDHCI_REG_VENDOR_SPEC_CAP1, Cap1);
+}
+
 STATIC
 VOID
 EFIAPI
@@ -1627,6 +1649,9 @@ QcomSdhciSd2ExitBootServices (
 {
   // Hand off GCC_SDCC2_APPS at 50 MHz (GPLL0 / 16) for Windows sdbus.sys (matching SDC1)
   SdhciMsmSetAppsClockXo (GCC_SDCC2_OFFSET, 0x0000011F);
+  if (mSd2HcBase != 0) {
+    SdhciMsmDisableSd2Uhs18v (mSd2HcBase);
+  }
 }
 
 STATIC
@@ -1654,6 +1679,7 @@ QcomSdhciInitSd2 (VOID)
   SdPrivate->Signature                = QCOM_SDHCI_SIGNATURE;
   SdPrivate->CoreBase                 = (UINTN)Sdhci2Region.Address;
   SdPrivate->HcBase                   = SdPrivate->CoreBase + 0x900;
+  mSd2HcBase                          = SdPrivate->HcBase;
   SdPrivate->IsSd                     = TRUE;
   SdPrivate->PassThru.IoAlign         = sizeof (UINT32);
   SdPrivate->PassThru.PassThru        = QcomSdhciPassThru;
@@ -1712,6 +1738,7 @@ QcomSdhciInitSd2 (VOID)
 
   // 4. Configure VENDOR_SPEC (POR 0xA9C for 3.0V SD, no 1.8V IO pad override) and 3.3V Bus Power
   MmioWrite32 (SdPrivate->HcBase + SDHCI_REG_VENDOR_SPEC, CORE_VENDOR_SPEC_POR_VAL);
+  SdhciMsmDisableSd2Uhs18v (SdPrivate->HcBase);
   MmioWrite8 (SdPrivate->HcBase + SDHCI_REG_POWER_CONTROL, 0x0F);
   SdhciMsmAckPwrIrq (SdPrivate->CoreBase);
   MicroSecondDelay (2000);
