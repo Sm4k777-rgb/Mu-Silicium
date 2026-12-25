@@ -140,6 +140,26 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
         }
 
+        // Physical Hardware Buttons (Power, Volume+, Volume-) via Direct-MMIO
+        // - Memory[0]: TLMM GPIO 91 (Volume Up, active-low) @ 0x0105B000
+        // - Memory[1]: SPMI Core (channel table @ +0x800)   @ 0x0200F000
+        // - Memory[2]: SPMI Observer (PM8937 PON Power/Vol-) @ 0x02C00000
+        Device (BTNS)
+        {
+            Name (_HID, "RIVA0001")
+            Name (_UID, 0)
+            Name (_CCA, 0)
+
+            Name (_CRS, ResourceTemplate ()
+            {
+                Memory32Fixed (ReadWrite, 0x0105B000, 0x00001000)
+                Memory32Fixed (ReadWrite, 0x0200F000, 0x00002000)
+                Memory32Fixed (ReadWrite, 0x02C00000, 0x00800000)
+            })
+
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+        }
+
         // UART (0x078B0000)
         Device (UAR0)
         {
