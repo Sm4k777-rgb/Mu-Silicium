@@ -27,7 +27,7 @@ SantoniBt.sys = 1,,
 %ManufacturerName% = Standard,NTARM64
 
 [Standard.NTARM64]
-%DeviceDesc% = SantoniBt_Device, ACPI\SANTBT01
+%DeviceDesc% = SantoniBt_Device, ACPI\SANT3620
 
 [SantoniBt_Device.NTARM64]
 Include   = Bth.inf

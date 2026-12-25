@@ -375,7 +375,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
         // - Memory[1]: APCS IPC doorbell (0x0B011000, 0x1000) -> +0x08 BIT17 (WCNSS SMD)
         Device (BTH0)
         {
-            Name (_HID, "SANTBT01")
+            Name (_HID, "SANT3620")
             Name (_UID, 0)
             Name (_CCA, 0)
 
