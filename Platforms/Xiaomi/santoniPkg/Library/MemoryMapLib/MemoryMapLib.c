@@ -14,8 +14,9 @@ gMemoryDescriptor[] = {
   {"Other Ext Region",   0x84A00000, 0x01900000, HobOnlyNoCacheSetting, MEM_RES, SYS_MEM_CAP, Reserv, UNCACHED_UNBUFFERED_XN},
   {"SMEM",               0x86300000, 0x00100000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, UNCACHED_UNBUFFERED_XN},
   {"Other Ext Region 2", 0x86400000, 0x00400000, HobOnlyNoCacheSetting, MEM_RES, SYS_MEM_CAP, Reserv, UNCACHED_UNBUFFERED_XN},
-  // Modem + ADSP + WCNSS; kept as one block up to 0x8EA00000 to cover old and new layouts
-  {"Modem Region",       0x86800000, 0x08200000, HobOnlyNoCacheSetting, MEM_RES, SYS_MEM_CAP, Reserv, UNCACHED_UNBUFFERED_XN},
+  // Modem + ADSP (0x86800000 - 0x8E300000); WCNSS FW carved out at 0x8E300000 (7 MB, mapped for PIL)
+  {"Modem Region",       0x86800000, 0x07B00000, HobOnlyNoCacheSetting, MEM_RES, SYS_MEM_CAP, Reserv, UNCACHED_UNBUFFERED_XN},
+  {"WCNSS Firmware",     0x8E300000, 0x00700000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, UNCACHED_UNBUFFERED_XN},
   {"RAM Partition",      0x8EA00000, 0x01600000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK},
   {"Display Reserved",   0x90000000, 0x01400000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH_XN},
   {"RAM Partition",      0x91400000, 0x00C00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK},

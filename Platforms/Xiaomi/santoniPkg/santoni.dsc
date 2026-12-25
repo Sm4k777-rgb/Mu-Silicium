@@ -96,3 +96,8 @@
   #
   SiliciumPkg/Drivers/KeypadDxe/KeypadDxe.inf
   SiliciumPkg/Drivers/KeypadDeviceDxe/KeypadDeviceDxe.inf
+
+  #
+  # WCNSS (Pronto / WCN3620) PIL Firmware Loader for Bluetooth
+  #
+  santoniPkg/Drivers/WcnssBootDxe/WcnssBootDxe.inf
