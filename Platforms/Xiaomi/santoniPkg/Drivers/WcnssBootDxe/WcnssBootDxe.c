@@ -466,15 +466,17 @@ TryBootWcnssFromRoot (
   )
 {
   EFI_STATUS Status;
-  VOID      *MdtBuf  = NULL;
+  // Place MDT metadata in uncached reserved RAM (0x8E9E0000, 128 KB) to avoid TZ XPU cache faults
+  VOID      *MdtBuf  = (VOID *)(UINTN)(WCNSS_FW_BASE + WCNSS_FW_SIZE - 0x20000ULL);
   UINTN      MdtSize = 0;
 
-  Status = ReadFileToBuffer (Root, L"\\image\\wcnss.mdt", NULL, 0, &MdtBuf, &MdtSize);
-  if (EFI_ERROR (Status) || MdtBuf == NULL || MdtSize < sizeof (ELF32_EHDR)) {
+  Status = ReadFileToBuffer (Root, L"\\image\\wcnss.mdt", MdtBuf, 0x20000, NULL, &MdtSize);
+  if (EFI_ERROR (Status) || MdtSize < sizeof (ELF32_EHDR)) {
     return;
   }
 
   mWcnssBootAttempted = TRUE;
+  DEBUG ((EFI_D_ERROR, "WCNSS: 1.MDT sz=%u -> LDOs\n", (UINT32)MdtSize));
 
   // 1. Power up WCN3620 IRIS + Pronto PLL LDOs via RPM-SMD and mux 5-wire GPIOs 39..43
   RpmSmdEnableLdo (5,  1800000); // iris-vdddig / pronto-vddpx
@@ -487,6 +489,7 @@ TryBootWcnssFromRoot (
   MicroSecondDelay (5000);
 
   // 2. Detect SMC64 vs SMC32 via PAS_IS_SUPPORTED (pas_id = 6)
+  DEBUG ((EFI_D_ERROR, "WCNSS: 2.PAS_SUP\n"));
   BOOLEAN UseSmc64 = TRUE;
   UINT64  SupRes   = 0;
   INT64   SupRet   = QcomScmSmcCall (TRUE, QCOM_SCM_SVC_PIL, QCOM_SCM_PIL_PAS_SUPPORTED, 0x01, WCNSS_PAS_ID, 0, 0, &SupRes);
@@ -494,9 +497,10 @@ TryBootWcnssFromRoot (
     UseSmc64 = FALSE;
     SupRet = QcomScmSmcCall (FALSE, QCOM_SCM_SVC_PIL, QCOM_SCM_PIL_PAS_SUPPORTED, 0x01, WCNSS_PAS_ID, 0, 0, &SupRes);
   }
+  DEBUG ((EFI_D_ERROR, "WCNSS: 3.PAS_INIT s64=%d sup=%ld/%lu\n", UseSmc64, SupRet, SupRes));
 
   // 3. PAS_INIT_IMAGE (arginfo = 2 args: arg0=VAL, arg1=RW -> 0x82)
-  WriteBackDataCacheRange (MdtBuf, MdtSize);
+  MemoryFence ();
   UINT64 InitRes = 0;
   INT64  InitRet = QcomScmSmcCall (
                      UseSmc64,
@@ -533,10 +537,12 @@ TryBootWcnssFromRoot (
 
   MinAddr &= ~0xFFFU;
   MaxAddr  = (MaxAddr + 0xFFFU) & ~0xFFFU;
-  UINT64 MemSize = (MaxAddr > MinAddr) ? (UINT64)(MaxAddr - MinAddr) : WCNSS_FW_SIZE;
-  if (MemSize > WCNSS_FW_SIZE) {
-    MemSize = WCNSS_FW_SIZE;
+  UINT64 MemSize = (MaxAddr > MinAddr) ? (UINT64)(MaxAddr - MinAddr) : (WCNSS_FW_SIZE - 0x20000ULL);
+  if (MemSize > (WCNSS_FW_SIZE - 0x20000ULL)) {
+    MemSize = WCNSS_FW_SIZE - 0x20000ULL;
   }
+
+  DEBUG ((EFI_D_ERROR, "WCNSS: 4.PAS_MEM init=%ld/%lu sz=0x%lx\n", InitRet, InitRes, MemSize));
 
   // 5. PAS_MEM_SETUP (arginfo = 3 VAL args -> 0x03)
   UINT64 MemRes = 0;
@@ -553,6 +559,8 @@ TryBootWcnssFromRoot (
                &MemRes
                );
   }
+
+  DEBUG ((EFI_D_ERROR, "WCNSS: 5.LOAD mem=%ld/%lu\n", MemRet, MemRes));
 
   // 6. Copy loadable segments into 0x8E300000
   UINTN LoadedSegs = 0;
@@ -587,9 +595,10 @@ TryBootWcnssFromRoot (
       }
     }
 
-    WriteBackDataCacheRange ((VOID *)(UINTN)WCNSS_FW_BASE, (UINTN)MemSize);
     MemoryFence ();
   }
+
+  DEBUG ((EFI_D_ERROR, "WCNSS: 6.AUTH segs=%u\n", (UINT32)LoadedSegs));
 
   // 7. PAS_AUTH_AND_RESET (arginfo = 1 VAL arg -> 0x01)
   UINT64 AuthRes = 0;
@@ -623,13 +632,10 @@ TryBootWcnssFromRoot (
     }
   }
 
-  FreePages (MdtBuf, EFI_SIZE_TO_PAGES (MdtSize));
-
   DEBUG ((
     EFI_D_ERROR,
-    "WCNSS: s64=%d sup=%ld/%lu init=%ld/%lu mem=%ld/%lu segs=%u auth=%ld/%lu BT=%d/%d C=%d\n",
-    UseSmc64, SupRet, SupRes, InitRet, InitRes, MemRet, MemRes,
-    (UINT32)LoadedSegs, AuthRet, AuthRes, BtCmdCh, BtAclCh, CtrlCh
+    "WCNSS: 7.DONE auth=%ld/%lu BT=%d/%d C=%d\n",
+    AuthRet, AuthRes, BtCmdCh, BtAclCh, CtrlCh
     ));
   MicroSecondDelay (3000000);
 }
