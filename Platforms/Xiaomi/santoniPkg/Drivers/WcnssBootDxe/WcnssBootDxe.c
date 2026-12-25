@@ -391,6 +391,112 @@ RpmSmdEnableLdo (
 }
 
 STATIC
+VOID
+RpmSmdEnableClkBuf (
+  IN UINT32 ResourceId
+  )
+{
+  UINTN  InfoAddr = 0, FifoAddr = 0;
+  UINT32 InfoSize = 0, FifoSize = 0;
+
+  STATIC CONST UINT32 AllocTblIds[2] = { 13, 266 };
+  STATIC CONST UINT32 InfoBaseIds[2] = { 14, 267 };
+  STATIC CONST UINT32 FifoBaseIds[2] = { 338, 268 };
+
+  for (UINTN Tbl = 0; Tbl < 2 && InfoAddr == 0; Tbl++) {
+    UINT32 TblSize = 0;
+    UINTN  TblAddr = SmemGetGlobalItem (AllocTblIds[Tbl], &TblSize);
+    if (TblAddr == 0 || TblSize < sizeof (SMD_ALLOC_ENTRY)) {
+      continue;
+    }
+    UINT32 EntryCount = TblSize / sizeof (SMD_ALLOC_ENTRY);
+    if (EntryCount > 64) EntryCount = 64;
+
+    for (UINT32 i = 0; i < EntryCount; i++) {
+      volatile SMD_ALLOC_ENTRY *Ent = (volatile SMD_ALLOC_ENTRY *)(TblAddr + i * sizeof (SMD_ALLOC_ENTRY));
+      if (Ent->RefCount == 0 || (Ent->Flags & 0xFFU) != SMD_APPS_RPM_EDGE) {
+        continue;
+      }
+      CHAR8 NameBuf[21];
+      for (UINTN k = 0; k < 20; k++) NameBuf[k] = Ent->Name[k];
+      NameBuf[20] = '\0';
+      if (AsciiStrCmp (NameBuf, "rpm_requests") == 0) {
+        UINT32 Cid = Ent->Cid;
+        InfoAddr = SmemGetGlobalItem (InfoBaseIds[Tbl] + Cid, &InfoSize);
+        FifoAddr = SmemGetGlobalItem (FifoBaseIds[Tbl] + Cid, &FifoSize);
+        break;
+      }
+    }
+  }
+
+  if (InfoAddr == 0 || FifoAddr == 0 || InfoSize != (2 * SMD_W_HALF_SIZE) || FifoSize < 256) {
+    return;
+  }
+
+  UINT32 FifoHalf = FifoSize / 2;
+  UINTN  TxInfo   = InfoAddr;
+  UINTN  RxInfo   = InfoAddr + SMD_W_HALF_SIZE;
+  UINTN  TxFifo   = FifoAddr;
+
+  if (MmioRead32 (TxInfo + SMD_W_STATE) != SMD_STATE_OPENED) {
+    return;
+  }
+
+  UINT32 Packet[15];
+  Packet[0]  = 40U;
+  Packet[1]  = 0U;
+  Packet[2]  = 0U;
+  Packet[3]  = 0U;
+  Packet[4]  = 0U;
+  Packet[5]  = 0x00716572U; // "req\0"
+  Packet[6]  = 32U;
+  Packet[7]  = 0x434C4B00U | (ResourceId & 0xFFU);
+  Packet[8]  = 0U;          // ACTIVE_SET
+  Packet[9]  = 0x616B6C63U; // "clka" (QCOM_SMD_RPM_CLK_BUF_A)
+  Packet[10] = ResourceId;  // 5 = RPM_SMD_RF_CLK2 (19.2 MHz XO for WCN3620 IRIS)
+  Packet[11] = 12U;
+  Packet[12] = 0x6E657773U; // "swen"
+  Packet[13] = 4U;
+  Packet[14] = 1U;
+
+  UINT32 Head  = MmioRead32 (TxInfo + SMD_W_HEAD);
+  UINT32 Tail  = MmioRead32 (TxInfo + SMD_W_TAIL);
+  UINT32 Avail = (Head == Tail) ? (FifoHalf - 4U) : ((Tail - Head - 4U) & (FifoHalf - 1U));
+  if (Avail < sizeof (Packet)) {
+    return;
+  }
+
+  for (UINTN i = 0; i < ARRAY_SIZE (Packet); i++) {
+    UINT32 Off = (Head + (UINT32)(i * 4U)) & (FifoHalf - 1U);
+    MmioWrite32 (TxFifo + Off, Packet[i]);
+  }
+
+  UINT32 NewHead = (Head + (UINT32)sizeof (Packet)) & (FifoHalf - 1U);
+  MemoryFence ();
+  MmioWrite32 (TxInfo + SMD_W_HEAD, NewHead);
+  MmioWrite32 (TxInfo + SMD_W_FHEAD, 1);
+  MemoryFence ();
+  MmioWrite32 (APCS_IPC_RPM_REG, APCS_IPC_RPM_BIT);
+
+  for (UINTN i = 0; i < 5000; i++) {
+    if (MmioRead32 (TxInfo + SMD_W_TAIL) == NewHead &&
+        MmioRead32 (RxInfo + SMD_W_HEAD) != MmioRead32 (RxInfo + SMD_W_TAIL)) {
+      break;
+    }
+    MicroSecondDelay (10);
+  }
+
+  UINT32 RxHead = MmioRead32 (RxInfo + SMD_W_HEAD);
+  if (MmioRead32 (RxInfo + SMD_W_TAIL) != RxHead) {
+    MmioWrite32 (RxInfo + SMD_W_TAIL, RxHead);
+    MmioWrite32 (RxInfo + SMD_W_FTAIL, 1);
+    MemoryFence ();
+    MmioWrite32 (APCS_IPC_RPM_REG, APCS_IPC_RPM_BIT);
+  }
+  MicroSecondDelay (2000);
+}
+
+STATIC
 UINTN
 SmemGetPrivateItemFromPart (
   IN  UINTN   PartBase,
@@ -607,11 +713,12 @@ TryBootWcnssFromRoot (
   mWcnssBootAttempted = TRUE;
   DEBUG ((EFI_D_ERROR, "WCNSS: 1.MDT sz=%u -> LDOs\n", (UINT32)MdtSize));
 
-  // 1. Power up WCN3620 IRIS + Pronto PLL LDOs via RPM-SMD and mux 5-wire GPIOs 39..43
+  // 1. Power up WCN3620 IRIS + Pronto PLL LDOs + 19.2 MHz RF_CLK2 via RPM-SMD and mux 5-wire GPIOs 39..43
   RpmSmdEnableLdo (5,  1800000); // iris-vdddig / pronto-vddpx
   RpmSmdEnableLdo (7,  1800000); // iris-vddxo / vdd_pronto_pll
   RpmSmdEnableLdo (9,  3300000); // iris-vddpa
   RpmSmdEnableLdo (19, 1300000); // iris-vddrfa
+  RpmSmdEnableClkBuf (5);        // RPM_SMD_RF_CLK2 (19.2 MHz XO clock to WCN3620 RF transceiver!)
   for (UINT32 g = 39; g <= 43; g++) {
     MmioWrite32 ((UINTN)TLMM_GPIO_CFG (g), 0x00000087); // func=1, 6mA, pull-up
   }

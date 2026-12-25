@@ -952,6 +952,28 @@ static NTSTATUS SantoniBtStartHardware(PSANTONI_BT_EXT Ext, PCM_RESOURCE_LIST Tr
     SmdOpenChannel(Ext, &Ext->CmdCh);
     SmdOpenChannel(Ext, &Ext->AclCh);
 
+    // Program real BD_ADDR into WCN3620 firmware via Qualcomm EDL_NVM_ACCESS_OPCODE (0xFC0B, Tag 2)
+    // Matches Linux btqcomsmd / qca_set_bdaddr_rome so the RF baseband has a valid MAC over the air.
+    {
+        static const UCHAR SetBdAddrCmd[12] = {
+            0x0B, 0xFC, 0x09,             // Opcode 0xFC0B, param len = 9
+            0x01,                         // EDL_NVM_ACCESS_SET_REQ_CMD
+            0x02,                         // TAG_NUM_2 (BD_ADDR)
+            0x06,                         // length = 6 bytes
+            0x01, 0x40, 0x89, 0x2E, 0xCC, 0x64 // 64:CC:2E:89:40:01 (LSB first)
+        };
+        if (SmdWritePacket(Ext, &Ext->CmdCh, SetBdAddrCmd, sizeof(SetBdAddrCmd))) {
+            UCHAR Dummy[64];
+            ULONG DummyLen = 0;
+            for (ULONG w = 0; w < 100; w++) {
+                if (SmdReadPacket(Ext, &Ext->CmdCh, Dummy, sizeof(Dummy), &DummyLen)) {
+                    break;
+                }
+                KeStallExecutionProcessor(1000);
+            }
+        }
+    }
+
     Ext->DbgOpenSt = (SmdGetState(&Ext->CmdCh, Ext->CmdCh.TxInfo) << 16) |
                      (SmdGetState(&Ext->CmdCh, Ext->CmdCh.RxInfo) & 0xFFFFUL);
     FlushTelemetry(Ext);
