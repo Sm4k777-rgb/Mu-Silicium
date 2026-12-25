@@ -59,6 +59,7 @@ typedef struct _SANTONI_DEVICE_CONTEXT {
     PUCHAR                      ShadowFb;
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION CurrentRotation;
     BOOLEAN                     SourceVisible;
+    BOOLEAN                     FullscreenPresent;
     BOOLEAN                     Started;
 
     // PMI8950 WLED4 SPMI state
@@ -472,16 +473,16 @@ static VOID BltRectRotated(
             LONG dx, dy;
             switch (Rot) {
                 case D3DKMDT_VPPR_ROTATE90:
-                    dx = (fbW - 1) - y;
-                    dy = x;
+                    dx = y;
+                    dy = (fbH - 1) - x;
                     break;
                 case D3DKMDT_VPPR_ROTATE180:
                     dx = (fbW - 1) - x;
                     dy = (fbH - 1) - y;
                     break;
                 case D3DKMDT_VPPR_ROTATE270:
-                    dx = y;
-                    dy = (fbH - 1) - x;
+                    dx = (fbW - 1) - y;
+                    dy = x;
                     break;
                 default:
                     dx = x;
@@ -813,7 +814,7 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
             caps->HighestAcceptableAddress.QuadPart = -1;
             caps->WDDMVersion = DXGKDDI_WDDMv1_2;
             caps->SupportNonVGA = TRUE;
-            caps->SupportSmoothRotation = FALSE;
+            caps->SupportSmoothRotation = TRUE;
             caps->MaxPointerWidth = 0;
             caps->MaxPointerHeight = 0;
             caps->PointerCaps.Value = 0;
@@ -821,7 +822,12 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
         }
         case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:
         {
+            DXGK_DISPLAY_DRIVERCAPS_EXTENSION *ext =
+                (DXGK_DISPLAY_DRIVERCAPS_EXTENSION *)pQueryAdapterInfo->pOutputData;
             RtlZeroMemory(pQueryAdapterInfo->pOutputData, pQueryAdapterInfo->OutputDataSize);
+            if (pQueryAdapterInfo->OutputDataSize >= sizeof(DXGK_DISPLAY_DRIVERCAPS_EXTENSION)) {
+                ext->VirtualModeSupport = 1;
+            }
             return STATUS_SUCCESS;
         }
         default:
@@ -940,8 +946,7 @@ static NTSTATUS AddSourceModesForPath(
     PSANTONI_DEVICE_CONTEXT Ctx,
     CONST DXGK_VIDPN_INTERFACE *VidPnIf,
     D3DKMDT_HVIDPN VidPn,
-    D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId,
-    D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation)
+    D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId)
 {
     D3DKMDT_HVIDPNSOURCEMODESET modeSet = NULL;
     CONST DXGK_VIDPNSOURCEMODESET_INTERFACE *modeSetIf = NULL;
@@ -952,18 +957,8 @@ static NTSTATUS AddSourceModesForPath(
         return status;
     }
 
-    if (Rotation == D3DKMDT_VPPR_ROTATE90 || Rotation == D3DKMDT_VPPR_ROTATE270) {
-        status = AddOneSourceMode(modeSet, modeSetIf, Ctx->FbHeight, Ctx->FbWidth);
-    } else if (Rotation == D3DKMDT_VPPR_IDENTITY || Rotation == D3DKMDT_VPPR_ROTATE180) {
-        status = AddOneSourceMode(modeSet, modeSetIf, Ctx->FbWidth, Ctx->FbHeight);
-    } else {
-        // Rotation is unpinned: expose both Portrait (720x1280) and Landscape (1280x720)
-        status = AddOneSourceMode(modeSet, modeSetIf, Ctx->FbWidth, Ctx->FbHeight);
-        if (NT_SUCCESS(status)) {
-            AddOneSourceMode(modeSet, modeSetIf, Ctx->FbHeight, Ctx->FbWidth);
-        }
-    }
-
+    // Per Microsoft KMDOD (bdd_dmm.cxx): SourceMode PrimSurfSize is ALWAYS native FbWidth x FbHeight
+    status = AddOneSourceMode(modeSet, modeSetIf, Ctx->FbWidth, Ctx->FbHeight);
     if (!NT_SUCCESS(status)) {
         VidPnIf->pfnReleaseSourceModeSet(VidPn, modeSet);
         return status;
@@ -1063,7 +1058,6 @@ static NTSTATUS APIENTRY SantoniEnumVidPnCofuncModality(
     while (path) {
         BOOLEAN srcPinned = FALSE;
         BOOLEAN tgtPinned = FALSE;
-        D3DKMDT_VIDPN_PRESENT_PATH_ROTATION pathRot = path->ContentTransformation.Rotation;
 
         // Check if source mode is pinned
         {
@@ -1081,7 +1075,7 @@ static NTSTATUS APIENTRY SantoniEnumVidPnCofuncModality(
 
         if (!srcPinned &&
             !(pArg->EnumPivotType == D3DKMDT_EPT_VIDPNSOURCE && pArg->EnumPivot.VidPnSourceId == path->VidPnSourceId)) {
-            AddSourceModesForPath(ctx, vidPnIf, pArg->hConstrainingVidPn, path->VidPnSourceId, pathRot);
+            AddSourceModesForPath(ctx, vidPnIf, pArg->hConstrainingVidPn, path->VidPnSourceId);
         }
 
         // Check if target mode is pinned
@@ -1116,7 +1110,6 @@ static NTSTATUS APIENTRY SantoniEnumVidPnCofuncModality(
                               sizeof(updated.ContentTransformation.ScalingSupport));
                 updated.ContentTransformation.ScalingSupport.Identity = 1;
                 updated.ContentTransformation.ScalingSupport.Centered = 1;
-                updated.ContentTransformation.ScalingSupport.Stretched = 1;
                 updatePath = TRUE;
             }
 
@@ -1130,6 +1123,7 @@ static NTSTATUS APIENTRY SantoniEnumVidPnCofuncModality(
                 updated.ContentTransformation.RotationSupport.Rotate90 = 1;
                 updated.ContentTransformation.RotationSupport.Rotate180 = 1;
                 updated.ContentTransformation.RotationSupport.Rotate270 = 1;
+                updated.ContentTransformation.RotationSupport.Offset0 = 1;
                 updatePath = TRUE;
             }
 
@@ -1206,6 +1200,7 @@ static NTSTATUS APIENTRY SantoniCommitVidPn(
             ctx->CurrentRotation == D3DKMDT_VPPR_UNINITIALIZED) {
             ctx->CurrentRotation = D3DKMDT_VPPR_IDENTITY;
         }
+        ctx->FullscreenPresent = TRUE;
         topoIf->pfnReleasePathInfo(topo, path);
     }
 
@@ -1225,6 +1220,7 @@ static NTSTATUS APIENTRY SantoniUpdateActiveVidPnPresentPath(
         ctx->CurrentRotation == D3DKMDT_VPPR_UNINITIALIZED) {
         ctx->CurrentRotation = D3DKMDT_VPPR_IDENTITY;
     }
+    ctx->FullscreenPresent = TRUE;
     return STATUS_SUCCESS;
 }
 
@@ -1313,6 +1309,27 @@ static NTSTATUS APIENTRY SantoniPresentDisplayOnly(
     }
 
     __try {
+        if (ctx->FullscreenPresent) {
+            RECT fullRect;
+            fullRect.left = 0;
+            fullRect.top = 0;
+            if (rot == D3DKMDT_VPPR_ROTATE90 || rot == D3DKMDT_VPPR_ROTATE270) {
+                fullRect.right = (LONG)ctx->FbHeight;
+                fullRect.bottom = (LONG)ctx->FbWidth;
+                BltRectRotated(ctx, (PUCHAR)pArg->pSource, pArg->Pitch, &fullRect, rot);
+            } else if (rot == D3DKMDT_VPPR_ROTATE180) {
+                fullRect.right = (LONG)ctx->FbWidth;
+                fullRect.bottom = (LONG)ctx->FbHeight;
+                BltRectRotated(ctx, (PUCHAR)pArg->pSource, pArg->Pitch, &fullRect, rot);
+            } else {
+                fullRect.right = (LONG)ctx->FbWidth;
+                fullRect.bottom = (LONG)ctx->FbHeight;
+                BltRectUnrotated(ctx, (PUCHAR)pArg->pSource, pArg->Pitch, &fullRect);
+            }
+            ctx->FullscreenPresent = FALSE;
+            return STATUS_SUCCESS;
+        }
+
         // Apply moves (copy from pSource DestRect directly for 100% glitch-free scrolling)
         for (i = 0; i < pArg->NumMoves; i++) {
             if (rot == D3DKMDT_VPPR_IDENTITY) {
