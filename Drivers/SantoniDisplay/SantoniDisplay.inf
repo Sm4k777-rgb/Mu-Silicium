@@ -1,0 +1,52 @@
+;
+; SantoniDisplay.inf
+; WDDM 1.2 Display-Only Driver (KMDOD) for Xiaomi Redmi 4X (santoni / MSM8940)
+;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 01/01/2022,1.0.0.0
+CatalogFile = SantoniDisplay.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+SantoniDisplay.sys = 1,,
+
+[Manufacturer]
+%MfgName% = SantoniModels, NTarm64
+
+[SantoniModels.NTarm64]
+%DeviceDesc% = SantoniDisplay_Inst, ACPI\SANT0505
+
+[SantoniDisplay_Inst.NTarm64]
+FeatureScore = F9
+CopyFiles    = SantoniDisplay_CopyFiles
+
+[SantoniDisplay_CopyFiles]
+SantoniDisplay.sys
+
+[SantoniDisplay_Inst.NTarm64.Services]
+AddService = SantoniDisplay, 0x00000002, SantoniDisplay_Service
+
+[SantoniDisplay_Service]
+DisplayName    = %ServiceName%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\SantoniDisplay.sys
+
+[Strings]
+ProviderName = "Santoni WoA"
+MfgName      = "Qualcomm / Xiaomi"
+DeviceDesc   = "Qualcomm Adreno 505 / MDSS Display (Santoni)"
+ServiceName  = "Santoni Display-Only Driver (KMDOD)"
+DiskName     = "Santoni Display Driver Package"

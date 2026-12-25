@@ -1,0 +1,117 @@
+name: Build Santoni Display Driver (ARM64 KMDOD)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'Drivers/SantoniDisplay/**'
+      - '.github/workflows/build_display_driver.yml'
+
+jobs:
+  build-driver:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup NuGet
+        uses: NuGet/setup-nuget@v2
+
+      - name: Download WDK & SDK ARM64 NuGet packages
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path packages | Out-Null
+          nuget install Microsoft.Windows.WDK.ARM64 -OutputDirectory packages -NonInteractive
+          nuget install Microsoft.Windows.SDK.CPP.arm64 -OutputDirectory packages -NonInteractive
+          nuget install Microsoft.Windows.SDK.CPP -OutputDirectory packages -NonInteractive
+
+      - name: Compile SantoniDisplay.sys (ARM64) and Test-Sign Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # Locate Visual Studio ARM64 cross-compiler
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if (-not $vsPath) {
+            # Fallback to any latest VS installation and check vcvarsamd64_arm64
+            $vsPath = & $vswhere -latest -products * -property installationPath
+          }
+          Write-Host "VS Path: $vsPath"
+          $vcVars = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsamd64_arm64.bat"
+          if (-not (Test-Path $vcVars)) {
+            throw "vcvarsamd64_arm64.bat not found at $vcVars"
+          }
+
+          # Locate unpacked WDK/SDK headers & ARM64 kernel libs
+          $kmInc   = (Get-ChildItem packages -Recurse -Directory -Filter "km"     | Where-Object { Test-Path (Join-Path $_.FullName "dispmprt.h") } | Select-Object -First 1).FullName
+          $crtInc  = Join-Path $kmInc "crt"
+          $shrInc  = (Get-ChildItem packages -Recurse -Directory -Filter "shared" | Where-Object { Test-Path (Join-Path $_.FullName "d3dkmddi.h") } | Select-Object -First 1).FullName
+          $umInc   = (Get-ChildItem packages -Recurse -Directory -Filter "um"     | Where-Object { Test-Path (Join-Path $_.FullName "winapifamily.h") } | Select-Object -First 1).FullName
+          $kmLib   = (Get-ChildItem packages -Recurse -Directory -Filter "arm64"  | Where-Object { Test-Path (Join-Path $_.FullName "displib.lib") } | Select-Object -First 1).FullName
+          $inf2cat = (Get-ChildItem packages -Recurse -Filter "inf2cat.exe"       | Select-Object -First 1).FullName
+          $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*\x64\*" } | Select-Object -First 1).FullName
+          if (-not $signtool) {
+            $signtool = (Get-ChildItem packages -Recurse -Filter "signtool.exe" | Select-Object -First 1).FullName
+          }
+
+          Write-Host "KM Inc:   $kmInc"
+          Write-Host "Shared:   $shrInc"
+          Write-Host "KM Lib:   $kmLib"
+          Write-Host "Inf2Cat:  $inf2cat"
+          Write-Host "SignTool: $signtool"
+
+          $outDir = Join-Path $PWD "out\SantoniDisplay"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          # Compile and link via cmd using vcvarsamd64_arm64.bat
+          $buildBat = Join-Path $PWD "build_drv.bat"
+          @"
+          @echo off
+          call "$vcVars"
+          if errorlevel 1 exit /b 1
+          cl.exe /nologo /TC /kernel /GS- /W3 /O2 /Oi /Gy /GF ^
+            /D_ARM64_ /DARM64 /D_KERNEL_MODE /DNTDDI_VERSION=0x0A00000C /D_WIN32_WINNT=0x0A00 ^
+            /I"$kmInc" /I"$crtInc" /I"$shrInc" /I"$umInc" ^
+            /c /Fo"$outDir\SantoniDisplay.obj" "Drivers\SantoniDisplay\SantoniDisplay.c"
+          if errorlevel 1 exit /b 1
+          link.exe /nologo /MACHINE:ARM64 /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:DriverEntry ^
+            /OPT:REF /OPT:ICF /INTEGRITYCHECK /MERGE:_TEXT=.text ^
+            /LIBPATH:"$kmLib" ^
+            ntoskrnl.lib hal.lib displib.lib ^
+            /OUT:"$outDir\SantoniDisplay.sys" "$outDir\SantoniDisplay.obj"
+          if errorlevel 1 exit /b 1
+          "@ | Set-Content -Path $buildBat -Encoding ASCII
+
+          cmd.exe /c $buildBat
+          if ($LASTEXITCODE -ne 0) { throw "Driver build failed!" }
+
+          Remove-Item "$outDir\SantoniDisplay.obj" -Force
+          Copy-Item "Drivers\SantoniDisplay\SantoniDisplay.inf" $outDir
+          Copy-Item "Drivers\SantoniDisplay\install_display.bat" $outDir
+
+          # Generate test-signing certificate valid 2020..2040 (safe even when phone RTC is 2022)
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Santoni WoA Test Driver" -CertStoreLocation "Cert:\CurrentUser\My" -NotBefore (Get-Date "2020-01-01") -NotAfter (Get-Date "2040-01-01")
+          Export-Certificate -Cert $cert -FilePath "$outDir\SantoniTestCert.cer" | Out-Null
+          $pfxPass = ConvertTo-SecureString -String "santoni" -Force -AsPlainText
+          Export-PfxCertificate -Cert $cert -FilePath "$PWD\test.pfx" -Password $pfxPass | Out-Null
+
+          if ($inf2cat) {
+            & $inf2cat /driver:"$outDir" /os:10_VB_ARM64 /verbose
+          }
+          if ($signtool) {
+            & $signtool sign /fd SHA256 /f "$PWD\test.pfx" /p "santoni" "$outDir\SantoniDisplay.sys"
+            if (Test-Path "$outDir\SantoniDisplay.cat") {
+              & $signtool sign /fd SHA256 /f "$PWD\test.pfx" /p "santoni" "$outDir\SantoniDisplay.cat"
+            }
+          }
+
+          Get-ChildItem $outDir
+
+      - name: Upload SantoniDisplay ARM64 Driver Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SantoniDisplay-ARM64
+          path: out/SantoniDisplay

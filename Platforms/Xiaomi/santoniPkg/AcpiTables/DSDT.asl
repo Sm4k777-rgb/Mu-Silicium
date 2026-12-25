@@ -365,5 +365,23 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
 
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
         }
+
+        // Qualcomm MDSS / Adreno 505 Display Controller (KMDOD + PMI8950 WLED Backlight)
+        // - Memory[0]: MDSS / MDP5 registers (0x01A00000, 0xA0000)
+        // - Memory[1]: SPMI PMIC Arbiter v2 Channels (0x02400000, 0x800000)
+        Device (GPU0)
+        {
+            Name (_HID, "SANT0505")
+            Name (_UID, 0)
+            Name (_CCA, 0)
+
+            Name (_CRS, ResourceTemplate ()
+            {
+                Memory32Fixed (ReadWrite, 0x01A00000, 0x000A0000)
+                Memory32Fixed (ReadWrite, 0x02400000, 0x00800000)
+            })
+
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+        }
     }
 }
