@@ -89,6 +89,43 @@ typedef struct {
 } SMEM_HEADER;
 
 typedef struct {
+  UINT32 Offset;
+  UINT32 Size;
+  UINT32 Flags;
+  UINT16 Host0;
+  UINT16 Host1;
+  UINT32 Cacheline;
+  UINT32 Reserved[7];
+} SMEM_PTABLE_ENTRY;
+
+typedef struct {
+  UINT32            Magic; // "$TOC" = 0x434F5424
+  UINT32            Version;
+  UINT32            NumEntries;
+  UINT32            Reserved[5];
+  SMEM_PTABLE_ENTRY Entries[16];
+} SMEM_PTABLE;
+
+typedef struct {
+  UINT32 Magic; // "$PRT" = 0x54525024
+  UINT16 Host0;
+  UINT16 Host1;
+  UINT32 Size;
+  UINT32 OffsetFreeUncached;
+  UINT32 OffsetFreeCached;
+  UINT32 Reserved[3];
+} SMEM_PARTITION_HEADER;
+
+typedef struct {
+  UINT16 Canary; // 0xA5A5
+  UINT16 Item;
+  UINT32 Size;
+  UINT16 PaddingData;
+  UINT16 PaddingHdr;
+  UINT32 Reserved;
+} SMEM_PRIVATE_ENTRY;
+
+typedef struct {
   CHAR8  Name[20];
   UINT32 Cid;
   UINT32 Flags;
@@ -354,34 +391,120 @@ RpmSmdEnableLdo (
 }
 
 STATIC
+UINTN
+SmemGetPrivateItemFromPart (
+  IN  UINTN   PartBase,
+  IN  UINT32  PartSize,
+  IN  UINT16  ItemId,
+  OUT UINT32 *OutSize OPTIONAL
+  )
+{
+  volatile SMEM_PARTITION_HEADER *Hdr = (volatile SMEM_PARTITION_HEADER *)PartBase;
+  if (Hdr->Magic != 0x54525024U) { // "$PRT"
+    return 0;
+  }
+
+  UINT32 FreeUncached = Hdr->OffsetFreeUncached;
+  if (FreeUncached > PartSize) {
+    FreeUncached = PartSize;
+  }
+
+  UINT32 Off = sizeof (SMEM_PARTITION_HEADER);
+  while (Off + sizeof (SMEM_PRIVATE_ENTRY) <= FreeUncached) {
+    volatile SMEM_PRIVATE_ENTRY *Ent = (volatile SMEM_PRIVATE_ENTRY *)(PartBase + Off);
+    if (Ent->Canary != 0xA5A5U) {
+      break;
+    }
+    UINT32 DataOff = Off + sizeof (SMEM_PRIVATE_ENTRY) + (UINT32)Ent->PaddingHdr;
+    UINT32 NextOff = DataOff + Ent->Size;
+    if (NextOff <= Off || NextOff > PartSize) {
+      break;
+    }
+    if (Ent->Item == ItemId) {
+      if (OutSize != NULL) {
+        *OutSize = (Ent->Size >= Ent->PaddingData) ? (Ent->Size - Ent->PaddingData) : Ent->Size;
+      }
+      return PartBase + DataOff;
+    }
+    Off = NextOff;
+  }
+  return 0;
+}
+
+STATIC
+INT32
+ScanSmdAllocTable (
+  IN UINTN       TblAddr,
+  IN UINT32      TblSize,
+  IN CONST CHAR8 *TargetName
+  )
+{
+  if (TblAddr == 0 || TblSize < sizeof (SMD_ALLOC_ENTRY)) {
+    return -1;
+  }
+  UINT32 EntryCount = TblSize / sizeof (SMD_ALLOC_ENTRY);
+  if (EntryCount > 64) EntryCount = 64;
+
+  for (UINT32 i = 0; i < EntryCount; i++) {
+    volatile SMD_ALLOC_ENTRY *Ent = (volatile SMD_ALLOC_ENTRY *)(TblAddr + i * sizeof (SMD_ALLOC_ENTRY));
+    if (Ent->RefCount == 0) {
+      continue;
+    }
+    CHAR8 NameBuf[21];
+    for (UINTN k = 0; k < 20; k++) NameBuf[k] = Ent->Name[k];
+    NameBuf[20] = '\0';
+    if (AsciiStrCmp (NameBuf, TargetName) == 0) {
+      return (INT32)Ent->Cid;
+    }
+  }
+  return -1;
+}
+
+STATIC
 INT32
 FindSmdChannel (
   IN CONST CHAR8 *TargetName
   )
 {
   STATIC CONST UINT32 AllocTblIds[2] = { 13, 266 };
+
+  // 1. Search Global SMEM TOC
   for (UINTN Tbl = 0; Tbl < 2; Tbl++) {
     UINT32 TblSize = 0;
     UINTN  TblAddr = SmemGetGlobalItem (AllocTblIds[Tbl], &TblSize);
-    if (TblAddr == 0 || TblSize < sizeof (SMD_ALLOC_ENTRY)) {
-      continue;
+    INT32  Cid     = ScanSmdAllocTable (TblAddr, TblSize, TargetName);
+    if (Cid >= 0) {
+      return Cid;
     }
-    UINT32 EntryCount = TblSize / sizeof (SMD_ALLOC_ENTRY);
-    if (EntryCount > 64) EntryCount = 64;
+  }
 
-    for (UINT32 i = 0; i < EntryCount; i++) {
-      volatile SMD_ALLOC_ENTRY *Ent = (volatile SMD_ALLOC_ENTRY *)(TblAddr + i * sizeof (SMD_ALLOC_ENTRY));
-      if (Ent->RefCount == 0) {
+  // 2. Search Private SMEM Partitions ($TOC at end of SMEM - 4 KB)
+  volatile SMEM_PTABLE *Ptable = (volatile SMEM_PTABLE *)(UINTN)(SMEM_BASE + SMEM_SIZE - 0x1000ULL);
+  if (Ptable->Magic == 0x434F5424U) { // "$TOC"
+    UINT32 Num = Ptable->NumEntries;
+    if (Num > 16) Num = 16;
+    for (UINT32 p = 0; p < Num; p++) {
+      UINT32 POff  = Ptable->Entries[p].Offset;
+      UINT32 PSize = Ptable->Entries[p].Size;
+      UINT16 H0    = Ptable->Entries[p].Host0;
+      UINT16 H1    = Ptable->Entries[p].Host1;
+      if (POff == 0 || PSize < sizeof (SMEM_PARTITION_HEADER) || (UINT64)POff + PSize > SMEM_SIZE) {
         continue;
       }
-      CHAR8 NameBuf[21];
-      for (UINTN k = 0; k < 20; k++) NameBuf[k] = Ent->Name[k];
-      NameBuf[20] = '\0';
-      if (AsciiStrCmp (NameBuf, TargetName) == 0) {
-        return (INT32)Ent->Cid;
+      if (H0 != 0 && H1 != 0) {
+        continue;
+      }
+      for (UINTN Tbl = 0; Tbl < 2; Tbl++) {
+        UINT32 TblSize = 0;
+        UINTN  TblAddr = SmemGetPrivateItemFromPart ((UINTN)SMEM_BASE + POff, PSize, (UINT16)AllocTblIds[Tbl], &TblSize);
+        INT32  Cid     = ScanSmdAllocTable (TblAddr, TblSize, TargetName);
+        if (Cid >= 0) {
+          return Cid;
+        }
       }
     }
   }
+
   return -1;
 }
 
@@ -662,10 +785,29 @@ TryBootWcnssFromRoot (
     }
   }
 
+  // Dump WCNSS SMEM partition state (host 6 or 4) for diagnostics
+  UINT32 WcnPartU = 0, WcnPartC = 0, WcnHost = 0;
+  volatile SMEM_PTABLE *Pt = (volatile SMEM_PTABLE *)(UINTN)(SMEM_BASE + SMEM_SIZE - 0x1000ULL);
+  if (Pt->Magic == 0x434F5424U) {
+    UINT32 Num = (Pt->NumEntries > 16) ? 16 : Pt->NumEntries;
+    for (UINT32 p = 0; p < Num; p++) {
+      UINT16 H0 = Pt->Entries[p].Host0, H1 = Pt->Entries[p].Host1;
+      if ((H0 == 0 && (H1 == 6 || H1 == 4)) || (H1 == 0 && (H0 == 6 || H0 == 4))) {
+        volatile SMEM_PARTITION_HEADER *Ph = (volatile SMEM_PARTITION_HEADER *)((UINTN)SMEM_BASE + Pt->Entries[p].Offset);
+        if (Ph->Magic == 0x54525024U) {
+          WcnHost  = (H0 == 0) ? H1 : H0;
+          WcnPartU = Ph->OffsetFreeUncached;
+          WcnPartC = Ph->OffsetFreeCached;
+          break;
+        }
+      }
+    }
+  }
+
   DEBUG ((
     EFI_D_ERROR,
-    "WCNSS: 7.DONE auth=%ld/%lu BT=%d/%d C=%d\n",
-    AuthRet, AuthRes, BtCmdCh, BtAclCh, CtrlCh
+    "WCNSS: 7.DONE auth=%ld/%lu BT=%d/%d C=%d p%u=%x/%x\n",
+    AuthRet, AuthRes, BtCmdCh, BtAclCh, CtrlCh, WcnHost, WcnPartU, WcnPartC
     ));
   MicroSecondDelay (3000000);
 }
