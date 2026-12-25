@@ -150,30 +150,104 @@ InitTouchscreenHardware (VOID)
 
 #define APCS_C1_CMD_RCGR                  0x0B011050
 #define APCS_C1_CFG_RCGR                  0x0B011054
+#define APCS_PLL1_BASE                    0x0B016000
 #define APCS_C0_CMD_RCGR                  0x0B111050
 #define APCS_C0_CFG_RCGR                  0x0B111054
+#define APCS_PLL0_BASE                    0x0B116000
+
+// Qualcomm Stromer A53 PLL register offsets
+#define A53_PLL_MODE                      0x00
+#define A53_PLL_L_VAL                     0x04
+#define A53_PLL_ALPHA_VAL                 0x08
+#define A53_PLL_ALPHA_VAL_U               0x0C
+#define A53_PLL_USER_CTL                  0x10
+#define A53_PLL_CONFIG_CTL                0x18
+#define A53_PLL_STATUS                    0x20
+
+#define A53_PLL_MODE_OUTCTRL              BIT0
+#define A53_PLL_MODE_BYPASSNL             BIT1
+#define A53_PLL_MODE_RESET_N              BIT2
+#define A53_PLL_MODE_LOCK_DET             BIT31
+#define A53_PLL_STATUS_LOCK_DET           BIT16
 
 STATIC
 VOID
-InitCluster0Clock (VOID)
+SwitchApcsRcg (
+  IN UINTN  CmdRcgr,
+  IN UINT32 CfgVal)
+{
+  MmioWrite32 (CmdRcgr + 4, CfgVal);
+  MmioOr32    (CmdRcgr,     BIT0);
+  for (UINTN i = 0; i < 10000; i++) {
+    if ((MmioRead32 (CmdRcgr) & BIT0) == 0) {
+      break;
+    }
+  }
+}
+
+STATIC
+VOID
+EnableA53PllAndSwitch (
+  IN UINTN  PllBase,
+  IN UINTN  CmdRcgr,
+  IN UINT32 SafeGpll0Cfg,
+  IN UINT32 LVal)
+{
+  // Park RCG on safe 800 MHz GPLL0 before touching PLL
+  SwitchApcsRcg (CmdRcgr, SafeGpll0Cfg);
+
+  // Power down PLL cleanly
+  MmioWrite32 (PllBase + A53_PLL_MODE,        0x00000000);
+  MicroSecondDelay (5);
+
+  // Program Stromer PLL for LVal * 19.2 MHz (L=57 -> 1094.4 MHz)
+  MmioWrite32 (PllBase + A53_PLL_L_VAL,       LVal);
+  MmioWrite32 (PllBase + A53_PLL_ALPHA_VAL,   0x00000000);
+  MmioWrite32 (PllBase + A53_PLL_ALPHA_VAL_U, 0x00000000);
+  MmioWrite32 (PllBase + A53_PLL_CONFIG_CTL,  0x4001055B);
+  MmioWrite32 (PllBase + A53_PLL_USER_CTL,    0x00000009); // LVMAIN + LVEARLY, post-div 1
+
+  // Enable sequence: BYPASSNL -> 5us -> RESET_N -> wait lock -> OUTCTRL
+  MmioWrite32 (PllBase + A53_PLL_MODE, A53_PLL_MODE_BYPASSNL);
+  MicroSecondDelay (5);
+  MmioWrite32 (PllBase + A53_PLL_MODE, A53_PLL_MODE_BYPASSNL | A53_PLL_MODE_RESET_N);
+
+  BOOLEAN Locked = FALSE;
+  for (UINTN i = 0; i < 500; i++) {
+    if ((MmioRead32 (PllBase + A53_PLL_MODE) & A53_PLL_MODE_LOCK_DET) ||
+        (MmioRead32 (PllBase + A53_PLL_STATUS) & A53_PLL_STATUS_LOCK_DET)) {
+      Locked = TRUE;
+      break;
+    }
+    MicroSecondDelay (10);
+  }
+
+  if (!Locked) {
+    return; // Stay safely on 800 MHz GPLL0
+  }
+
+  MmioOr32 (PllBase + A53_PLL_MODE, A53_PLL_MODE_OUTCTRL);
+  MicroSecondDelay (5);
+
+  // Switch RCG to APCS_PLL (SRC_SEL = 5, HID_DIV = 1 -> 0x501)
+  SwitchApcsRcg (CmdRcgr, 0x00000501);
+}
+
+STATIC
+VOID
+InitClusterClocks (VOID)
 {
   EFI_MEMORY_REGION_DESCRIPTOR ApcsC0Region;
   if (EFI_ERROR (LocateMemoryRegionByName ("APCS_C0", &ApcsC0Region)) || ApcsC0Region.Address == 0) {
     return;
   }
 
-  // Copy Cluster 1's safe boot RCG config (800 MHz GPLL0) to Cluster 0 if Cluster 0 is still on 19.2 MHz XO
   UINT32 C1Cfg = MmioRead32 (APCS_C1_CFG_RCGR);
-  UINT32 C0Cfg = MmioRead32 (APCS_C0_CFG_RCGR);
-  if ((C1Cfg & 0x700) != 0 && (C0Cfg & 0x700) == 0) {
-    MmioWrite32 (APCS_C0_CFG_RCGR, C1Cfg);
-    MmioOr32    (APCS_C0_CMD_RCGR, BIT0);
-    for (UINTN i = 0; i < 10000; i++) {
-      if ((MmioRead32 (APCS_C0_CMD_RCGR) & BIT0) == 0) {
-        break;
-      }
-    }
-  }
+  UINT32 SafeCfg = ((C1Cfg & 0x700) != 0) ? C1Cfg : 0x00000401;
+
+  // Raise both clusters safely to 1094.4 MHz (L = 57 * 19.2 MHz, nominal boot voltage)
+  EnableA53PllAndSwitch (APCS_PLL0_BASE, APCS_C0_CMD_RCGR, SafeCfg, 57);
+  EnableA53PllAndSwitch (APCS_PLL1_BASE, APCS_C1_CMD_RCGR, SafeCfg, 57);
 }
 
 VOID
@@ -182,5 +256,5 @@ PlatformInitialize (VOID)
   SwitchMdssPipeTo32bpp ();
   InitUsbHsHostMode ();
   InitTouchscreenHardware ();
-  InitCluster0Clock ();
+  InitClusterClocks ();
 }
