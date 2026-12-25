@@ -14,7 +14,7 @@
 
 #define SANTONI_TAG                 'tnSD'
 #define SANTONI_CHILD_UID           0
-#define SANTONI_DEFAULT_FB_PHYS     0x90001000ULL
+#define SANTONI_DEFAULT_FB_PHYS     0x90000000ULL
 #define SANTONI_DEFAULT_WIDTH       720
 #define SANTONI_DEFAULT_HEIGHT      1280
 
@@ -38,9 +38,9 @@
 #define WLED_SINK_REG_SYNC          0x47U
 #define WLED4_SINK_REG_BRIGHT(n)    ((UCHAR)(0x57U + ((n) * 0x10U)))
 
-// MDSS MDP5 fallback framebuffer scanout address registers
-#define MDSS_MDP_VIG0_SRC0_PHYS     0x01A05014ULL
-#define MDSS_MDP_RGB0_SRC0_PHYS     0x01A15014ULL
+// MDSS MDP5 fallback framebuffer scanout address registers (MDP_BASE = 0x01A01000)
+#define MDSS_MDP_BASE_PHYS          0x01A01000ULL
+#define MDSS_MDP_SSPP_SRC0_OFF      0x14ULL
 
 typedef struct _SANTONI_DEVICE_CONTEXT {
     PDEVICE_OBJECT              PhysicalDeviceObject;
@@ -427,19 +427,20 @@ static NTSTATUS APIENTRY SantoniGetBacklightReduction(
 
 static ULONGLONG ProbeMdssFramebufferPhys(VOID)
 {
-    static const ULONGLONG addrs[2] = { MDSS_MDP_RGB0_SRC0_PHYS, MDSS_MDP_VIG0_SRC0_PHYS };
+    static const ULONGLONG pipeOffsets[4] = { 0x14000ULL, 0x16000ULL, 0x04000ULL, 0x24000ULL };
     ULONG i;
 
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 4; i++) {
+        ULONGLONG regPhys = MDSS_MDP_BASE_PHYS + pipeOffsets[i] + MDSS_MDP_SSPP_SRC0_OFF;
         PHYSICAL_ADDRESS p;
         PULONG va;
         ULONG val = 0;
-        p.QuadPart = addrs[i] & ~0xFFFULL;
+        p.QuadPart = regPhys & ~0xFFFULL;
         va = (PULONG)MmMapIoSpace(p, 0x1000, MmNonCached);
         if (va) {
-            val = READ_REGISTER_ULONG((PULONG)((PUCHAR)va + (addrs[i] & 0xFFFULL)));
+            val = READ_REGISTER_ULONG((PULONG)((PUCHAR)va + (regPhys & 0xFFFULL)));
             MmUnmapIoSpace(va, 0x1000);
-            if (val >= 0x80000000UL && val < 0xDF000000UL) {
+            if (val >= 0x90000000UL && val < 0x91400000UL) {
                 return (ULONGLONG)val;
             }
         }
@@ -1200,9 +1201,8 @@ static NTSTATUS APIENTRY SantoniSetVidPnSourceVisibility(
     ctx->SourceVisible = pArg->Visible;
     if (!pArg->Visible && ctx->FbVa) {
         RtlZeroMemory(ctx->FbVa, ctx->FbSize);
-        if (ctx->ShadowFb) {
-            RtlZeroMemory(ctx->ShadowFb, ctx->FbSize);
-        }
+    } else if (pArg->Visible && ctx->FbVa && ctx->ShadowFb) {
+        RtlCopyMemory(ctx->FbVa, ctx->ShadowFb, ctx->FbSize);
     }
     return STATUS_SUCCESS;
 }
@@ -1333,12 +1333,16 @@ static NTSTATUS APIENTRY SantoniPresentDisplayOnly(
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (!ctx->SourceVisible || !pArg->pSource) {
+    if (!pArg->pSource) {
         return STATUS_SUCCESS;
     }
 
-    rot = pArg->Flags.Rotate ? ctx->CurrentRotation : D3DKMDT_VPPR_IDENTITY;
+    rot = ctx->CurrentRotation;
     if (rot == D3DKMDT_VPPR_UNINITIALIZED || rot == D3DKMDT_VPPR_UNPINNED) {
+        rot = D3DKMDT_VPPR_IDENTITY;
+    }
+    if ((rot == D3DKMDT_VPPR_ROTATE90 || rot == D3DKMDT_VPPR_ROTATE270) &&
+        pArg->Pitch < (INT)(ctx->FbHeight * 4)) {
         rot = D3DKMDT_VPPR_IDENTITY;
     }
 
