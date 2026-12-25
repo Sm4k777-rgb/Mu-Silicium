@@ -148,10 +148,39 @@ InitTouchscreenHardware (VOID)
   MmioWrite32 (TLMM_GPIO_IN_OUT (64), BIT1);
 }
 
+#define APCS_C1_CMD_RCGR                  0x0B011050
+#define APCS_C1_CFG_RCGR                  0x0B011054
+#define APCS_C0_CMD_RCGR                  0x0B111050
+#define APCS_C0_CFG_RCGR                  0x0B111054
+
+STATIC
+VOID
+InitCluster0Clock (VOID)
+{
+  EFI_MEMORY_REGION_DESCRIPTOR ApcsC0Region;
+  if (EFI_ERROR (LocateMemoryRegionByName ("APCS_C0", &ApcsC0Region)) || ApcsC0Region.Address == 0) {
+    return;
+  }
+
+  // Copy Cluster 1's safe boot RCG config (800 MHz GPLL0) to Cluster 0 if Cluster 0 is still on 19.2 MHz XO
+  UINT32 C1Cfg = MmioRead32 (APCS_C1_CFG_RCGR);
+  UINT32 C0Cfg = MmioRead32 (APCS_C0_CFG_RCGR);
+  if ((C1Cfg & 0x700) != 0 && (C0Cfg & 0x700) == 0) {
+    MmioWrite32 (APCS_C0_CFG_RCGR, C1Cfg);
+    MmioOr32    (APCS_C0_CMD_RCGR, BIT0);
+    for (UINTN i = 0; i < 10000; i++) {
+      if ((MmioRead32 (APCS_C0_CMD_RCGR) & BIT0) == 0) {
+        break;
+      }
+    }
+  }
+}
+
 VOID
 PlatformInitialize (VOID)
 {
   SwitchMdssPipeTo32bpp ();
   InitUsbHsHostMode ();
   InitTouchscreenHardware ();
+  InitCluster0Clock ();
 }
