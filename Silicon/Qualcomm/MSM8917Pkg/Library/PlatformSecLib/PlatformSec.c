@@ -162,8 +162,8 @@ InitTouchscreenHardware (VOID)
 #define A53_PLL_N_VAL                     0x0C
 #define A53_PLL_USER_CTL                  0x10
 #define A53_PLL_CONFIG_CTL                0x14
-#define A53_PLL_STATUS                    0x18
-#define A53_PLL_TEST_CTL                  0x1C
+#define A53_PLL_TEST_CTL                  0x18
+#define A53_PLL_STATUS                    0x1C
 
 #define A53_PLL_MODE_OUTCTRL              BIT0
 #define A53_PLL_MODE_BYPASSNL             BIT1
