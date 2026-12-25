@@ -71,44 +71,7 @@ typedef struct _SANTONI_DEVICE_CONTEXT {
     BOOLEAN                     WledReady;
 } SANTONI_DEVICE_CONTEXT, *PSANTONI_DEVICE_CONTEXT;
 
-// Valid 128-byte EDID 1.3 for Xiaomi Redmi 4X 5.0" 720x1280 @ 60Hz LCD
-static const UCHAR g_SantoniEdid[128] = {
-    0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, // Header
-    0x4C, 0xAE,                                     // Manufacturer ID ("SNT")
-    0x05, 0x05,                                     // Product Code (0x0505)
-    0x01, 0x00, 0x00, 0x00,                         // Serial
-    0x01, 0x1B,                                     // Week 1, Year 2017
-    0x01, 0x03,                                     // EDID 1.3
-    0x80,                                           // Digital input
-    0x06, 0x0B,                                     // 6 cm x 11 cm (~5.0" portrait)
-    0x78,                                           // Gamma 2.2
-    0x0A,                                           // RGB color, preferred timing
-    // Chromaticity (standard sRGB)
-    0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54,
-    0x00, 0x00, 0x00,                               // Established timings
-    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, // Standard timings (unused)
-    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-    // Detailed Timing Descriptor 1: 720x1280 @ 60Hz (Pixel Clock = 65.00 MHz -> 6500 = 0x1964)
-    // HActive=720 (0x2D0), HBlank=120 (0x078), VActive=1280 (0x500), VBlank=20 (0x014)
-    // Total = 840 * 1300 * 60 = 65.52 MHz -> 6552 = 0x1998
-    0x98, 0x19,
-    0xD0, 0x78, 0x20,                               // HActive=0x2D0, HBlank=0x078
-    0x00, 0x14, 0x50,                               // VActive=0x500, VBlank=0x014
-    0x20, 0x10, 0x44, 0x00,                         // Sync offsets/widths
-    0x3E, 0x6E, 0x00,                               // 62 mm x 110 mm
-    0x00, 0x00, 0x1E,                               // Digital separate sync
-    // Descriptor 2: Monitor Name "Santoni LCD"
-    0x00, 0x00, 0x00, 0xFC, 0x00,
-    'S', 'a', 'n', 't', 'o', 'n', 'i', ' ', 'L', 'C', 'D', '\n', ' ',
-    // Descriptor 3: Monitor Range Limits (50-65 Hz, 30-90 kHz)
-    0x00, 0x00, 0x00, 0xFD, 0x00,
-    0x32, 0x41, 0x1E, 0x5A, 0x0A, 0x00, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
-    // Descriptor 4: Dummy
-    0x00, 0x00, 0x00, 0x10, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00,                                           // Extension flag
-    0x00                                            // Checksum (computed at runtime)
-};
+// (No synthetic EDID: monitor.sys uses RecommendMonitorModes directly, avoiding EDID/TargetMode timing mismatch)
 
 // ============================================================================
 // SPMI PMIC Arbiter v2 & PMI8950 WLED4 Backlight Helpers
@@ -752,36 +715,10 @@ static NTSTATUS APIENTRY SantoniQueryDeviceDescriptor(
     _In_ ULONG ChildUid,
     _Inout_ PDXGK_DEVICE_DESCRIPTOR DeviceDescriptor)
 {
-    UCHAR edid[128];
-    UCHAR sum = 0;
-    ULONG i;
-    ULONG copyLen;
-
     UNREFERENCED_PARAMETER(MiniportDeviceContext);
-
-    if (ChildUid != SANTONI_CHILD_UID || !DeviceDescriptor || !DeviceDescriptor->DescriptorBuffer) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (DeviceDescriptor->DescriptorOffset >= sizeof(edid)) {
-        return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
-    }
-
-    RtlCopyMemory(edid, g_SantoniEdid, sizeof(edid));
-    for (i = 0; i < 127; i++) {
-        sum = (UCHAR)(sum + edid[i]);
-    }
-    edid[127] = (UCHAR)(0 - sum);
-
-    copyLen = sizeof(edid) - DeviceDescriptor->DescriptorOffset;
-    if (copyLen > DeviceDescriptor->DescriptorLength) {
-        copyLen = DeviceDescriptor->DescriptorLength;
-    }
-
-    RtlCopyMemory(DeviceDescriptor->DescriptorBuffer,
-                  edid + DeviceDescriptor->DescriptorOffset,
-                  copyLen);
-    return STATUS_SUCCESS;
+    UNREFERENCED_PARAMETER(ChildUid);
+    UNREFERENCED_PARAMETER(DeviceDescriptor);
+    return STATUS_MONITOR_NO_DESCRIPTOR;
 }
 
 static NTSTATUS APIENTRY SantoniSetPowerState(
@@ -1042,11 +979,11 @@ static NTSTATUS AddTargetModeForPath(
     modeInfo->VideoSignalInfo.TotalSize.cy = Ctx->FbHeight;
     modeInfo->VideoSignalInfo.ActiveSize.cx = Ctx->FbWidth;
     modeInfo->VideoSignalInfo.ActiveSize.cy = Ctx->FbHeight;
-    modeInfo->VideoSignalInfo.VSyncFreq.Numerator = 60;
-    modeInfo->VideoSignalInfo.VSyncFreq.Denominator = 1;
-    modeInfo->VideoSignalInfo.HSyncFreq.Numerator = 60 * Ctx->FbHeight;
-    modeInfo->VideoSignalInfo.HSyncFreq.Denominator = 1;
-    modeInfo->VideoSignalInfo.PixelRate = (SIZE_T)Ctx->FbWidth * Ctx->FbHeight * 60;
+    modeInfo->VideoSignalInfo.VSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    modeInfo->VideoSignalInfo.VSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    modeInfo->VideoSignalInfo.HSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    modeInfo->VideoSignalInfo.HSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    modeInfo->VideoSignalInfo.PixelRate = D3DKMDT_FREQUENCY_NOTSPECIFIED;
     modeInfo->VideoSignalInfo.ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
     modeInfo->Preference = D3DKMDT_MP_PREFERRED;
 
@@ -1285,11 +1222,11 @@ static NTSTATUS APIENTRY SantoniRecommendMonitorModes(
     mode->VideoSignalInfo.TotalSize.cy = ctx->FbHeight;
     mode->VideoSignalInfo.ActiveSize.cx = ctx->FbWidth;
     mode->VideoSignalInfo.ActiveSize.cy = ctx->FbHeight;
-    mode->VideoSignalInfo.VSyncFreq.Numerator = 60;
-    mode->VideoSignalInfo.VSyncFreq.Denominator = 1;
-    mode->VideoSignalInfo.HSyncFreq.Numerator = 60 * ctx->FbHeight;
-    mode->VideoSignalInfo.HSyncFreq.Denominator = 1;
-    mode->VideoSignalInfo.PixelRate = (SIZE_T)ctx->FbWidth * ctx->FbHeight * 60;
+    mode->VideoSignalInfo.VSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    mode->VideoSignalInfo.VSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    mode->VideoSignalInfo.HSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    mode->VideoSignalInfo.HSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    mode->VideoSignalInfo.PixelRate = D3DKMDT_FREQUENCY_NOTSPECIFIED;
     mode->VideoSignalInfo.ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
     mode->ColorBasis = D3DKMDT_CB_SRGB;
     mode->ColorCoeffDynamicRanges.FirstChannel = 8;
