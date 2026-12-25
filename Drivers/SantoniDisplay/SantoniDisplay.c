@@ -906,16 +906,45 @@ static NTSTATUS APIENTRY SantoniRecommendFunctionalVidPn(
     return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
 }
 
+static NTSTATUS AddOneSourceMode(
+    D3DKMDT_HVIDPNSOURCEMODESET ModeSet,
+    CONST DXGK_VIDPNSOURCEMODESET_INTERFACE *ModeSetIf,
+    UINT Width,
+    UINT Height)
+{
+    D3DKMDT_VIDPN_SOURCE_MODE *modeInfo = NULL;
+    NTSTATUS status;
+
+    status = ModeSetIf->pfnCreateNewModeInfo(ModeSet, &modeInfo);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    modeInfo->Type = D3DKMDT_RMT_GRAPHICS;
+    modeInfo->Format.Graphics.PrimSurfSize.cx = Width;
+    modeInfo->Format.Graphics.PrimSurfSize.cy = Height;
+    modeInfo->Format.Graphics.VisibleRegionSize = modeInfo->Format.Graphics.PrimSurfSize;
+    modeInfo->Format.Graphics.Stride = Width * 4;
+    modeInfo->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
+    modeInfo->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
+    modeInfo->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
+
+    status = ModeSetIf->pfnAddMode(ModeSet, modeInfo);
+    if (!NT_SUCCESS(status)) {
+        ModeSetIf->pfnReleaseModeInfo(ModeSet, modeInfo);
+    }
+    return status;
+}
+
 static NTSTATUS AddSourceModesForPath(
     PSANTONI_DEVICE_CONTEXT Ctx,
     CONST DXGK_VIDPN_INTERFACE *VidPnIf,
     D3DKMDT_HVIDPN VidPn,
     D3DDDI_VIDEO_PRESENT_SOURCE_ID SourceId,
-    BOOLEAN Rotated90Or270)
+    D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation)
 {
     D3DKMDT_HVIDPNSOURCEMODESET modeSet = NULL;
     CONST DXGK_VIDPNSOURCEMODESET_INTERFACE *modeSetIf = NULL;
-    D3DKMDT_VIDPN_SOURCE_MODE *modeInfo = NULL;
     NTSTATUS status;
 
     status = VidPnIf->pfnCreateNewSourceModeSet(VidPn, SourceId, &modeSet, &modeSetIf);
@@ -923,24 +952,19 @@ static NTSTATUS AddSourceModesForPath(
         return status;
     }
 
-    status = modeSetIf->pfnCreateNewModeInfo(modeSet, &modeInfo);
-    if (!NT_SUCCESS(status)) {
-        VidPnIf->pfnReleaseSourceModeSet(VidPn, modeSet);
-        return status;
+    if (Rotation == D3DKMDT_VPPR_ROTATE90 || Rotation == D3DKMDT_VPPR_ROTATE270) {
+        status = AddOneSourceMode(modeSet, modeSetIf, Ctx->FbHeight, Ctx->FbWidth);
+    } else if (Rotation == D3DKMDT_VPPR_IDENTITY || Rotation == D3DKMDT_VPPR_ROTATE180) {
+        status = AddOneSourceMode(modeSet, modeSetIf, Ctx->FbWidth, Ctx->FbHeight);
+    } else {
+        // Rotation is unpinned: expose both Portrait (720x1280) and Landscape (1280x720)
+        status = AddOneSourceMode(modeSet, modeSetIf, Ctx->FbWidth, Ctx->FbHeight);
+        if (NT_SUCCESS(status)) {
+            AddOneSourceMode(modeSet, modeSetIf, Ctx->FbHeight, Ctx->FbWidth);
+        }
     }
 
-    modeInfo->Type = D3DKMDT_RMT_GRAPHICS;
-    modeInfo->Format.Graphics.PrimSurfSize.cx = Rotated90Or270 ? Ctx->FbHeight : Ctx->FbWidth;
-    modeInfo->Format.Graphics.PrimSurfSize.cy = Rotated90Or270 ? Ctx->FbWidth  : Ctx->FbHeight;
-    modeInfo->Format.Graphics.VisibleRegionSize = modeInfo->Format.Graphics.PrimSurfSize;
-    modeInfo->Format.Graphics.Stride = modeInfo->Format.Graphics.PrimSurfSize.cx * 4;
-    modeInfo->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
-    modeInfo->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
-    modeInfo->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
-
-    status = modeSetIf->pfnAddMode(modeSet, modeInfo);
     if (!NT_SUCCESS(status)) {
-        modeSetIf->pfnReleaseModeInfo(modeSet, modeInfo);
         VidPnIf->pfnReleaseSourceModeSet(VidPn, modeSet);
         return status;
     }
@@ -1039,8 +1063,7 @@ static NTSTATUS APIENTRY SantoniEnumVidPnCofuncModality(
     while (path) {
         BOOLEAN srcPinned = FALSE;
         BOOLEAN tgtPinned = FALSE;
-        BOOLEAN rot90 = (path->ContentTransformation.Rotation == D3DKMDT_VPPR_ROTATE90 ||
-                         path->ContentTransformation.Rotation == D3DKMDT_VPPR_ROTATE270);
+        D3DKMDT_VIDPN_PRESENT_PATH_ROTATION pathRot = path->ContentTransformation.Rotation;
 
         // Check if source mode is pinned
         {
@@ -1058,7 +1081,7 @@ static NTSTATUS APIENTRY SantoniEnumVidPnCofuncModality(
 
         if (!srcPinned &&
             !(pArg->EnumPivotType == D3DKMDT_EPT_VIDPNSOURCE && pArg->EnumPivot.VidPnSourceId == path->VidPnSourceId)) {
-            AddSourceModesForPath(ctx, vidPnIf, pArg->hConstrainingVidPn, path->VidPnSourceId, rot90);
+            AddSourceModesForPath(ctx, vidPnIf, pArg->hConstrainingVidPn, path->VidPnSourceId, pathRot);
         }
 
         // Check if target mode is pinned
@@ -1080,13 +1103,12 @@ static NTSTATUS APIENTRY SantoniEnumVidPnCofuncModality(
             AddTargetModeForPath(ctx, vidPnIf, pArg->hConstrainingVidPn, path->VidPnTargetId);
         }
 
-        // Report rotation & scaling support when unpinned and not pivot
+        // Always report rotation & scaling support unless it is the current pivot
         {
             BOOLEAN updatePath = FALSE;
             D3DKMDT_VIDPN_PRESENT_PATH updated = *path;
 
-            if (path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED &&
-                !(pArg->EnumPivotType == D3DKMDT_EPT_SCALING &&
+            if (!(pArg->EnumPivotType == D3DKMDT_EPT_SCALING &&
                   pArg->EnumPivot.VidPnSourceId == path->VidPnSourceId &&
                   pArg->EnumPivot.VidPnTargetId == path->VidPnTargetId)) {
                 RtlZeroMemory(&updated.ContentTransformation.ScalingSupport,
@@ -1095,8 +1117,7 @@ static NTSTATUS APIENTRY SantoniEnumVidPnCofuncModality(
                 updatePath = TRUE;
             }
 
-            if (path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED &&
-                !(pArg->EnumPivotType == D3DKMDT_EPT_ROTATION &&
+            if (!(pArg->EnumPivotType == D3DKMDT_EPT_ROTATION &&
                   pArg->EnumPivot.VidPnSourceId == path->VidPnSourceId &&
                   pArg->EnumPivot.VidPnTargetId == path->VidPnTargetId)) {
                 RtlZeroMemory(&updated.ContentTransformation.RotationSupport,
