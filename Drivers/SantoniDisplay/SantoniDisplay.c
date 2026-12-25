@@ -457,9 +457,8 @@ static VOID BltRectRotated(
     LONG top = Rect->top;
     LONG right = Rect->right;
     LONG bottom = Rect->bottom;
-    LONG x, y;
-    PUCHAR target = Ctx->ShadowFb ? Ctx->ShadowFb : Ctx->FbVa;
-    LONG minDy = fbH, maxDy = -1, minDx = fbW, maxDx = -1;
+    LONG tx, ty, lx, ly;
+    ULONG tile[16][16];
 
     if (left < 0) left = 0;
     if (top < 0) top = 0;
@@ -467,45 +466,80 @@ static VOID BltRectRotated(
     if (bottom > srcH) bottom = srcH;
     if (left >= right || top >= bottom) return;
 
-    for (y = top; y < bottom; y++) {
-        const ULONG *srcRow = (const ULONG *)(SrcBase + (SIZE_T)y * (SIZE_T)SrcPitch);
-        for (x = left; x < right; x++) {
-            LONG dx, dy;
-            switch (Rot) {
-                case D3DKMDT_VPPR_ROTATE90:
-                    dx = y;
-                    dy = (fbH - 1) - x;
-                    break;
-                case D3DKMDT_VPPR_ROTATE180:
-                    dx = (fbW - 1) - x;
-                    dy = (fbH - 1) - y;
-                    break;
-                case D3DKMDT_VPPR_ROTATE270:
-                    dx = (fbW - 1) - y;
-                    dy = x;
-                    break;
-                default:
-                    dx = x;
-                    dy = y;
-                    break;
-            }
-            if (dx >= 0 && dx < fbW && dy >= 0 && dy < fbH) {
-                *(ULONG *)(target + (SIZE_T)dy * (SIZE_T)Ctx->FbPitch + (SIZE_T)dx * 4) = srcRow[x];
-                if (dx < minDx) minDx = dx;
-                if (dx > maxDx) maxDx = dx;
-                if (dy < minDy) minDy = dy;
-                if (dy > maxDy) maxDy = dy;
+    if (Rot == D3DKMDT_VPPR_ROTATE90) {
+        // 16x16 cache-tiled ROTATE90: dx = y, dy = (fbH - 1) - x
+        for (ty = top; ty < bottom; ty += 16) {
+            LONG th = (ty + 16 <= bottom) ? 16 : (bottom - ty);
+            SIZE_T rowBytes = (SIZE_T)th * 4;
+            for (tx = left; tx < right; tx += 16) {
+                LONG tw = (tx + 16 <= right) ? 16 : (right - tx);
+                LONG dstY0 = fbH - (tx + tw);
+                for (ly = 0; ly < th; ly++) {
+                    const ULONG *srcRow = (const ULONG *)(SrcBase + (SIZE_T)(ty + ly) * (SIZE_T)SrcPitch) + tx;
+                    for (lx = 0; lx < tw; lx++) {
+                        tile[(tw - 1) - lx][ly] = srcRow[lx];
+                    }
+                }
+                for (lx = 0; lx < tw; lx++) {
+                    SIZE_T off = (SIZE_T)(dstY0 + lx) * (SIZE_T)Ctx->FbPitch + (SIZE_T)ty * 4;
+                    if (Ctx->ShadowFb) {
+                        RtlCopyMemory(Ctx->ShadowFb + off, &tile[lx][0], rowBytes);
+                    }
+                    RtlCopyMemory(Ctx->FbVa + off, &tile[lx][0], rowBytes);
+                }
             }
         }
-    }
-
-    // Flush dirty physical bounding box from cached ShadowFb to Write-Combined VRAM
-    if (Ctx->ShadowFb && minDx <= maxDx && minDy <= maxDy) {
-        SIZE_T rowBytes = (SIZE_T)(maxDx - minDx + 1) * 4;
-        for (y = minDy; y <= maxDy; y++) {
-            SIZE_T off = (SIZE_T)y * (SIZE_T)Ctx->FbPitch + (SIZE_T)minDx * 4;
-            RtlCopyMemory(Ctx->FbVa + off, Ctx->ShadowFb + off, rowBytes);
+    } else if (Rot == D3DKMDT_VPPR_ROTATE270) {
+        // 16x16 cache-tiled ROTATE270: dx = (fbW - 1) - y, dy = x
+        for (ty = top; ty < bottom; ty += 16) {
+            LONG th = (ty + 16 <= bottom) ? 16 : (bottom - ty);
+            LONG dstX0 = fbW - (ty + th);
+            SIZE_T rowBytes = (SIZE_T)th * 4;
+            for (tx = left; tx < right; tx += 16) {
+                LONG tw = (tx + 16 <= right) ? 16 : (right - tx);
+                for (ly = 0; ly < th; ly++) {
+                    const ULONG *srcRow = (const ULONG *)(SrcBase + (SIZE_T)(ty + ly) * (SIZE_T)SrcPitch) + tx;
+                    LONG dxLocal = (th - 1) - ly;
+                    for (lx = 0; lx < tw; lx++) {
+                        tile[lx][dxLocal] = srcRow[lx];
+                    }
+                }
+                for (lx = 0; lx < tw; lx++) {
+                    SIZE_T off = (SIZE_T)(tx + lx) * (SIZE_T)Ctx->FbPitch + (SIZE_T)dstX0 * 4;
+                    if (Ctx->ShadowFb) {
+                        RtlCopyMemory(Ctx->ShadowFb + off, &tile[lx][0], rowBytes);
+                    }
+                    RtlCopyMemory(Ctx->FbVa + off, &tile[lx][0], rowBytes);
+                }
+            }
         }
+    } else if (Rot == D3DKMDT_VPPR_ROTATE180) {
+        // 16x16 cache-tiled ROTATE180: dx = (fbW - 1) - x, dy = (fbH - 1) - y
+        for (ty = top; ty < bottom; ty += 16) {
+            LONG th = (ty + 16 <= bottom) ? 16 : (bottom - ty);
+            LONG dstY0 = fbH - (ty + th);
+            for (tx = left; tx < right; tx += 16) {
+                LONG tw = (tx + 16 <= right) ? 16 : (right - tx);
+                LONG dstX0 = fbW - (tx + tw);
+                SIZE_T rowBytes = (SIZE_T)tw * 4;
+                for (ly = 0; ly < th; ly++) {
+                    const ULONG *srcRow = (const ULONG *)(SrcBase + (SIZE_T)(ty + ly) * (SIZE_T)SrcPitch) + tx;
+                    LONG dyLocal = (th - 1) - ly;
+                    for (lx = 0; lx < tw; lx++) {
+                        tile[dyLocal][(tw - 1) - lx] = srcRow[lx];
+                    }
+                }
+                for (ly = 0; ly < th; ly++) {
+                    SIZE_T off = (SIZE_T)(dstY0 + ly) * (SIZE_T)Ctx->FbPitch + (SIZE_T)dstX0 * 4;
+                    if (Ctx->ShadowFb) {
+                        RtlCopyMemory(Ctx->ShadowFb + off, &tile[ly][0], rowBytes);
+                    }
+                    RtlCopyMemory(Ctx->FbVa + off, &tile[ly][0], rowBytes);
+                }
+            }
+        }
+    } else {
+        BltRectUnrotated(Ctx, SrcBase, SrcPitch, Rect);
     }
 }
 
