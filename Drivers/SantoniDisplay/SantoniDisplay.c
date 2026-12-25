@@ -813,7 +813,7 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
             caps->HighestAcceptableAddress.QuadPart = -1;
             caps->WDDMVersion = DXGKDDI_WDDMv1_2;
             caps->SupportNonVGA = TRUE;
-            caps->SupportSmoothRotation = TRUE;
+            caps->SupportSmoothRotation = FALSE;
             caps->MaxPointerWidth = 0;
             caps->MaxPointerHeight = 0;
             caps->PointerCaps.Value = 0;
@@ -1103,21 +1103,25 @@ static NTSTATUS APIENTRY SantoniEnumVidPnCofuncModality(
             AddTargetModeForPath(ctx, vidPnIf, pArg->hConstrainingVidPn, path->VidPnTargetId);
         }
 
-        // Always report rotation & scaling support unless it is the current pivot
+        // Report rotation & scaling support cleanly only when unpinned (avoids pfnUpdatePathSupportInfo failure)
         {
             BOOLEAN updatePath = FALSE;
             D3DKMDT_VIDPN_PRESENT_PATH updated = *path;
 
-            if (!(pArg->EnumPivotType == D3DKMDT_EPT_SCALING &&
+            if (path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED &&
+                !(pArg->EnumPivotType == D3DKMDT_EPT_SCALING &&
                   pArg->EnumPivot.VidPnSourceId == path->VidPnSourceId &&
                   pArg->EnumPivot.VidPnTargetId == path->VidPnTargetId)) {
                 RtlZeroMemory(&updated.ContentTransformation.ScalingSupport,
                               sizeof(updated.ContentTransformation.ScalingSupport));
                 updated.ContentTransformation.ScalingSupport.Identity = 1;
+                updated.ContentTransformation.ScalingSupport.Centered = 1;
+                updated.ContentTransformation.ScalingSupport.Stretched = 1;
                 updatePath = TRUE;
             }
 
-            if (!(pArg->EnumPivotType == D3DKMDT_EPT_ROTATION &&
+            if (path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED &&
+                !(pArg->EnumPivotType == D3DKMDT_EPT_ROTATION &&
                   pArg->EnumPivot.VidPnSourceId == path->VidPnSourceId &&
                   pArg->EnumPivot.VidPnTargetId == path->VidPnTargetId)) {
                 RtlZeroMemory(&updated.ContentTransformation.RotationSupport,
@@ -1178,6 +1182,10 @@ static NTSTATUS APIENTRY SantoniCommitVidPn(
 
     if (!ctx || !pArg) {
         return STATUS_INVALID_PARAMETER;
+    }
+
+    if (pArg->hFunctionalVidPn == NULL) {
+        return STATUS_SUCCESS;
     }
 
     status = ctx->DxgkInterface.DxgkCbQueryVidPnInterface(
