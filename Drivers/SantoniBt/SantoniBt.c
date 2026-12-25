@@ -20,7 +20,9 @@
 #define APCS_IPC_OFFSET             0x08UL
 #define APCS_IPC_WCNSS_SMD_BIT      (1UL << 17)
 
-// SMD constants (word-aligned channel info, 44 bytes per half)
+// SMD constants:
+// - Byte-aligned channel info: 20 bytes per half (40 bytes pair) -> WCNSS / Pronto!
+// - Word-aligned channel info: 44 bytes per half (88 bytes pair) -> RPM / newer edges
 #define SMD_STATE_CLOSED            0U
 #define SMD_STATE_OPENING           1U
 #define SMD_STATE_OPENED            2U
@@ -28,6 +30,19 @@
 #define SMD_STATE_CLOSING           4U
 #define SMD_STATE_RESET             5U
 #define SMD_STATE_RESET_OPENING     6U
+
+#define SMD_B_STATE                 0x00U
+#define SMD_B_FDSR                  0x04U
+#define SMD_B_FCTS                  0x05U
+#define SMD_B_FCD                   0x06U
+#define SMD_B_FRI                   0x07U
+#define SMD_B_FHEAD                 0x08U
+#define SMD_B_FTAIL                 0x09U
+#define SMD_B_FSTATE                0x0AU
+#define SMD_B_FBLOCKREADINTR        0x0BU
+#define SMD_B_TAIL                  0x0CU
+#define SMD_B_HEAD                  0x10U
+#define SMD_B_HALF_SIZE             20U
 
 #define SMD_W_STATE                 0x00U
 #define SMD_W_FDSR                  0x04U
@@ -37,9 +52,11 @@
 #define SMD_W_FHEAD                 0x14U
 #define SMD_W_FTAIL                 0x18U
 #define SMD_W_FSTATE                0x1CU
+#define SMD_W_FBLOCKREADINTR        0x20U
 #define SMD_W_TAIL                  0x24U
 #define SMD_W_HEAD                  0x28U
 #define SMD_W_HALF_SIZE             44U
+
 #define SMD_PKT_HDR_SIZE            20U
 
 #define MAX_HCI_PACKET_SIZE         1040U
@@ -93,6 +110,7 @@ typedef struct _SMD_ALLOC_ENTRY {
 
 typedef struct _SMD_CHANNEL {
     BOOLEAN         Valid;
+    BOOLEAN         WordAligned;   // TRUE = 88B (word-aligned), FALSE = 40B (byte-aligned)
     ULONG           Cid;
     volatile UCHAR *TxInfo;
     volatile UCHAR *RxInfo;
@@ -145,6 +163,56 @@ static __inline ULONG Rd32(volatile VOID *Base, ULONG Off)
 static __inline VOID Wr32(volatile VOID *Base, ULONG Off, ULONG Val)
 {
     WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Base + Off), Val);
+}
+
+// Unified accessors supporting both 40-byte (byte-aligned) and 88-byte (word-aligned) SMD info
+static __inline ULONG SmdGetState(const SMD_CHANNEL *Ch, volatile UCHAR *Info)
+{
+    UNREFERENCED_PARAMETER(Ch);
+    return Rd32(Info, 0x00U);
+}
+
+static __inline VOID SmdSetState(const SMD_CHANNEL *Ch, volatile UCHAR *Info, ULONG Val)
+{
+    UNREFERENCED_PARAMETER(Ch);
+    Wr32(Info, 0x00U, Val);
+}
+
+static __inline ULONG SmdGetTail(const SMD_CHANNEL *Ch, volatile UCHAR *Info)
+{
+    return Rd32(Info, Ch->WordAligned ? SMD_W_TAIL : SMD_B_TAIL);
+}
+
+static __inline VOID SmdSetTail(const SMD_CHANNEL *Ch, volatile UCHAR *Info, ULONG Val)
+{
+    Wr32(Info, Ch->WordAligned ? SMD_W_TAIL : SMD_B_TAIL, Val);
+}
+
+static __inline ULONG SmdGetHead(const SMD_CHANNEL *Ch, volatile UCHAR *Info)
+{
+    return Rd32(Info, Ch->WordAligned ? SMD_W_HEAD : SMD_B_HEAD);
+}
+
+static __inline VOID SmdSetHead(const SMD_CHANNEL *Ch, volatile UCHAR *Info, ULONG Val)
+{
+    Wr32(Info, Ch->WordAligned ? SMD_W_HEAD : SMD_B_HEAD, Val);
+}
+
+static __inline ULONG SmdGetFlag(const SMD_CHANNEL *Ch, volatile UCHAR *Info, ULONG WordOff, ULONG ByteOff)
+{
+    if (Ch->WordAligned) {
+        return Rd32(Info, WordOff);
+    }
+    return (ULONG)READ_REGISTER_UCHAR((volatile UCHAR *)(Info + ByteOff));
+}
+
+static __inline VOID SmdSetFlag(const SMD_CHANNEL *Ch, volatile UCHAR *Info, ULONG WordOff, ULONG ByteOff, ULONG Val)
+{
+    if (Ch->WordAligned) {
+        Wr32(Info, WordOff, Val);
+    } else {
+        WRITE_REGISTER_UCHAR((volatile UCHAR *)(Info + ByteOff), (UCHAR)Val);
+    }
 }
 
 static __inline VOID RingWcnssDoorbell(PSANTONI_BT_EXT Ext)
@@ -259,15 +327,19 @@ static BOOLEAN SmdLocateChannel(
                     PUCHAR InfoPtr  = SmemFindPrivateItem(PartBase, PSize, (USHORT)(InfoBaseIds[t] + Cid), &InfoSize);
                     PUCHAR FifoPtr  = SmemFindPrivateItem(PartBase, PSize, (USHORT)(FifoBaseIds[t] + Cid), &FifoSize);
                     if (InfoPtr != NULL && FifoPtr != NULL &&
-                        InfoSize == (2UL * SMD_W_HALF_SIZE) && FifoSize >= 512UL)
+                        (InfoSize == (2UL * SMD_B_HALF_SIZE) || InfoSize == (2UL * SMD_W_HALF_SIZE)) &&
+                        FifoSize >= 512UL)
                     {
-                        OutCh->Valid    = TRUE;
-                        OutCh->Cid      = Cid;
-                        OutCh->TxInfo   = InfoPtr;
-                        OutCh->RxInfo   = InfoPtr + SMD_W_HALF_SIZE;
-                        OutCh->FifoHalf = FifoSize / 2UL;
-                        OutCh->TxFifo   = FifoPtr;
-                        OutCh->RxFifo   = FifoPtr + OutCh->FifoHalf;
+                        BOOLEAN WordAligned = (InfoSize == (2UL * SMD_W_HALF_SIZE));
+                        ULONG   HalfSize    = WordAligned ? SMD_W_HALF_SIZE : SMD_B_HALF_SIZE;
+                        OutCh->Valid       = TRUE;
+                        OutCh->WordAligned = WordAligned;
+                        OutCh->Cid         = Cid;
+                        OutCh->TxInfo      = InfoPtr;
+                        OutCh->RxInfo      = InfoPtr + HalfSize;
+                        OutCh->FifoHalf    = FifoSize / 2UL;
+                        OutCh->TxFifo      = FifoPtr;
+                        OutCh->RxFifo      = FifoPtr + OutCh->FifoHalf;
                         return TRUE;
                     }
                 }
@@ -284,24 +356,24 @@ static VOID SmdOpenChannel(PSANTONI_BT_EXT Ext, SMD_CHANNEL *Ch)
         return;
     }
 
-    ULONG TxState = Rd32(Ch->TxInfo, SMD_W_STATE);
+    ULONG TxState = SmdGetState(Ch, Ch->TxInfo);
     if (TxState == SMD_STATE_OPENED) {
         return;
     }
 
-    Wr32(Ch->TxInfo, SMD_W_HEAD, 0);
-    Wr32(Ch->TxInfo, SMD_W_TAIL, 0);
-    Wr32(Ch->TxInfo, SMD_W_FDSR, 1);
-    Wr32(Ch->TxInfo, SMD_W_FCTS, 1);
-    Wr32(Ch->TxInfo, SMD_W_FCD,  1);
-    Wr32(Ch->TxInfo, SMD_W_FRI,  0);
-    Wr32(Ch->TxInfo, SMD_W_STATE, SMD_STATE_OPENING);
-    Wr32(Ch->TxInfo, SMD_W_FSTATE, 1);
+    SmdSetHead(Ch, Ch->TxInfo, 0);
+    SmdSetTail(Ch, Ch->TxInfo, 0);
+    SmdSetFlag(Ch, Ch->TxInfo, SMD_W_FDSR, SMD_B_FDSR, 1);
+    SmdSetFlag(Ch, Ch->TxInfo, SMD_W_FCTS, SMD_B_FCTS, 1);
+    SmdSetFlag(Ch, Ch->TxInfo, SMD_W_FCD,  SMD_B_FCD,  1);
+    SmdSetFlag(Ch, Ch->TxInfo, SMD_W_FRI,  SMD_B_FRI,  0);
+    SmdSetState(Ch, Ch->TxInfo, SMD_STATE_OPENING);
+    SmdSetFlag(Ch, Ch->TxInfo, SMD_W_FSTATE, SMD_B_FSTATE, 1);
     RingWcnssDoorbell(Ext);
 
     // Wait up to 200 ms for WCNSS to be OPENING or OPENED
     for (ULONG i = 0; i < 200; i++) {
-        ULONG RxSt = Rd32(Ch->RxInfo, SMD_W_STATE);
+        ULONG RxSt = SmdGetState(Ch, Ch->RxInfo);
         if (RxSt == SMD_STATE_OPENING || RxSt == SMD_STATE_OPENED) {
             break;
         }
@@ -309,13 +381,13 @@ static VOID SmdOpenChannel(PSANTONI_BT_EXT Ext, SMD_CHANNEL *Ch)
     }
 
     // Drain any stale RX bytes and advance to OPENED
-    Wr32(Ch->RxInfo, SMD_W_TAIL, Rd32(Ch->RxInfo, SMD_W_HEAD));
-    Wr32(Ch->TxInfo, SMD_W_STATE, SMD_STATE_OPENED);
-    Wr32(Ch->TxInfo, SMD_W_FSTATE, 1);
+    SmdSetTail(Ch, Ch->RxInfo, SmdGetHead(Ch, Ch->RxInfo));
+    SmdSetState(Ch, Ch->TxInfo, SMD_STATE_OPENED);
+    SmdSetFlag(Ch, Ch->TxInfo, SMD_W_FSTATE, SMD_B_FSTATE, 1);
     RingWcnssDoorbell(Ext);
 
     for (ULONG i = 0; i < 200; i++) {
-        if (Rd32(Ch->RxInfo, SMD_W_STATE) == SMD_STATE_OPENED) {
+        if (SmdGetState(Ch, Ch->RxInfo) == SMD_STATE_OPENED) {
             break;
         }
         KeStallExecutionProcessor(1000);
@@ -334,19 +406,19 @@ static BOOLEAN SmdWritePacket(
     }
 
     // Keep handshake alive if WCNSS transitioned state
-    ULONG RxSt = Rd32(Ch->RxInfo, SMD_W_STATE);
-    if (Rd32(Ch->TxInfo, SMD_W_STATE) != SMD_STATE_OPENED &&
+    ULONG RxSt = SmdGetState(Ch, Ch->RxInfo);
+    if (SmdGetState(Ch, Ch->TxInfo) != SMD_STATE_OPENED &&
         (RxSt == SMD_STATE_OPENING || RxSt == SMD_STATE_OPENED))
     {
-        Wr32(Ch->TxInfo, SMD_W_STATE, SMD_STATE_OPENED);
-        Wr32(Ch->TxInfo, SMD_W_FSTATE, 1);
+        SmdSetState(Ch, Ch->TxInfo, SMD_STATE_OPENED);
+        SmdSetFlag(Ch, Ch->TxInfo, SMD_W_FSTATE, SMD_B_FSTATE, 1);
         RingWcnssDoorbell(Ext);
     }
 
     ULONG Mask      = Ch->FifoHalf - 1UL;
     ULONG TotalNeed = SMD_PKT_HDR_SIZE + PayloadLen;
-    ULONG Head      = Rd32(Ch->TxInfo, SMD_W_HEAD);
-    ULONG Tail      = Rd32(Ch->TxInfo, SMD_W_TAIL);
+    ULONG Head      = SmdGetHead(Ch, Ch->TxInfo);
+    ULONG Tail      = SmdGetTail(Ch, Ch->TxInfo);
     ULONG Avail     = (Head == Tail) ? (Ch->FifoHalf - 4UL) : ((Tail - Head - 4UL) & Mask);
 
     if (Avail < TotalNeed) {
@@ -372,8 +444,8 @@ static BOOLEAN SmdWritePacket(
     }
 
     KeMemoryBarrier();
-    Wr32(Ch->TxInfo, SMD_W_HEAD, Pos);
-    Wr32(Ch->TxInfo, SMD_W_FHEAD, 1);
+    SmdSetHead(Ch, Ch->TxInfo, Pos);
+    SmdSetFlag(Ch, Ch->TxInfo, SMD_W_FHEAD, SMD_B_FHEAD, 1);
     RingWcnssDoorbell(Ext);
     return TRUE;
 }
@@ -391,21 +463,21 @@ static BOOLEAN SmdReadPacket(
     }
 
     // Handle remote SMD state notifications cleanly
-    if (Rd32(Ch->RxInfo, SMD_W_FSTATE) != 0) {
-        Wr32(Ch->RxInfo, SMD_W_FSTATE, 0);
-        ULONG RxSt = Rd32(Ch->RxInfo, SMD_W_STATE);
+    if (SmdGetFlag(Ch, Ch->RxInfo, SMD_W_FSTATE, SMD_B_FSTATE) != 0) {
+        SmdSetFlag(Ch, Ch->RxInfo, SMD_W_FSTATE, SMD_B_FSTATE, 0);
+        ULONG RxSt = SmdGetState(Ch, Ch->RxInfo);
         if (RxSt == SMD_STATE_OPENING || RxSt == SMD_STATE_OPENED) {
-            if (Rd32(Ch->TxInfo, SMD_W_STATE) != SMD_STATE_OPENED) {
-                Wr32(Ch->TxInfo, SMD_W_STATE, SMD_STATE_OPENED);
-                Wr32(Ch->TxInfo, SMD_W_FSTATE, 1);
+            if (SmdGetState(Ch, Ch->TxInfo) != SMD_STATE_OPENED) {
+                SmdSetState(Ch, Ch->TxInfo, SMD_STATE_OPENED);
+                SmdSetFlag(Ch, Ch->TxInfo, SMD_W_FSTATE, SMD_B_FSTATE, 1);
                 RingWcnssDoorbell(Ext);
             }
         }
     }
 
     ULONG Mask = Ch->FifoHalf - 1UL;
-    ULONG Head = Rd32(Ch->RxInfo, SMD_W_HEAD);
-    ULONG Tail = Rd32(Ch->RxInfo, SMD_W_TAIL);
+    ULONG Head = SmdGetHead(Ch, Ch->RxInfo);
+    ULONG Tail = SmdGetTail(Ch, Ch->RxInfo);
     ULONG Have = (Head - Tail) & Mask;
 
     if (Have < SMD_PKT_HDR_SIZE) {
@@ -423,8 +495,8 @@ static BOOLEAN SmdReadPacket(
     ULONG PktLen = (ULONG)Hdr[0] | ((ULONG)Hdr[1] << 8) | ((ULONG)Hdr[2] << 16) | ((ULONG)Hdr[3] << 24);
     if (PktLen == 0 || PktLen > Ch->FifoHalf - SMD_PKT_HDR_SIZE) {
         // Desync recovery: flush RX FIFO
-        Wr32(Ch->RxInfo, SMD_W_TAIL, Head);
-        Wr32(Ch->RxInfo, SMD_W_FTAIL, 1);
+        SmdSetTail(Ch, Ch->RxInfo, Head);
+        SmdSetFlag(Ch, Ch->RxInfo, SMD_W_FTAIL, SMD_B_FTAIL, 1);
         RingWcnssDoorbell(Ext);
         return FALSE;
     }
@@ -443,8 +515,8 @@ static BOOLEAN SmdReadPacket(
     }
 
     KeMemoryBarrier();
-    Wr32(Ch->RxInfo, SMD_W_TAIL, Pos);
-    Wr32(Ch->RxInfo, SMD_W_FTAIL, 1);
+    SmdSetTail(Ch, Ch->RxInfo, Pos);
+    SmdSetFlag(Ch, Ch->RxInfo, SMD_W_FTAIL, SMD_B_FTAIL, 1);
     RingWcnssDoorbell(Ext);
 
     // Patch all-zero BD_ADDR in HCI Command Complete for Read_BD_ADDR (0x1009)
