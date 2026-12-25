@@ -55,6 +55,14 @@
 #define SMD_W_HEAD                  0x28
 #define SMD_W_HALF_SIZE             44U
 
+// GCC Crypto Engine (CE1) clocks required by TrustZone PAS_INIT_IMAGE / PAS_AUTH_RESET
+#define GCC_CRYPTO_CMD_RCGR         0x01816004ULL
+#define GCC_CRYPTO_CFG_RCGR         0x01816008ULL
+#define GCC_CRYPTO_CBCR             0x0181601CULL
+#define GCC_CRYPTO_AXI_CBCR         0x01816020ULL
+#define GCC_CRYPTO_AHB_CBCR         0x01816024ULL
+#define GCC_APCS_CLK_BRANCH_VOTE    0x01845004ULL
+
 // TLMM WCNSS 5-wire GPIOs 39..43 (0x01000000 + 0x1000 * gpio)
 #define TLMM_GPIO_CFG(n)            (0x01000000ULL + ((UINT64)(n) * 0x1000ULL))
 
@@ -164,9 +172,7 @@ QcomScmSmcCall (
       R5 = x5;
       R6 = x6;
       (VOID)R2; (VOID)R3; (VOID)R4; (VOID)R5;
-      if ((INT64)R0 == QCOM_SCM_INTERRUPTED) {
-        A0 = R0;
-      }
+      // On QCOM_SCM_INTERRUPTED, keep A0 = FnId and pass back session token in x6 (R6)
     } while ((INT64)R0 == QCOM_SCM_INTERRUPTED);
 
     if ((INT64)R0 != QCOM_SCM_V2_EBUSY) {
@@ -497,7 +503,31 @@ TryBootWcnssFromRoot (
     UseSmc64 = FALSE;
     SupRet = QcomScmSmcCall (FALSE, QCOM_SCM_SVC_PIL, QCOM_SCM_PIL_PAS_SUPPORTED, 0x01, WCNSS_PAS_ID, 0, 0, &SupRes);
   }
-  DEBUG ((EFI_D_ERROR, "WCNSS: 3.PAS_INIT s64=%d sup=%ld/%lu\n", UseSmc64, SupRet, SupRes));
+  // 2.5. Enable GCC Crypto Engine (CE1) clocks required by TrustZone PAS_INIT_IMAGE / AUTH
+  MmioOr32 (GCC_APCS_CLK_BRANCH_VOTE, BIT0 | BIT1 | BIT2 | BIT8); // crypto_ahb, crypto_axi, crypto, prng_ahb
+  if ((MmioRead32 (GCC_CRYPTO_CMD_RCGR) & BIT31) != 0) {
+    MmioOr32 (GCC_CRYPTO_CMD_RCGR, BIT0);
+    for (UINTN i = 0; i < 1000; i++) {
+      if ((MmioRead32 (GCC_CRYPTO_CMD_RCGR) & BIT0) == 0) {
+        break;
+      }
+      MicroSecondDelay (10);
+    }
+  }
+  for (UINTN i = 0; i < 1000; i++) {
+    if (((MmioRead32 (GCC_CRYPTO_CBCR) | MmioRead32 (GCC_CRYPTO_AXI_CBCR) | MmioRead32 (GCC_CRYPTO_AHB_CBCR)) & BIT31) == 0) {
+      break;
+    }
+    MicroSecondDelay (10);
+  }
+  DEBUG ((
+    EFI_D_ERROR,
+    "WCNSS: 3.PAS_INIT s64=%d sup=%ld/%lu ce=%x/%x/%x\n",
+    UseSmc64, SupRet, SupRes,
+    MmioRead32 (GCC_CRYPTO_CBCR),
+    MmioRead32 (GCC_CRYPTO_AXI_CBCR),
+    MmioRead32 (GCC_CRYPTO_AHB_CBCR)
+    ));
 
   // 3. PAS_INIT_IMAGE (arginfo = 2 args: arg0=VAL, arg1=RW -> 0x82)
   MemoryFence ();
