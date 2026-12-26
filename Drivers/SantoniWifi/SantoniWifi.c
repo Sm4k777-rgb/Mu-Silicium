@@ -283,6 +283,16 @@ typedef struct _HAL_ADD_STA_SELF_RSP {
     UCHAR SelfStaIndex, DpuIndex, DpuSignature;
 } HAL_ADD_STA_SELF_RSP;
 
+typedef struct _HAL_DEL_STA_SELF_REQ {
+    HAL_MSG_HDR Hdr;
+    UCHAR SelfAddr[6];
+} HAL_DEL_STA_SELF_REQ;
+
+typedef struct _HAL_STOP_REQ {
+    HAL_MSG_HDR Hdr;
+    ULONG Reason;
+} HAL_STOP_REQ;
+
 typedef struct _HAL_FEAT_CAPS_MSG {
     HAL_MSG_HDR Hdr;
     ULONG FeatCaps[4];
@@ -1071,6 +1081,28 @@ static BOOLEAN WcnHalUpdateChannelList(PSANTONI_WIFI_ADAPTER A)
     return Ok;
 }
 
+static VOID WcnHalDelStaSelf(PSANTONI_WIFI_ADAPTER A)
+{
+    HAL_DEL_STA_SELF_REQ *Req = (HAL_DEL_STA_SELF_REQ *)A->HalBuf;
+    RtlZeroMemory(Req, sizeof(*Req));
+    Req->Hdr.MsgType = WCN36XX_HAL_DEL_STA_SELF_REQ;
+    Req->Hdr.Len     = sizeof(*Req);
+    RtlCopyMemory(Req->SelfAddr, A->SelfMac, 6);
+    ULONG RspLen = 0;
+    HalSendAndWait(A, sizeof(*Req), &RspLen);
+}
+
+static VOID WcnHalStop(PSANTONI_WIFI_ADAPTER A)
+{
+    HAL_STOP_REQ *Req = (HAL_STOP_REQ *)A->HalBuf;
+    RtlZeroMemory(Req, sizeof(*Req));
+    Req->Hdr.MsgType = WCN36XX_HAL_STOP_REQ;
+    Req->Hdr.Len     = sizeof(*Req);
+    Req->Reason      = 2; // HAL_STOP_TYPE_RF_KILL
+    ULONG RspLen = 0;
+    HalSendAndWait(A, sizeof(*Req), &RspLen);
+}
+
 static BOOLEAN WcnHalAddStaSelf(PSANTONI_WIFI_ADAPTER A)
 {
     HAL_ADD_STA_SELF_REQ *Req = (HAL_ADD_STA_SELF_REQ *)A->HalBuf;
@@ -1079,8 +1111,16 @@ static BOOLEAN WcnHalAddStaSelf(PSANTONI_WIFI_ADAPTER A)
     Req->Hdr.Len     = sizeof(*Req);
     RtlCopyMemory(Req->SelfAddr, A->SelfMac, 6);
     ULONG RspLen = 0;
-    if (!HalSendAndWait(A, sizeof(*Req), &RspLen) || RspLen < sizeof(HAL_ADD_STA_SELF_RSP)) return FALSE;
+    if (!HalSendAndWait(A, sizeof(*Req), &RspLen)) {
+        A->Status.DbgSelfSt = 0xDEADUL;
+        return FALSE;
+    }
+    if (RspLen < sizeof(HAL_ADD_STA_SELF_RSP)) {
+        A->Status.DbgSelfSt = (RspLen << 16) | 0xEEEEUL;
+        return FALSE;
+    }
     HAL_ADD_STA_SELF_RSP *Rsp = (HAL_ADD_STA_SELF_RSP *)A->HalBuf;
+    A->Status.DbgSelfSt = (RspLen << 16) | (Rsp->Status & 0xFFFFUL);
     if (Rsp->Status != 0) return FALSE;
     A->SelfStaIndex   = Rsp->SelfStaIndex;
     A->SelfDpuDescIdx = Rsp->DpuIndex;
@@ -1862,6 +1902,10 @@ static NTSTATUS WifiConnect(PSANTONI_WIFI_ADAPTER A, const SANTONI_WIFI_CONNECT_
     A->Status.LastError   = 0;
 
     // 1. Pre-association HAL setup
+    if ((A->Status.DbgHalMask & (1UL << 2)) == 0) {
+        WcnHalDelStaSelf(A);
+        WcnHalAddStaSelf(A);
+    }
     A->Status.DbgHalMask &= 0x07UL;
     A->Status.DbgOtaInd = 0;
     A->Status.DbgLastMgmtSub = 0;
@@ -1925,8 +1969,9 @@ static NTSTATUS WifiConnect(PSANTONI_WIFI_ADAPTER A, const SANTONI_WIFI_CONNECT_
                 }
             }
         }
-        A->Status.DbgTxHCtrl = READ_REGISTER_ULONG((volatile ULONG *)&A->TxHigh.Descs[PrevHead].Ctrl);
-        A->Status.DbgTxHStat = Rd32(A->DxeBase, WCN36XX_DXE_TX_HIGH_OFFSET + WCN36XX_DXE_CH_STATUS_OFF);
+        A->Status.DbgTxHCtrl   = READ_REGISTER_ULONG((volatile ULONG *)&A->TxHigh.Descs[PrevHead].Ctrl);
+        A->Status.DbgTxSkbCtrl = READ_REGISTER_ULONG((volatile ULONG *)&A->TxHigh.Descs[(PrevHead + 1UL) % A->TxHigh.Count].Ctrl);
+        A->Status.DbgTxHStat   = Rd32(A->DxeBase, WCN36XX_DXE_TX_HIGH_OFFSET + WCN36XX_DXE_CH_STATUS_OFF);
         A->WaitingAuth = FALSE;
     }
     A->Status.DbgAuthRxDelta = A->Status.RxPacketsTotal - RxBeforeAuth;
@@ -2269,6 +2314,7 @@ static NDIS_STATUS MiniportInitializeEx(
                     WcnHalFeatureCapsExchange(A);
                     WcnHalUpdateChannelList(A);
                     if (WcnDxeInit(A)) {
+                        WcnHalDelStaSelf(A);
                         WcnHalAddStaSelf(A);
                         A->Status.Stage = 4;
                     }
@@ -2342,6 +2388,11 @@ static VOID MiniportHaltEx(NDIS_HANDLE MiniportAdapterContext, NDIS_HALT_ACTION 
     gAdapter = NULL;
 
     WifiDisconnectInternal(A);
+
+    if (A->Status.Stage >= 3) {
+        WcnHalDelStaSelf(A);
+        WcnHalStop(A);
+    }
 
     if (A->DxeBase && A->Status.Stage >= 4) {
         Wr32(A->DxeBase, WCN36XX_DXE_INT_MASK_REG, 0);

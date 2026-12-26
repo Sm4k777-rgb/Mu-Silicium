@@ -65,6 +65,8 @@ typedef struct _SANTONI_WIFI_STATUS {
     ULONG DbgOtaInd;        // 0=none, 1=TX_NO_ACK, 2=TX_ACKED, else 0x100|status
     ULONG DbgAuthRxDelta;   // RX packets during auth wait
     ULONG DbgLastMgmtSub;   // Last non-beacon mgmt subtype seen during auth
+    ULONG DbgSelfSt;        // (RspLen << 16) | RspStatus from ADD_STA_SELF (0xDEAD = timeout)
+    ULONG DbgTxSkbCtrl;     // DescSkb->Ctrl after TX
 } SANTONI_WIFI_STATUS;
 
 typedef struct _SANTONI_WIFI_AP {
