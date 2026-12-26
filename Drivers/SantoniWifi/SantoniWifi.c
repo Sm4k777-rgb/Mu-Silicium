@@ -1492,7 +1492,7 @@ static VOID IndicateEthernetRx(PSANTONI_WIFI_ADAPTER A, const UCHAR *EthFrame, U
     Nbl->SourceHandle = A->MiniportHandle;
     Nbl->MiniportReserved[0] = Buf;
     Nbl->MiniportReserved[1] = Mdl;
-    NDIS_SET_NET_BUFFER_LIST_STATUS(Nbl, NDIS_STATUS_SUCCESS);
+    NET_BUFFER_LIST_STATUS(Nbl) = NDIS_STATUS_SUCCESS;
 
     InterlockedIncrement(&A->OutstandingRxNbls);
     A->Status.RxDataFrames++;
@@ -2296,7 +2296,7 @@ static VOID MiniportSendNetBufferLists(NDIS_HANDLE Ctx, PNET_BUFFER_LIST NblList
                 }
             }
         }
-        NDIS_SET_NET_BUFFER_LIST_STATUS(Cur, St);
+        NET_BUFFER_LIST_STATUS(Cur) = St;
         NdisMSendNetBufferListsComplete(A->MiniportHandle, Cur, CompleteFlags);
         Cur = Next;
     }
