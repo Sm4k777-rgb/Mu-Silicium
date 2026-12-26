@@ -113,12 +113,25 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
             }
         }
 
-        // USB HS (0x078DB100)
+        // USB HS (0x078DB100 — Qualcomm ChipIdea CI13xxx EHCI Host + OTG)
         Device (USB0)
         {
             Name (_HID, "PNP0D20")
             Name (_UID, 0)
             Name (_CCA, 0)
+
+            OperationRegion (UCSR, SystemMemory, 0x078DB000, 0x200)
+            Field (UCSR, DWordAcc, NoLock, Preserve)
+            {
+                Offset (0x90),
+                AHBB, 32,   // USB_AHBBURST
+                Offset (0x98),
+                AHBM, 32,   // USB_AHBMODE
+                Offset (0x184),
+                PTSC, 32,   // USB_PORTSC
+                Offset (0x1A8),
+                UMOD, 32    // USB_USBMODE
+            }
 
             Name (_CRS, ResourceTemplate ()
             {
@@ -127,6 +140,31 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
             })
 
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
+
+            // Microsoft EHCI/ChipIdea Post-Reset _DSM: forces Host Mode + Stream Disable (0x13) after every HCRESET
+            Method (_DSM, 4, Serialized)
+            {
+                If (LEqual (Arg0, ToUUID ("ce2ee385-00e6-48cb-9f05-2edb927c4899")))
+                {
+                    If (LEqual (Arg2, 0))
+                    {
+                        Return (Buffer () { 0x03 })
+                    }
+                    If (LEqual (Arg2, 1))
+                    {
+                        Store (0x00000000, AHBB)
+                        Store (0x00000008, AHBM)
+                        Store (0x00000013, UMOD)
+                        If (And (PTSC, 0x00800000))
+                        {
+                            Store (And (PTSC, 0xFF7FFFD5), PTSC)
+                        }
+                        \_SB.OTGC ()
+                        Return (0)
+                    }
+                }
+                Return (Buffer () { 0x00 })
+            }
         }
 
         // FocalTech FT5336/FT5x06 Touchscreen (Standalone Direct-MMIO Mode)
@@ -175,6 +213,8 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
         //
         Name (FGCH, 0xFFFF) // Cached SPMI channel for PMI8950 FG_SOC (SID=2, Periph=0x40 -> 0x240)
         Name (USCH, 0xFFFF) // Cached SPMI channel for PMI8950 USBCHGPTH (SID=2, Periph=0x13 -> 0x213)
+        Name (OTCH, 0xFFFF) // Cached SPMI channel for PMI8950 SMBCHG_OTG (SID=2, Periph=0x11 -> 0x211)
+        Name (BICH, 0xFFFF) // Cached SPMI channel for PMI8950 SMBCHG_BAT_IF (SID=2, Periph=0x12 -> 0x212)
 
         Method (SFTB, 1, Serialized)
         {
@@ -233,9 +273,112 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
             Return (0xFFFF)
         }
 
-        // Returns 1 if USB charger 5V is present on PMI8950 USBCHGPTH (RT_STS 0x10: !UV && !OV)
+        Method (SWR, 3, Serialized)
+        {
+            If (LGreaterEqual (Arg0, 256))
+            {
+                Return (0)
+            }
+            OperationRegion (OWNR, SystemMemory, Add (0x02400000, ShiftLeft (Arg0, 15)), 0x20)
+            Field (OWNR, DWordAcc, NoLock, Preserve)
+            {
+                WCMD, 32,
+                WCFG, 32,
+                WSTS, 32,
+                Offset (0x10),
+                WDAT, 32
+            }
+            Store (And (Arg2, 0xFF), WDAT)
+            // SPMI_CMD_EXT_WRITEL (0 << 27) | (RegOffset << 4)
+            Store (ShiftLeft (And (Arg1, 0xFF), 4), WCMD)
+            Store (0, Local0)
+            While (LLess (Local0, 500))
+            {
+                Store (WSTS, Local1)
+                If (And (Local1, 1))
+                {
+                    If (And (Local1, 0x0E))
+                    {
+                        Return (0)
+                    }
+                    Return (1)
+                }
+                Stall (5)
+                Increment (Local0)
+            }
+            Return (0)
+        }
+
+        // Returns 1 if USB OTG cable (RID_GND) is attached on PMI8950 SMBCHG_OTG (0x211 RT_STS bit 2)
+        Method (OTGP, 0, Serialized)
+        {
+            If (LEqual (OTCH, 0xFFFF))
+            {
+                Store (SFND (0x211), OTCH)
+            }
+            If (LEqual (OTCH, 0xFFFF))
+            {
+                Return (0)
+            }
+            Store (SRD (OTCH, 0x10), Local0)
+            If (LEqual (Local0, 0xFFFF))
+            {
+                Return (0)
+            }
+            If (And (Local0, 0x04))
+            {
+                Return (1)
+            }
+            Return (0)
+        }
+
+        // Automatically sync PMI8950 5V OTG VBUS boost (SMBCHG_BAT_IF 0x212 CMD_CHG_REG 0x42 bit 0)
+        Method (OTGC, 0, Serialized)
+        {
+            If (LEqual (OTCH, 0xFFFF))
+            {
+                Store (SFND (0x211), OTCH)
+            }
+            If (LEqual (BICH, 0xFFFF))
+            {
+                Store (SFND (0x212), BICH)
+            }
+            If (LOr (LEqual (OTCH, 0xFFFF), LEqual (BICH, 0xFFFF)))
+            {
+                Return (0)
+            }
+            Store (OTGP (), Local0)
+            Store (SRD (BICH, 0x42), Local1)
+            If (LEqual (Local1, 0xFFFF))
+            {
+                Return (0)
+            }
+            If (LEqual (Local0, 1))
+            {
+                SWR (OTCH, 0xD0, 0xA5)
+                SWR (OTCH, 0xF1, 0x48)
+                If (LEqual (And (Local1, 0x01), 0))
+                {
+                    SWR (BICH, 0x42, Or (Local1, 0x01))
+                }
+            }
+            Else
+            {
+                If (And (Local1, 0x01))
+                {
+                    SWR (BICH, 0x42, And (Local1, 0xFE))
+                }
+            }
+            Return (Local0)
+        }
+
+        // Returns 1 if USB charger 5V is present on PMI8950 USBCHGPTH (RT_STS 0x10: !UV && !OV && !OTG)
         Method (USBP, 0, Serialized)
         {
+            If (LEqual (OTGP (), 1))
+            {
+                Return (0)
+            }
             If (LEqual (USCH, 0xFFFF))
             {
                 Store (SFND (0x213), USCH)
@@ -305,6 +448,8 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
 
             Method (_BST, 0, Serialized)
             {
+                \_SB.OTGC ()
+
                 If (LEqual (\_SB.FGCH, 0xFFFF))
                 {
                     Store (\_SB.SFND (0x240), \_SB.FGCH)
