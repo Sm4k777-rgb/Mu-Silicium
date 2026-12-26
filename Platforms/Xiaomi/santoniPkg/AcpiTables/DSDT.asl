@@ -387,5 +387,16 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
 
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
         }
+
+        // Qualcomm WCN3620 / Pronto v3 Wi-Fi Controller (WLAN_CTRL SMD + DXE DMA)
+        // Maps SMEM/APCS_IPC/DXE/CCU directly in driver to avoid _CRS overlap with BTH0
+        Device (WFN0)
+        {
+            Name (_HID, "SANT3621")
+            Name (_UID, 0)
+            Name (_CCA, 0)
+
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+        }
     }
 }

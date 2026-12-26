@@ -1,0 +1,52 @@
+;
+; SantoniWifi.inf
+; Qualcomm WCN3620 / Pronto v3 Wi-Fi Driver (Stage 1: HAL + DXE DMA + 2.4GHz Scanner)
+; for Xiaomi Redmi 4X (santoni / MSM8940) - Windows 11 ARM64
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = SantoniWifi.cat
+DriverVer   = 12/26/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir        = 12
+SantoniWifi_CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+SantoniWifi.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = SantoniWifi_Device, ACPI\SANT3621
+
+[SantoniWifi_Device.NTARM64]
+CopyFiles = SantoniWifi_CopyFiles
+
+[SantoniWifi_Device.NTARM64.Services]
+AddService = SantoniWifi, 0x00000002, SantoniWifi_Service_Inst
+
+[SantoniWifi_CopyFiles]
+SantoniWifi.sys
+
+[SantoniWifi_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\SantoniWifi.sys
+
+[Strings]
+ManufacturerName = "Santoni WoA Project"
+DiskName         = "Santoni WCN3620 Wi-Fi Driver Disk"
+DeviceDesc       = "Qualcomm WCN3620 Wi-Fi Controller (Santoni Stage 1)"
+ServiceDesc      = "Santoni WCN3620 Wi-Fi HAL/DXE Driver"
