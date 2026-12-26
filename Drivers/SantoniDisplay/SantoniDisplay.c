@@ -44,18 +44,23 @@ int _fltused = 0;
 #define PMI8950_WLED_CTRL_PPID      0x3D8U
 #define PMI8950_WLED_SINK_PPID      0x3D9U
 #define PMI8950_FLASH_LED_PPID      0x3D3U
+#define FLASH_REG_INT_LATCHED_CLR   0x14U
+#define FLASH_REG_SAFETY_TIMER      0x40U
 #define FLASH_REG_MAX_CURR          0x41U
 #define FLASH_REG_LED0_CURR         0x42U
 #define FLASH_REG_LED1_CURR         0x43U
+#define FLASH_REG_CLAMP_CURR        0x44U
 #define FLASH_REG_EN_MODULE_CTRL    0x46U
 #define FLASH_REG_LED_STROBE_CTRL   0x47U
 #define FLASH_REG_LED_TMR_CTRL      0x48U
 #define FLASH_REG_HEADROOM          0x4AU
 #define FLASH_REG_STARTUP_DELAY     0x4BU
-#define FLASH_REG_CLAMP_CURR        0x4CU
+#define FLASH_REG_MASK_ENABLE       0x4CU
 #define FLASH_REG_VREG_OK_FORCE     0x4FU
 #define FLASH_REG_SEC_ACCESS        0xD0U
 #define FLASH_REG_TORCH             0xE4U
+#define FLASH_TORCH_ENABLE_VAL      0x00U  // PMI8950 qpnp-flash: 0x00 = continuous torch ON
+#define FLASH_TORCH_DISABLE_VAL     0x03U  // PMI8950 qpnp-flash: 0x03 = torch OFF
 
 #define SANTONI_ESCAPE_MAGIC        0x544E4153UL  // "SANT"
 #define SANTONI_ESCAPE_FLASH_GET    1UL
@@ -266,23 +271,30 @@ static VOID FlashSetPower(PSANTONI_DEVICE_CONTEXT Ctx, BOOLEAN On)
     }
     KeAcquireSpinLock(&Ctx->WledLock, &oldIrql);
     if (On) {
-        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_MAX_CURR,        0x3F); // Max 1000 mA
-        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED0_CURR,       0x0F); // ~187 mA torch
-        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED1_CURR,       0x0F); // ~187 mA torch
-        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_CLAMP_CURR,      0x0F); // Clamp current
-        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED_TMR_CTRL,    0x00); // Continuous torch
-        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_HEADROOM,        0x03); // 300 mV headroom
-        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_VREG_OK_FORCE,   0x80); // Force VREG OK
-        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_SEC_ACCESS,      0xA5); // Unlock secure reg 0xE4!
-        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_TORCH,           0x80); // TORCH_ENABLE
+        // Exact Xiaomi Redmi 4X (PMI8950 qpnp-flash) continuous bright torch sequence:
+        // 1. Clear any latched fault interrupts so PMIC does not immediately shut down
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_INT_LATCHED_CLR, 0x1F);
+        // 2. Unlock secure register and set FLASH_TORCH (0xE4) = 0x00 (TORCH ENABLE, bypasses flash safety timer!)
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_SEC_ACCESS,      0xA5);
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_TORCH,           FLASH_TORCH_ENABLE_VAL);
+        // 3. Configure bright safe continuous torch current (~300 mA per LED, clamp 400 mA)
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_MAX_CURR,        0x1F); // 400 mA max
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_CLAMP_CURR,      0x1F); // 400 mA clamp (0x44!)
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED0_CURR,       0x18); // ~300 mA bright torch LED0
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED1_CURR,       0x18); // ~300 mA bright torch LED1
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_HEADROOM,        0x03); // 500 mV headroom
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_VREG_OK_FORCE,   0x80); // SW VREG OK
+        // 4. Enable flash module + both LED channels, then assert SW strobe
         SpmiWriteByte(Ctx->FlashVa, FLASH_REG_EN_MODULE_CTRL,  0xE0); // MODULE_EN | LED0_EN | LED1_EN
         SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED_STROBE_CTRL, 0xC0); // SW strobe LED0+LED1
         Ctx->FlashOn = TRUE;
     } else {
         SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED_STROBE_CTRL, 0x00);
-        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_SEC_ACCESS,      0xA5);
-        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_TORCH,           0x00);
         SpmiWriteByte(Ctx->FlashVa, FLASH_REG_EN_MODULE_CTRL,  0x00);
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED0_CURR,       0x00);
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED1_CURR,       0x00);
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_SEC_ACCESS,      0xA5);
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_TORCH,           FLASH_TORCH_DISABLE_VAL);
         Ctx->FlashOn = FALSE;
     }
     KeReleaseSpinLock(&Ctx->WledLock, oldIrql);
