@@ -1,0 +1,58 @@
+;
+; SantoniSensors.inf
+; HID Sensor Minidriver (3D Accelerometer + Ambient Light Sensor)
+; for Xiaomi Redmi 4X (santoni / MSM8940) - Windows 11 ARM64
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ManufacturerName%
+CatalogFile = SantoniSensors.cat
+DriverVer   = 12/26/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir           = 12
+SantoniSensors_CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+SantoniSensors.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = SantoniSensors_Device, ACPI\SANT0160
+
+[SantoniSensors_Device.NTARM64]
+CopyFiles = SantoniSensors_CopyFiles
+
+[SantoniSensors_Device.NTARM64.HW]
+AddReg = SantoniSensors_HW_AddReg
+
+[SantoniSensors_HW_AddReg]
+HKR,,"SelectiveSuspendEnabled",0x00010001,0
+
+[SantoniSensors_Device.NTARM64.Services]
+AddService = SantoniSensors, 0x00000002, SantoniSensors_Service_Inst
+
+[SantoniSensors_CopyFiles]
+SantoniSensors.sys
+
+[SantoniSensors_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\SantoniSensors.sys
+
+[Strings]
+ManufacturerName = "Santoni WoA Project"
+DiskName         = "Santoni HID Sensors Driver Disk"
+DeviceDesc       = "Xiaomi Redmi 4X HID Sensors (Accelerometer + Ambient Light)"
+ServiceDesc      = "Santoni HID Sensor Collection Minidriver"

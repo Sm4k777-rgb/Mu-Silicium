@@ -387,5 +387,21 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
 
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
         }
+
+        // Xiaomi Redmi 4X HID Sensors (3D Accelerometer + Ambient Light Sensor)
+        // Bit-banged I2C on TLMM GPIO 22 (SDA) / GPIO 23 (SCL) (BLSP2_QUP2 sensor bus)
+        Device (SNS0)
+        {
+            Name (_HID, "SANT0160")
+            Name (_UID, 0)
+            Name (_CCA, 0)
+
+            Name (_CRS, ResourceTemplate ()
+            {
+                Memory32Fixed (ReadWrite, 0x01000000, 0x00300000)
+            })
+
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+        }
     }
 }
