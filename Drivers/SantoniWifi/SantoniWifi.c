@@ -71,9 +71,12 @@
 #define WCN36XX_HAL_SET_STAKEY_REQ      26U
 #define WCN36XX_HAL_CH_SWITCH_REQ       42U
 #define WCN36XX_HAL_SET_LINK_ST_REQ     44U
+#define WCN36XX_HAL_MISSED_BEACON_IND   50U
 #define WCN36XX_HAL_DOWNLOAD_NV_REQ     55U
+#define WCN36XX_HAL_DEL_STA_CTX_IND     67U
 #define WCN36XX_HAL_ADD_STA_SELF_REQ    125U
 #define WCN36XX_HAL_DEL_STA_SELF_REQ    127U
+#define WCN36XX_HAL_COEX_IND            129U
 #define WCN36XX_HAL_OTA_TX_COMPL_IND    130U
 #define WCN36XX_HAL_FEATURE_CAPS_EXCHANGE_REQ 175U
 #define WCN36XX_HAL_UPDATE_CHANNEL_LIST_REQ   208U
@@ -209,14 +212,14 @@
     (7UL << 9) | (6UL << 13) | (1UL << 17) | (1UL << 18) | (1UL << 19) | \
     (1UL << 20) | (1UL << 21) | (4UL << 22) | (1UL << 26) | (1UL << 31))
 
-#define RX_LOW_DESC_NUM             32UL
-#define RX_HIGH_DESC_NUM            32UL
-#define TX_LOW_DESC_NUM             64UL   // 32 TX pairs
+#define RX_LOW_DESC_NUM             128UL
+#define RX_HIGH_DESC_NUM            40UL
+#define TX_LOW_DESC_NUM             128UL  // 64 TX pairs
 #define TX_HIGH_DESC_NUM            16UL   // 8 TX pairs
 #define RX_BUF_STRIDE               4096UL
 #define TX_BD_STRIDE                128UL
 #define TX_BUF_STRIDE               2048UL
-#define EAPOL_QUEUE_SIZE            8UL
+#define EAPOL_QUEUE_SIZE            16UL
 
 #pragma pack(push, 1)
 typedef struct _SMEM_PTABLE_ENTRY {
@@ -623,6 +626,7 @@ typedef struct _SANTONI_WIFI_ADAPTER {
     // Background polling thread
     BOOLEAN        StopThread;
     PETHREAD       PollThreadObj;
+    ULONG          KeepAliveTicks;
 
     SANTONI_WIFI_STATUS Status;
 } SANTONI_WIFI_ADAPTER, *PSANTONI_WIFI_ADAPTER;
@@ -636,10 +640,19 @@ static const struct { USHORT Id; ULONG Val; } gWcn3620CfgVals[] = {
     { 1, 1 }, { 2, 1 }, { 3, 0 }, { 4, 785 }, { 5, 5 }, { 6, 1 }, { 7, 0 }, { 8, 3 },
     { 9, 6000 }, { 10, 64 }, { 11, 2347 }, { 12, 15 }, { 13, 15 }, { 14, 8000 },
     { 15, 5 }, { 16, 10 }, { 17, 15 }, { 18, 0 }, { 19, 4 }, { 20, 0 }, { 21, 0 },
-    { 22, 5 }, { 23, 1 }, { 24, 5 }, { 26, 5 }, { 27, 40 }, { 28, 200 }, { 29, 1 },
+    { 22, 5 }, { 23, 1 }, { 24, 5 }, { 26, 5 }, { 27, 40 }, { 28, 200 }, { 29, 0 },
     { 30, 1 }, { 31, 20 }, { 32, 10 }, { 33, 30000 }, { 34, 0 }, { 40, 128 },
-    { 41, 2560 }, { 57, 0 }, { 64, 1 }, { 75, 1 }, { 99, 0 }, { 87, 120000 },
-    { 91, 30000 }, { 98, 10 }, { 100, 0 }, { 210, 133 }, { 215, 1000 }
+    { 41, 2560 }, { 57, 0 }, { 64, 1 }, { 75, 1 },
+    // Balanced BT + WLAN Smart Coexistence (prevents BT keyboard/mouse + Wi-Fi download starvation)
+    { 76, 0 },      // BTC_EXECUTION_MODE = 0 (Smart Coex)
+    { 86, 30000 },  // BTC_STATIC_LEN_CONN_BT
+    { 87, 30000 },  // BTC_STATIC_LEN_LE_BT
+    { 90, 60000 },  // BTC_STATIC_LEN_CONN_WLAN
+    { 91, 60000 },  // BTC_STATIC_LEN_LE_WLAN
+    { 92, 40000 },  // BTC_DYN_MAX_LEN_BT
+    { 93, 60000 },  // BTC_DYN_MAX_LEN_WLAN
+    { 98, 10 }, { 99, 0 }, { 100, 0 }, { 210, 133 }, { 215, 1000 },
+    { 226, 0 }      // ENABLE_POWERSAVE_OFFLOAD = 0 (stay awake, no BMPS stalls!)
 };
 
 static const NDIS_OID gSupportedOids[] = {
@@ -1629,6 +1642,8 @@ static VOID IndicateEthernetRx(PSANTONI_WIFI_ADAPTER A, const UCHAR *EthFrame, U
     NdisMIndicateReceiveNetBufferLists(A->MiniportHandle, Nbl, NDIS_DEFAULT_PORT_NUMBER, 1, 0);
 }
 
+static VOID IndicateNdisLinkState(PSANTONI_WIFI_ADAPTER A, BOOLEAN Connected);
+
 static VOID HandleRx80211Frame(PSANTONI_WIFI_ADAPTER A, const UCHAR *Buf, ULONG HdrOff, ULONG DataOff, ULONG MpduLen, CHAR Rssi)
 {
     const UCHAR *Frame = Buf + HdrOff;
@@ -1649,6 +1664,15 @@ static VOID HandleRx80211Frame(PSANTONI_WIFI_ADAPTER A, const UCHAR *Buf, ULONG 
             if (A->Status.LinkState >= SANTONI_LINK_HANDSHAKE &&
                 RtlCompareMemory(Frame + 16, A->Status.CurBssid, 6) == 6) {
                 A->Status.CurRssi = Rssi;
+            }
+        } else if ((Subtype == 10 || Subtype == 12) && A->Status.LinkState == SANTONI_LINK_CONNECTED) {
+            // Disassociation (10) or Deauthentication (12) from our AP -> mark disconnected cleanly
+            if (RtlCompareMemory(Frame + 4, A->SelfMac, 6) == 6 &&
+                RtlCompareMemory(Frame + 16, A->Status.CurBssid, 6) == 6) {
+                A->Status.LastError = (Subtype == 12) ? 612 : 610;
+                A->Status.LinkState = SANTONI_LINK_DISCONNECTED;
+                A->DataEncrypted    = FALSE;
+                IndicateNdisLinkState(A, FALSE);
             }
         } else if (Subtype == 11 && A->WaitingAuth && MpduLen >= 30) { // Authentication
             if (RtlCompareMemory(Frame + 4, A->SelfMac, 6) == 6 &&
@@ -1762,9 +1786,50 @@ static VOID PollDxeRxRing(PSANTONI_WIFI_ADAPTER A, DXE_RING *Ring, ULONG RearmCt
         Reaped++;
     }
 
-    if (Reaped > 0 || (IntReason & (WCN36XX_CH_STAT_INT_DONE_MASK | WCN36XX_CH_STAT_INT_ED_MASK))) {
+    if (Reaped > 0 || (IntReason & (WCN36XX_CH_STAT_INT_DONE_MASK | WCN36XX_CH_STAT_INT_ED_MASK | WCN36XX_CH_STAT_INT_ERR_MASK))) {
         Wr32(A->DxeBase, WCN36XX_DXE_ENCH_ADDR, ChMask);
     }
+}
+
+static VOID DrainWlanCtrlIndications(PSANTONI_WIFI_ADAPTER A)
+{
+    // CRITICAL FOR BT+WIFI COEXISTENCE:
+    // WCN3620 continuously sends HAL_COEX_IND / MISSED_BEACON_IND / AVOID_FREQ_IND over WLAN_CTRL.
+    // If we don't drain WLAN_CTRL SMD RX FIFO, it fills up and stalls WCNSS firmware (killing BOTH Wi-Fi & BT!).
+    if (!ExTryToAcquireFastMutex(&A->OpMutex)) {
+        return; // HAL command in progress on another thread; skip this tick
+    }
+    UCHAR IndBuf[512];
+    ULONG IndLen = 0;
+    for (ULONG n = 0; n < 8; n++) {
+        if (!SmdReadPacket(A, &A->WlanCtrl, IndBuf, sizeof(IndBuf), &IndLen)) {
+            break;
+        }
+        if (IndLen >= sizeof(HAL_MSG_HDR)) {
+            USHORT MsgType = ((HAL_MSG_HDR *)IndBuf)->MsgType;
+            if (MsgType == WCN36XX_HAL_DEL_STA_CTX_IND && A->Status.LinkState == SANTONI_LINK_CONNECTED) {
+                A->Status.LastError = 667;
+                A->Status.LinkState = SANTONI_LINK_DISCONNECTED;
+                A->DataEncrypted    = FALSE;
+                IndicateNdisLinkState(A, FALSE);
+            }
+        }
+    }
+    ExReleaseFastMutex(&A->OpMutex);
+}
+
+static VOID SendKeepAliveNullFrame(PSANTONI_WIFI_ADAPTER A)
+{
+    if (A->Status.LinkState != SANTONI_LINK_CONNECTED) return;
+    UCHAR NullFrm[24];
+    RtlZeroMemory(NullFrm, sizeof(NullFrm));
+    NullFrm[0] = 0x48; // Data + Null Function (subtype 4)
+    NullFrm[1] = 0x01; // ToDS=1, PM=0 (awake!)
+    NullFrm[2] = 0x3A; NullFrm[3] = 0x01;
+    RtlCopyMemory(NullFrm + 4,  A->Status.CurBssid, 6);
+    RtlCopyMemory(NullFrm + 10, A->SelfMac, 6);
+    RtlCopyMemory(NullFrm + 16, A->Status.CurBssid, 6);
+    WcnDxeTx80211(A, NullFrm, sizeof(NullFrm), TRUE, FALSE, FALSE, FALSE);
 }
 
 static VOID DxePollThread(PVOID Context)
@@ -1778,6 +1843,18 @@ static VOID DxePollThread(PVOID Context)
                           WCN36XX_DXE_RX_LOW_OFFSET  + WCN36XX_DXE_CH_STATUS_OFF);
             ClearTxInt(A, WCN36XX_DXE_TX_HIGH_OFFSET + WCN36XX_DXE_CH_STATUS_OFF, WCN36XX_INT_MASK_CHAN_TX_H);
             ClearTxInt(A, WCN36XX_DXE_TX_LOW_OFFSET  + WCN36XX_DXE_CH_STATUS_OFF, WCN36XX_INT_MASK_CHAN_TX_L);
+
+            DrainWlanCtrlIndications(A);
+
+            if (A->Status.LinkState == SANTONI_LINK_CONNECTED) {
+                A->KeepAliveTicks++;
+                if (A->KeepAliveTicks >= 12000) { // ~12 seconds
+                    A->KeepAliveTicks = 0;
+                    SendKeepAliveNullFrame(A);
+                }
+            } else {
+                A->KeepAliveTicks = 0;
+            }
         }
         SleepMs((A->Status.LinkState >= SANTONI_LINK_AUTH || A->Scanning) ? 1 : 10);
     }
@@ -2112,6 +2189,17 @@ static NTSTATUS WifiSetKeys(PSANTONI_WIFI_ADAPTER A, const SANTONI_WIFI_KEYS *Ke
     if (A->Status.LinkState < SANTONI_LINK_HANDSHAKE) return STATUS_INVALID_DEVICE_STATE;
 
     ExAcquireFastMutex(&A->OpMutex);
+
+    // If already Connected, this is a WPA2 Group Key (GTK) rotation — only update BSS key!
+    if (A->Status.LinkState == SANTONI_LINK_CONNECTED && A->DataEncrypted) {
+        if (Keys->HasGtk) {
+            UCHAR GtkLen = (Keys->GtkLen > 0 && Keys->GtkLen <= 32) ? Keys->GtkLen : 16;
+            WcnHalSetBssKey(A, Keys->GtkKeyId, Keys->GroupCipher, Keys->Gtk, GtkLen);
+        }
+        ExReleaseFastMutex(&A->OpMutex);
+        return STATUS_SUCCESS;
+    }
+
     A->EncryptType = WCN36XX_HAL_ED_CCMP;
 
     // Re-configure BSS & STA with EncryptType=CCMP (exact wcn36xx_set_key sequence!)
@@ -2486,8 +2574,18 @@ static VOID MiniportSendNetBufferLists(NDIS_HANDLE Ctx, PNET_BUFFER_LIST NblList
                 ULONG PayLen = EthLen - 14;
                 if (PayLen > 0) RtlCopyMemory(Dot11 + 32, EthPtr + 14, PayLen);
 
-                // In STA mode (ToDS=1), Addr1 is always the AP's unicast BSSID
-                if (WcnDxeTx80211(A, Dot11, 32 + PayLen, TRUE, A->DataEncrypted, FALSE, FALSE)) {
+                // In STA mode (ToDS=1), Addr1 is always the AP's unicast BSSID.
+                // Retry briefly if TX ring is momentarily full during heavy download/upload bursts.
+                BOOLEAN Sent = FALSE;
+                for (ULONG retry = 0; retry < 20; retry++) {
+                    if (WcnDxeTx80211(A, Dot11, 32 + PayLen, TRUE, A->DataEncrypted, FALSE, FALSE)) {
+                        Sent = TRUE;
+                        break;
+                    }
+                    ClearTxInt(A, WCN36XX_DXE_TX_LOW_OFFSET + WCN36XX_DXE_CH_STATUS_OFF, WCN36XX_INT_MASK_CHAN_TX_L);
+                    KeStallExecutionProcessor(50);
+                }
+                if (Sent) {
                     A->Status.TxDataFrames++;
                 }
             }

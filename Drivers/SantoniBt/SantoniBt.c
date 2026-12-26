@@ -61,7 +61,7 @@
 
 #define MAX_HCI_PACKET_SIZE         1040U
 #define MAX_SMD_PACKET_SIZE         4096U
-#define RX_QUEUE_CAPACITY           32U
+#define RX_QUEUE_CAPACITY           64U
 
 // WCNSS_CTRL protocol (RF Cold Boot Calibration via WCNSS_qcom_wlan_nv.bin)
 #define WCNSS_VERSION_REQ           0x01000000UL
@@ -167,6 +167,7 @@ typedef struct _SANTONI_BT_EXT {
     SMD_CHANNEL    AclCh;          // APPS_RIVA_BT_ACL
 
     KSPIN_LOCK     Lock;
+    KSPIN_LOCK     SmdLock;
     RX_CHANNEL_QUEUE EventQ;       // IOCTL_BTHX_READ_HCI (Type == HciPacketEvent)
     RX_CHANNEL_QUEUE AclQ;         // IOCTL_BTHX_READ_HCI (Type == HciPacketAclData)
 
@@ -499,6 +500,9 @@ static BOOLEAN SmdWritePacket(
         return FALSE;
     }
 
+    KIRQL OldIrql;
+    KeAcquireSpinLock(&Ext->SmdLock, &OldIrql);
+
     // Keep handshake alive if WCNSS transitioned state
     ULONG RxSt = SmdGetState(Ch, Ch->RxInfo);
     if (SmdGetState(Ch, Ch->TxInfo) != SMD_STATE_OPENED &&
@@ -516,6 +520,7 @@ static BOOLEAN SmdWritePacket(
     ULONG Avail     = (Head == Tail) ? (Ch->FifoHalf - 4UL) : ((Tail - Head - 4UL) & Mask);
 
     if (Avail < TotalNeed) {
+        KeReleaseSpinLock(&Ext->SmdLock, OldIrql);
         return FALSE;
     }
 
@@ -541,6 +546,7 @@ static BOOLEAN SmdWritePacket(
     SmdSetHead(Ch, Ch->TxInfo, Pos);
     SmdSetFlag(Ch, Ch->TxInfo, SMD_W_FHEAD, SMD_B_FHEAD, 1);
     RingWcnssDoorbell(Ext);
+    KeReleaseSpinLock(&Ext->SmdLock, OldIrql);
     return TRUE;
 }
 
@@ -555,6 +561,9 @@ static BOOLEAN SmdReadPacket(
     if (!Ch->Valid) {
         return FALSE;
     }
+
+    KIRQL OldIrql;
+    KeAcquireSpinLock(&Ext->SmdLock, &OldIrql);
 
     // Handle remote SMD state notifications cleanly
     if (SmdGetFlag(Ch, Ch->RxInfo, SMD_W_FSTATE, SMD_B_FSTATE) != 0) {
@@ -575,6 +584,7 @@ static BOOLEAN SmdReadPacket(
     ULONG Have = (Head - Tail) & Mask;
 
     if (Have < SMD_PKT_HDR_SIZE) {
+        KeReleaseSpinLock(&Ext->SmdLock, OldIrql);
         return FALSE;
     }
 
@@ -592,10 +602,12 @@ static BOOLEAN SmdReadPacket(
         SmdSetTail(Ch, Ch->RxInfo, Head);
         SmdSetFlag(Ch, Ch->RxInfo, SMD_W_FTAIL, SMD_B_FTAIL, 1);
         RingWcnssDoorbell(Ext);
+        KeReleaseSpinLock(&Ext->SmdLock, OldIrql);
         return FALSE;
     }
 
     if (Have < (SMD_PKT_HDR_SIZE + PktLen)) {
+        KeReleaseSpinLock(&Ext->SmdLock, OldIrql);
         return FALSE; // Wait for full packet
     }
 
@@ -612,6 +624,7 @@ static BOOLEAN SmdReadPacket(
     SmdSetTail(Ch, Ch->RxInfo, Pos);
     SmdSetFlag(Ch, Ch->RxInfo, SMD_W_FTAIL, SMD_B_FTAIL, 1);
     RingWcnssDoorbell(Ext);
+    KeReleaseSpinLock(&Ext->SmdLock, OldIrql);
 
     // Patch all-zero BD_ADDR in HCI Command Complete for Read_BD_ADDR (0x1009)
     // Event: [0x0E, len>=10, ncmd, 0x09, 0x10, 0x00, bd0..bd5]
@@ -739,8 +752,8 @@ static VOID SantoniBtPollDpc(
     UCHAR Buf[MAX_HCI_PACKET_SIZE];
     ULONG Len = 0;
 
-    // Drain up to 8 HCI Event packets from APPS_RIVA_BT_CMD
-    for (ULONG n = 0; n < 8; n++) {
+    // Drain up to 32 HCI Event packets from APPS_RIVA_BT_CMD
+    for (ULONG n = 0; n < 32; n++) {
         if (!SmdReadPacket(Ext, &Ext->CmdCh, Buf, sizeof(Buf), &Len)) {
             break;
         }
@@ -751,8 +764,8 @@ static VOID SantoniBtPollDpc(
         DeliverOrQueueRxPacket(Ext, (UCHAR)HciPacketEvent, Buf, Len);
     }
 
-    // Drain up to 8 HCI ACL packets from APPS_RIVA_BT_ACL
-    for (ULONG n = 0; n < 8; n++) {
+    // Drain up to 32 HCI ACL packets from APPS_RIVA_BT_ACL
+    for (ULONG n = 0; n < 32; n++) {
         if (!SmdReadPacket(Ext, &Ext->AclCh, Buf, sizeof(Buf), &Len)) {
             break;
         }
@@ -849,10 +862,22 @@ static NTSTATUS HandleBthxIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             }
 
             BOOLEAN Ok = FALSE;
-            if (Ctx->Type == (UCHAR)HciPacketCommand) {
-                Ok = SmdWritePacket(Ext, &Ext->CmdCh, Ctx->Data, PktLen);
-            } else if (Ctx->Type == (UCHAR)HciPacketAclData) {
-                Ok = SmdWritePacket(Ext, &Ext->AclCh, Ctx->Data, PktLen);
+            SMD_CHANNEL *TxCh = (Ctx->Type == (UCHAR)HciPacketCommand) ? &Ext->CmdCh :
+                                ((Ctx->Type == (UCHAR)HciPacketAclData) ? &Ext->AclCh : NULL);
+            if (TxCh != NULL) {
+                ULONG MaxRetry = (KeGetCurrentIrql() == PASSIVE_LEVEL) ? 40UL : 20UL;
+                for (ULONG r = 0; r < MaxRetry; r++) {
+                    if (SmdWritePacket(Ext, TxCh, Ctx->Data, PktLen)) {
+                        Ok = TRUE;
+                        break;
+                    }
+                    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                        LARGE_INTEGER Delay; Delay.QuadPart = -10000LL; // 1 ms
+                        KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+                    } else {
+                        KeStallExecutionProcessor(100);
+                    }
+                }
             }
 
             if (Ok) {
@@ -865,10 +890,10 @@ static NTSTATUS HandleBthxIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
                 }
                 Irp->IoStatus.Status = STATUS_SUCCESS;
             } else {
-                Irp->IoStatus.Status      = STATUS_DEVICE_NOT_READY;
+                Irp->IoStatus.Status      = STATUS_DEVICE_BUSY;
                 Irp->IoStatus.Information = 0;
             }
-            FlushTelemetry(Ext);
+            // Do NOT call FlushTelemetry here! Writing 13 registry keys on every HCI packet causes massive stalls!
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
             return Irp->IoStatus.Status;
         }
@@ -948,6 +973,12 @@ static VOID SantoniBtDownloadWcnssNv(PSANTONI_BT_EXT Ext)
 
     if (!SmdLocateChannel(Ext, "WCNSS_CTRL", &CtrlCh)) {
         Ext->DbgNvStatus = 1; // WCNSS_CTRL not found
+        return;
+    }
+
+    // If WCNSS_CTRL is already OPENED (e.g. BT restarted while Wi-Fi is running), skip NV re-download!
+    if (SmdGetState(&CtrlCh, CtrlCh.TxInfo) == SMD_STATE_OPENED) {
+        Ext->DbgNvStatus = 23; // Already calibrated
         return;
     }
 
@@ -1157,8 +1188,8 @@ static NTSTATUS SantoniBtStartHardware(PSANTONI_BT_EXT Ext, PCM_RESOURCE_LIST Tr
     Ext->Started  = TRUE;
 
     LARGE_INTEGER DueTime;
-    DueTime.QuadPart = -20000LL; // 2 ms
-    KeSetTimerEx(&Ext->PollTimer, DueTime, 2, &Ext->PollDpc);
+    DueTime.QuadPart = -10000LL; // 1 ms high-responsiveness polling for BT keyboard + mouse + Wi-Fi coex
+    KeSetTimerEx(&Ext->PollTimer, DueTime, 1, &Ext->PollDpc);
     return STATUS_SUCCESS;
 }
 
@@ -1305,6 +1336,7 @@ static NTSTATUS SantoniBtAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT P
     RtlZeroMemory(Ext, sizeof(*Ext));
     Ext->Pdo = Pdo;
     KeInitializeSpinLock(&Ext->Lock);
+    KeInitializeSpinLock(&Ext->SmdLock);
     InitializeListHead(&Ext->EventQ.PendingIrps);
     InitializeListHead(&Ext->AclQ.PendingIrps);
     KeInitializeTimer(&Ext->PollTimer);

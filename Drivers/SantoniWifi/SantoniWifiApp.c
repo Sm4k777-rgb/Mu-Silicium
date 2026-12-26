@@ -23,6 +23,7 @@
 #define IDC_LIST_APS    106
 #define IDC_LBL_STAT    107
 #define IDC_STATUSBAR   108
+#define IDC_CHK_AUTO    109
 #define IDT_REFRESH     201
 
 static HWND  gList      = NULL;
@@ -30,12 +31,23 @@ static HWND  gStat      = NULL;
 static HWND  gStatusBar = NULL;
 static HWND  gPass      = NULL;
 static HWND  gChkShow   = NULL;
+static HWND  gChkAuto   = NULL;
 static HFONT gUiFont    = NULL;
 static HFONT gBoldFont  = NULL;
 static HFONT gMonoFont  = NULL;
 
 static SANTONI_WIFI_SCAN_RESULT gScanRes;
 static WCHAR gIniPath[MAX_PATH];
+
+// Active WPA2 session keys (kept in memory for seamless Group Key / GTK Rekey + Auto-Reconnect)
+static BOOL  gHasActiveWpa2 = FALSE;
+static UCHAR gActiveKck[16];
+static UCHAR gActiveKek[16];
+static UCHAR gActiveGroupCipher = 4;
+static BOOL  gWantConnected = FALSE;
+static BOOL  gReconnecting  = FALSE;
+static SANTONI_WIFI_AP gLastAp;
+static CHAR  gLastPass[68];
 
 static const UCHAR gRsnIe[22] = {
     0x30, 0x14, 0x01, 0x00,
@@ -342,8 +354,62 @@ static BOOL RunWpa2Handshake(HANDLE h, const SANTONI_WIFI_STATUS *St, const CHAR
         return FALSE;
     }
 
+    // Save KCK/KEK so background timer can handle WPA2 Group Key (GTK) rotation seamlessly!
+    memcpy(gActiveKck, Kck, 16);
+    memcpy(gActiveKek, Kek, 16);
+    gActiveGroupCipher = Keys.GroupCipher;
+    gHasActiveWpa2     = TRUE;
+
     SetLog(L"Connected (WPA2-CCMP). Waiting for Windows DHCP IP address...");
     return TRUE;
+}
+
+static void PollGroupKeyRekey(HANDLE h)
+{
+    if (!gHasActiveWpa2) return;
+    SANTONI_WIFI_EAPOL_FRAME Frm;
+    DWORD ret = 0;
+    ZeroMemory(&Frm, sizeof(Frm));
+    if (!DeviceIoControl(h, IOCTL_SANTONI_WIFI_RECV_EAPOL, NULL, 0, &Frm, sizeof(Frm), &ret, NULL) || Frm.Length < 99) {
+        return;
+    }
+    if (Frm.Data[1] != 3 || Frm.Data[4] != 2) return;
+    USHORT ki = ((USHORT)Frm.Data[5] << 8) | Frm.Data[6];
+    // Group Key M1: Pairwise(0x0008)==0, Ack(0x0080)==1, MIC(0x0100)==1, Secure(0x0200)==1
+    if ((ki & 0x0008) == 0 && (ki & 0x0380) == 0x0380) {
+        USHORT KdLen = ((USHORT)Frm.Data[97] << 8) | Frm.Data[98];
+        if (KdLen >= 24 && (99UL + KdLen) <= Frm.Length) {
+            UCHAR Plain[256];
+            ULONG PlainLen = 0;
+            if (AesKeyUnwrap(gActiveKek, Frm.Data + 99, KdLen, Plain, &PlainLen)) {
+                SANTONI_WIFI_KEYS Keys;
+                ZeroMemory(&Keys, sizeof(Keys));
+                Keys.GroupCipher = gActiveGroupCipher;
+                if (ParseGtkFromKeyData(Plain, PlainLen, Keys.Gtk, &Keys.GtkLen, &Keys.GtkKeyId)) {
+                    Keys.HasGtk = 1;
+                    // Send Group Key M2 reply
+                    SANTONI_WIFI_EAPOL_FRAME M2;
+                    ZeroMemory(&M2, sizeof(M2));
+                    M2.Length  = 99;
+                    M2.Data[0] = Frm.Data[0];
+                    M2.Data[1] = 3;
+                    M2.Data[2] = 0;
+                    M2.Data[3] = 95;
+                    M2.Data[4] = 2;
+                    M2.Data[5] = 0x03; // Secure=1, MIC=1
+                    M2.Data[6] = 0x02; // Pairwise=0 (Group), Ver=2
+                    memcpy(M2.Data + 9, Frm.Data + 9, 8);
+                    UCHAR Mic[20];
+                    HmacSha1(gActiveKck, 16, M2.Data, M2.Length, Mic);
+                    memcpy(M2.Data + 81, Mic, 16);
+                    DeviceIoControl(h, IOCTL_SANTONI_WIFI_SEND_EAPOL, &M2, sizeof(M2), NULL, 0, &ret, NULL);
+                    // Install rotated GTK into WCN3620 hardware
+                    DeviceIoControl(h, IOCTL_SANTONI_WIFI_SET_KEYS, &Keys, sizeof(Keys), NULL, 0, &ret, NULL);
+                    SetLog(L"WPA2 Group Key (GTK) rotated seamlessly.");
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -356,6 +422,8 @@ static HANDLE OpenWifiDriver(DWORD *OutErr)
     if (OutErr) *OutErr = (h == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
     return h;
 }
+
+static void ConnectToAp(const SANTONI_WIFI_AP *ap, const CHAR *passA, const WCHAR *passW);
 
 static void RefreshStatus(void)
 {
@@ -372,6 +440,11 @@ static void RefreshStatus(void)
     ZeroMemory(&st, sizeof(st));
     DWORD ret = 0;
     DeviceIoControl(h, IOCTL_SANTONI_WIFI_STATUS, NULL, 0, &st, sizeof(st), &ret, NULL);
+
+    // Handle WPA2 Group Key Rekey while connected!
+    if (st.LinkState == SANTONI_LINK_CONNECTED) {
+        PollGroupKeyRekey(h);
+    }
     CloseHandle(h);
 
     const WCHAR *stateStr = L"Disconnected";
@@ -388,6 +461,17 @@ static void RefreshStatus(void)
              stateStr, ssidW, st.TxDataFrames, st.RxDataFrames,
              st.Stage, st.FwMajor, st.FwMinor, st.FwVersion, st.FwRevision);
     SetWindowTextW(gStat, buf);
+
+    // Auto-reconnect if router dropped us while Auto-reconnect is enabled
+    if (gWantConnected && !gReconnecting && st.Stage >= 4 && st.LinkState == SANTONI_LINK_DISCONNECTED &&
+        gChkAuto && SendMessageW(gChkAuto, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+        gReconnecting = TRUE;
+        SetLog(L"Connection lost — auto-reconnecting...");
+        WCHAR passW[68] = { 0 };
+        MultiByteToWideChar(CP_UTF8, 0, gLastPass, -1, passW, 66);
+        ConnectToAp(&gLastAp, gLastPass, passW);
+        gReconnecting = FALSE;
+    }
 }
 
 static void LoadSavedPasswordForSelection(void)
@@ -457,25 +541,8 @@ static void DoScan(void)
     RefreshStatus();
 }
 
-static void DoConnect(void)
+static void ConnectToAp(const SANTONI_WIFI_AP *ap, const CHAR *passA, const WCHAR *passW)
 {
-    int sel = ListView_GetNextItem(gList, -1, LVNI_SELECTED);
-    if (sel < 0 || (ULONG)sel >= gScanRes.Count) {
-        SetLog(L"Please select a Wi-Fi network from the list first.");
-        return;
-    }
-    SANTONI_WIFI_AP *ap = &gScanRes.Aps[sel];
-
-    WCHAR passW[68];
-    CHAR  passA[68];
-    GetWindowTextW(gPass, passW, 66);
-    WideCharToMultiByte(CP_UTF8, 0, passW, -1, passA, 66, NULL, NULL);
-
-    if (ap->Security && strlen(passA) < 8) {
-        SetLog(L"WPA2 requires a password of at least 8 characters.");
-        return;
-    }
-
     DWORD err = 0;
     HANDLE h = OpenWifiDriver(&err);
     if (h == INVALID_HANDLE_VALUE) {
@@ -485,6 +552,7 @@ static void DoConnect(void)
         return;
     }
 
+    gHasActiveWpa2 = FALSE;
     SetLog(L"Connecting (802.11 Authentication & Association)...");
 
     SANTONI_WIFI_CONNECT_REQ req;
@@ -506,7 +574,6 @@ static void DoConnect(void)
                  st.DbgHalMask, (unsigned)st.SelfStaIndex, (unsigned)st.SelfDpuDescIdx, st.DbgAuthRxDelta);
         SetLog(msg);
         CloseHandle(h);
-        RefreshStatus();
         return;
     }
 
@@ -522,18 +589,47 @@ static void DoConnect(void)
         SetLog(L"Connected (Open network). Waiting for Windows DHCP IP address...");
     }
 
-    if (connected && ap->Security && ap->SsidLen > 0) {
-        WCHAR ssidW[36];
-        MultiByteToWideChar(CP_UTF8, 0, ap->Ssid, -1, ssidW, 36);
-        WritePrivateProfileStringW(L"Passwords", ssidW, passW, gIniPath);
+    if (connected) {
+        gLastAp = *ap;
+        lstrcpynA(gLastPass, passA, 67);
+        gWantConnected = TRUE;
+        if (ap->Security && ap->SsidLen > 0) {
+            WCHAR ssidW[36];
+            MultiByteToWideChar(CP_UTF8, 0, ap->Ssid, -1, ssidW, 36);
+            WritePrivateProfileStringW(L"Passwords", ssidW, passW, gIniPath);
+        }
     }
 
     CloseHandle(h);
+}
+
+static void DoConnect(void)
+{
+    int sel = ListView_GetNextItem(gList, -1, LVNI_SELECTED);
+    if (sel < 0 || (ULONG)sel >= gScanRes.Count) {
+        SetLog(L"Please select a Wi-Fi network from the list first.");
+        return;
+    }
+    SANTONI_WIFI_AP *ap = &gScanRes.Aps[sel];
+
+    WCHAR passW[68];
+    CHAR  passA[68];
+    GetWindowTextW(gPass, passW, 66);
+    WideCharToMultiByte(CP_UTF8, 0, passW, -1, passA, 66, NULL, NULL);
+
+    if (ap->Security && strlen(passA) < 8) {
+        SetLog(L"WPA2 requires a password of at least 8 characters.");
+        return;
+    }
+
+    ConnectToAp(ap, passA, passW);
     RefreshStatus();
 }
 
 static void DoDisconnect(void)
 {
+    gWantConnected = FALSE;
+    gHasActiveWpa2 = FALSE;
     HANDLE h = OpenWifiDriver(NULL);
     if (h != INVALID_HANDLE_VALUE) {
         DWORD ret = 0;
@@ -555,6 +651,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 116, 10, 104, 28, hwnd, (HMENU)IDC_BTN_CONN, NULL, NULL);
             HWND bDisc = CreateWindowW(L"BUTTON", L"Disconnect", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                 228, 10, 104, 28, hwnd, (HMENU)IDC_BTN_DISC, NULL, NULL);
+            gChkAuto = CreateWindowW(L"BUTTON", L"Auto-reconnect", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                348, 14, 130, 20, hwnd, (HMENU)IDC_CHK_AUTO, NULL, NULL);
+            SendMessageW(gChkAuto, BM_SETCHECK, BST_CHECKED, 0);
 
             // Password row
             HWND lblP = CreateWindowW(L"STATIC", L"Password:", WS_CHILD | WS_VISIBLE,
@@ -592,13 +691,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SendMessageW(bScan,    WM_SETFONT, (WPARAM)gUiFont, TRUE);
             SendMessageW(bConn,    WM_SETFONT, (WPARAM)gUiFont, TRUE);
             SendMessageW(bDisc,    WM_SETFONT, (WPARAM)gUiFont, TRUE);
+            SendMessageW(gChkAuto, WM_SETFONT, (WPARAM)gUiFont, TRUE);
             SendMessageW(lblP,     WM_SETFONT, (WPARAM)gUiFont, TRUE);
             SendMessageW(gPass,    WM_SETFONT, (WPARAM)gUiFont, TRUE);
             SendMessageW(gChkShow, WM_SETFONT, (WPARAM)gUiFont, TRUE);
             SendMessageW(gStat,    WM_SETFONT, (WPARAM)gBoldFont, TRUE);
             SendMessageW(gList,    WM_SETFONT, (WPARAM)gUiFont, TRUE);
 
-            SetTimer(hwnd, IDT_REFRESH, 1500, NULL);
+            SetTimer(hwnd, IDT_REFRESH, 600, NULL);
             RefreshStatus();
             return 0;
         }
