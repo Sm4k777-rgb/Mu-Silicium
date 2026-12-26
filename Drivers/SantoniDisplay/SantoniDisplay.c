@@ -558,8 +558,8 @@ static VOID BltRectUnrotated(
 static __forceinline VOID NeonFlushRow64(PUCHAR Dst, const ULONG *Src16, BOOLEAN IsWriteCombined)
 {
     if (IsWriteCombined) {
-        const uint32_t *s = (const uint32_t *)Src16;
-        uint32_t *d = (uint32_t *)Dst;
+        const UINT32 *s = (const UINT32 *)Src16;
+        UINT32 *d = (UINT32 *)Dst;
         uint32x4_t v0 = vld1q_u32(s + 0);
         uint32x4_t v1 = vld1q_u32(s + 4);
         uint32x4_t v2 = vld1q_u32(s + 8);
@@ -627,10 +627,10 @@ static VOID BltRectRotated(
                 if (UseNeon && tw == 16 && th == 16) {
                     LONG bx, by;
                     for (by = 0; by < 16; by += 4) {
-                        const uint32_t *sr0 = (const uint32_t *)(SrcBase + (SIZE_T)(ty + by + 0) * (SIZE_T)SrcPitch) + tx;
-                        const uint32_t *sr1 = (const uint32_t *)(SrcBase + (SIZE_T)(ty + by + 1) * (SIZE_T)SrcPitch) + tx;
-                        const uint32_t *sr2 = (const uint32_t *)(SrcBase + (SIZE_T)(ty + by + 2) * (SIZE_T)SrcPitch) + tx;
-                        const uint32_t *sr3 = (const uint32_t *)(SrcBase + (SIZE_T)(ty + by + 3) * (SIZE_T)SrcPitch) + tx;
+                        const UINT32 *sr0 = (const UINT32 *)(SrcBase + (SIZE_T)(ty + by + 0) * (SIZE_T)SrcPitch) + tx;
+                        const UINT32 *sr1 = (const UINT32 *)(SrcBase + (SIZE_T)(ty + by + 1) * (SIZE_T)SrcPitch) + tx;
+                        const UINT32 *sr2 = (const UINT32 *)(SrcBase + (SIZE_T)(ty + by + 2) * (SIZE_T)SrcPitch) + tx;
+                        const UINT32 *sr3 = (const UINT32 *)(SrcBase + (SIZE_T)(ty + by + 3) * (SIZE_T)SrcPitch) + tx;
                         for (bx = 0; bx < 16; bx += 4) {
                             uint32x4_t r0 = vld1q_u32(sr0 + bx);
                             uint32x4_t r1 = vld1q_u32(sr1 + bx);
@@ -644,10 +644,10 @@ static VOID BltRectRotated(
                             uint32x4_t c1 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
                             uint32x4_t c2 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
                             uint32x4_t c3 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
-                            vst1q_u32((uint32_t *)&tile[12 - bx][by], c3);
-                            vst1q_u32((uint32_t *)&tile[13 - bx][by], c2);
-                            vst1q_u32((uint32_t *)&tile[14 - bx][by], c1);
-                            vst1q_u32((uint32_t *)&tile[15 - bx][by], c0);
+                            vst1q_u32((UINT32 *)&tile[12 - bx][by], c3);
+                            vst1q_u32((UINT32 *)&tile[13 - bx][by], c2);
+                            vst1q_u32((UINT32 *)&tile[14 - bx][by], c1);
+                            vst1q_u32((UINT32 *)&tile[15 - bx][by], c0);
                         }
                     }
                     for (lx = 0; lx < 16; lx++) {
@@ -681,10 +681,10 @@ static VOID BltRectRotated(
                 if (UseNeon && tw == 16 && th == 16) {
                     LONG bx, by;
                     for (by = 0; by < 16; by += 4) {
-                        const uint32_t *sr0 = (const uint32_t *)(SrcBase + (SIZE_T)(ty + by + 3) * (SIZE_T)SrcPitch) + tx;
-                        const uint32_t *sr1 = (const uint32_t *)(SrcBase + (SIZE_T)(ty + by + 2) * (SIZE_T)SrcPitch) + tx;
-                        const uint32_t *sr2 = (const uint32_t *)(SrcBase + (SIZE_T)(ty + by + 1) * (SIZE_T)SrcPitch) + tx;
-                        const uint32_t *sr3 = (const uint32_t *)(SrcBase + (SIZE_T)(ty + by + 0) * (SIZE_T)SrcPitch) + tx;
+                        const UINT32 *sr0 = (const UINT32 *)(SrcBase + (SIZE_T)(ty + by + 3) * (SIZE_T)SrcPitch) + tx;
+                        const UINT32 *sr1 = (const UINT32 *)(SrcBase + (SIZE_T)(ty + by + 2) * (SIZE_T)SrcPitch) + tx;
+                        const UINT32 *sr2 = (const UINT32 *)(SrcBase + (SIZE_T)(ty + by + 1) * (SIZE_T)SrcPitch) + tx;
+                        const UINT32 *sr3 = (const UINT32 *)(SrcBase + (SIZE_T)(ty + by + 0) * (SIZE_T)SrcPitch) + tx;
                         LONG dstCol = 12 - by;
                         for (bx = 0; bx < 16; bx += 4) {
                             uint32x4_t r0 = vld1q_u32(sr0 + bx);
@@ -699,10 +699,10 @@ static VOID BltRectRotated(
                             uint32x4_t c1 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
                             uint32x4_t c2 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
                             uint32x4_t c3 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
-                            vst1q_u32((uint32_t *)&tile[bx + 0][dstCol], c0);
-                            vst1q_u32((uint32_t *)&tile[bx + 1][dstCol], c1);
-                            vst1q_u32((uint32_t *)&tile[bx + 2][dstCol], c2);
-                            vst1q_u32((uint32_t *)&tile[bx + 3][dstCol], c3);
+                            vst1q_u32((UINT32 *)&tile[bx + 0][dstCol], c0);
+                            vst1q_u32((UINT32 *)&tile[bx + 1][dstCol], c1);
+                            vst1q_u32((UINT32 *)&tile[bx + 2][dstCol], c2);
+                            vst1q_u32((UINT32 *)&tile[bx + 3][dstCol], c3);
                         }
                     }
                     for (lx = 0; lx < 16; lx++) {
@@ -735,10 +735,10 @@ static VOID BltRectRotated(
 #if SANTONI_USE_NEON
             if (UseNeon && Ctx->FbWriteCombined) {
                 for (; x + 4 <= right; x += 4) {
-                    uint32x4_t v = vld1q_u32((const uint32_t *)(srcRow + x));
+                    uint32x4_t v = vld1q_u32((const UINT32 *)(srcRow + x));
                     uint32x4_t r64 = vrev64q_u32(v);
                     uint32x4_t rev = vextq_u32(r64, r64, 2);
-                    vst1q_u32((uint32_t *)(dstRow + offX + nativeW - (x + 4)), rev);
+                    vst1q_u32((UINT32 *)(dstRow + offX + nativeW - (x + 4)), rev);
                 }
             }
 #endif
@@ -1588,10 +1588,6 @@ static NTSTATUS APIENTRY SantoniPresentDisplayOnly(
     RECT rects[64];
     BOOLEAN useNeon = FALSE;
     NTSTATUS status = STATUS_SUCCESS;
-#if SANTONI_USE_NEON
-    KFLOATING_SAVE fpSave;
-    BOOLEAN fpSaved = FALSE;
-#endif
 
     if (!ctx || !pArg || !ctx->FbVa) {
         return STATUS_INVALID_PARAMETER;
@@ -1621,11 +1617,9 @@ static NTSTATUS APIENTRY SantoniPresentDisplayOnly(
     if (srcW > pitchPixels) srcW = pitchPixels;
 
 #if SANTONI_USE_NEON
+    // On Windows ARM64, the kernel automatically saves/restores NEON registers across context switches.
     if (rot != D3DKMDT_VPPR_IDENTITY && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
-        if (NT_SUCCESS(KeSaveFloatingPointState(&fpSave))) {
-            fpSaved = TRUE;
-            useNeon = TRUE;
-        }
+        useNeon = TRUE;
     }
 #endif
 
@@ -1726,12 +1720,6 @@ static NTSTATUS APIENTRY SantoniPresentDisplayOnly(
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         status = GetExceptionCode();
     }
-
-#if SANTONI_USE_NEON
-    if (fpSaved) {
-        KeRestoreFloatingPointState(&fpSave);
-    }
-#endif
 
     return status;
 }
