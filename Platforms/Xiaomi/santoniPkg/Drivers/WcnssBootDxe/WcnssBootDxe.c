@@ -64,7 +64,17 @@
 #define GCC_APCS_CLK_BRANCH_VOTE    0x01845004ULL
 
 // TLMM WCNSS 5-wire GPIOs 39..43 (0x01000000 + 0x1000 * gpio)
-#define TLMM_GPIO_CFG(n)            (0x01000000ULL + ((UINT64)(n) * 0x1000ULL))
+#define TLMM_GPIO_CFG(n)                  (0x01000000ULL + ((UINT64)(n) * 0x1000ULL))
+
+// WCNSS / Pronto PMU IRIS RF Transceiver Configuration (0x0A21B004)
+#define WCNSS_PMU_CFG                     0x0A21B004ULL
+#define WCNSS_PMU_CFG_IRIS_XO_MODE        0x6U   // 0 = 19.2 MHz (WCN3620)
+#define WCNSS_PMU_CFG_IRIS_XO_CFG         BIT3
+#define WCNSS_PMU_CFG_IRIS_XO_EN          BIT4
+#define WCNSS_PMU_CFG_GC_BUS_MUX_SEL_TOP  BIT5
+#define WCNSS_PMU_CFG_IRIS_XO_CFG_STS     BIT6
+#define WCNSS_PMU_CFG_IRIS_RESET          BIT7
+#define WCNSS_PMU_CFG_IRIS_RESET_STS      BIT8
 
 #define PT_LOAD                     1U
 #define MI_PBT_SEGMENT_TYPE_MASK    (7U << 24)
@@ -723,6 +733,41 @@ TryBootWcnssFromRoot (
     MmioWrite32 ((UINTN)TLMM_GPIO_CFG (g), 0x00000087); // func=1, 6mA, pull-up
   }
   MicroSecondDelay (5000);
+
+  // 1.5. Configure WCN3620 IRIS RF transceiver XO (19.2 MHz) and pulse IRIS reset (qcom_wcnss.c)
+  {
+    UINT32 Val = MmioRead32 ((UINTN)WCNSS_PMU_CFG);
+    Val |= WCNSS_PMU_CFG_GC_BUS_MUX_SEL_TOP | WCNSS_PMU_CFG_IRIS_XO_EN;
+    MmioWrite32 ((UINTN)WCNSS_PMU_CFG, Val);
+
+    Val &= ~WCNSS_PMU_CFG_IRIS_XO_MODE; // 0 = 19.2 MHz for WCN3620
+    Val |= WCNSS_PMU_CFG_IRIS_XO_CFG;
+    MmioWrite32 ((UINTN)WCNSS_PMU_CFG, Val);
+    for (UINTN i = 0; i < 1000; i++) {
+      if ((MmioRead32 ((UINTN)WCNSS_PMU_CFG) & WCNSS_PMU_CFG_IRIS_XO_CFG_STS) == 0) {
+        break;
+      }
+      MicroSecondDelay (100);
+    }
+
+    Val = MmioRead32 ((UINTN)WCNSS_PMU_CFG);
+    Val &= ~(WCNSS_PMU_CFG_GC_BUS_MUX_SEL_TOP | WCNSS_PMU_CFG_IRIS_XO_CFG);
+    MmioWrite32 ((UINTN)WCNSS_PMU_CFG, Val);
+
+    Val |= WCNSS_PMU_CFG_IRIS_RESET;
+    MmioWrite32 ((UINTN)WCNSS_PMU_CFG, Val);
+    for (UINTN i = 0; i < 1000; i++) {
+      if ((MmioRead32 ((UINTN)WCNSS_PMU_CFG) & WCNSS_PMU_CFG_IRIS_RESET_STS) == 0) {
+        break;
+      }
+      MicroSecondDelay (100);
+    }
+
+    Val = MmioRead32 ((UINTN)WCNSS_PMU_CFG);
+    Val &= ~WCNSS_PMU_CFG_IRIS_RESET;
+    MmioWrite32 ((UINTN)WCNSS_PMU_CFG, Val);
+    DEBUG ((EFI_D_ERROR, "WCNSS: 1.5 IRIS pmu=0x%x\n", MmioRead32 ((UINTN)WCNSS_PMU_CFG)));
+  }
 
   // 2. Detect SMC64 vs SMC32 via PAS_IS_SUPPORTED (pas_id = 6)
   DEBUG ((EFI_D_ERROR, "WCNSS: 2.PAS_SUP\n"));
