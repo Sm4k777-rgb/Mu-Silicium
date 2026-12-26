@@ -66,6 +66,16 @@
 // TLMM WCNSS 5-wire GPIOs 39..43 (0x01000000 + 0x1000 * gpio)
 #define TLMM_GPIO_CFG(n)                  (0x01000000ULL + ((UINT64)(n) * 0x1000ULL))
 
+// SPMI Observer (read actual PM8937 L5/L7/L9/L19/RF_CLK2 hardware EN_CTL state)
+#define SPMI_CORE_BASE                    0x0200F000ULL
+#define SPMI_CHNL_TABLE(i)                (SPMI_CORE_BASE + 0x800ULL + 4ULL * (UINT64)(i))
+#define SPMI_OBSRVR_BASE                  0x02C00000ULL
+#define SPMI_V2_CHNL_STRIDE               0x8000ULL
+#define SPMI_REG_CMD                      0x00ULL
+#define SPMI_REG_STATUS                   0x08ULL
+#define SPMI_REG_RDATA0                   0x18ULL
+#define SPMI_CMD_EXT_READL                0x01U
+
 // WCNSS / Pronto PMU IRIS RF Transceiver Configuration (0x0A21B004)
 #define WCNSS_PMU_CFG                     0x0A21B004ULL
 #define WCNSS_PMU_CFG_IRIS_XO_MODE        0x6U   // 0 = 19.2 MHz (WCN3620)
@@ -705,6 +715,30 @@ ReadFileToBuffer (
 // ============================================================================
 
 STATIC
+UINT8
+SpmiReadRegByPpid (
+  IN UINT16 TargetPpid,
+  IN UINT8  RegOff
+  )
+{
+  for (UINT32 Ch = 0; Ch < 256; Ch++) {
+    UINT32 Ppid = (MmioRead32 ((UINTN)SPMI_CHNL_TABLE (Ch)) >> 8) & 0xFFFU;
+    if (Ppid == TargetPpid) {
+      UINTN Obs = (UINTN)(SPMI_OBSRVR_BASE + SPMI_V2_CHNL_STRIDE * (UINT64)Ch);
+      MmioWrite32 (Obs + SPMI_REG_CMD, ((UINT32)SPMI_CMD_EXT_READL << 27) | ((UINT32)RegOff << 4));
+      for (UINTN t = 0; t < 1000; t++) {
+        if ((MmioRead32 (Obs + SPMI_REG_STATUS) & BIT0) != 0) {
+          return (UINT8)(MmioRead32 (Obs + SPMI_REG_RDATA0) & 0xFFU);
+        }
+        MicroSecondDelay (5);
+      }
+      return 0xFE;
+    }
+  }
+  return 0xFF;
+}
+
+STATIC
 VOID
 TryBootWcnssFromRoot (
   IN EFI_FILE_PROTOCOL *Root
@@ -728,7 +762,18 @@ TryBootWcnssFromRoot (
   RpmSmdEnableLdo (7,  1800000); // iris-vddxo / vdd_pronto_pll
   RpmSmdEnableLdo (9,  3300000); // iris-vddpa
   RpmSmdEnableLdo (19, 1300000); // iris-vddrfa
+  RpmSmdEnableClkBuf (4);        // RPM_SMD_RF_CLK1 (just in case)
   RpmSmdEnableClkBuf (5);        // RPM_SMD_RF_CLK2 (19.2 MHz XO clock to WCN3620 RF transceiver!)
+  DEBUG ((
+    EFI_D_ERROR,
+    "WCNSS: SPMI L5=%02x L7=%02x L9=%02x L19=%02x RF1=%02x RF2=%02x\n",
+    SpmiReadRegByPpid (0x144, 0x46),
+    SpmiReadRegByPpid (0x146, 0x46),
+    SpmiReadRegByPpid (0x148, 0x46),
+    SpmiReadRegByPpid (0x152, 0x46),
+    SpmiReadRegByPpid (0x054, 0x46),
+    SpmiReadRegByPpid (0x055, 0x46)
+    ));
   for (UINT32 g = 39; g <= 43; g++) {
     MmioWrite32 ((UINTN)TLMM_GPIO_CFG (g), 0x00000087); // func=1, 6mA, pull-up
   }
@@ -961,6 +1006,7 @@ TryBootWcnssFromRoot (
     "WCNSS: 7.DONE auth=%ld/%lu BT=%d/%d C=%d p%u=%x/%x\n",
     AuthRet, AuthRes, BtCmdCh, BtAclCh, CtrlCh, WcnHost, WcnPartU, WcnPartC
     ));
+  MicroSecondDelay (3000000);
 }
 
 STATIC
