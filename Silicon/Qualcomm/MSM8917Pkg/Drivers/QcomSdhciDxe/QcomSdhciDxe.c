@@ -486,16 +486,19 @@ QcomSdhciPassThru (
     UINT16 IntSts = MmioRead16 (HcBase + SDHCI_REG_INT_STATUS);
     if (IntSts & SDHCI_INT_ERROR) {
       Private->LastErrSts = MmioRead16 (HcBase + SDHCI_REG_ERR_INT_STATUS);
-      DEBUG ((
-        EFI_D_ERROR,
-        "QcomSdhci: SD=%d CMD%d Arg=0x%x Err=0x%04x PrsB=0x%08x PrsA=0x%08x\n",
-        Private->IsSd,
-        CmdIndex,
-        CmdArg,
-        Private->LastErrSts,
-        PrsBefore,
-        MmioRead32 (HcBase + SDHCI_REG_PRESENT_STATE)
-        ));
+      // Don't spam screen when probing an empty microSD slot (CMD8/CMD55 timeout = 0x0001)
+      if (!(Private->IsSd && (CmdIndex == 8 || CmdIndex == 55) && Private->LastErrSts == 0x0001)) {
+        DEBUG ((
+          EFI_D_ERROR,
+          "QcomSdhci: SD=%d CMD%d Arg=0x%x Err=0x%04x PrsB=0x%08x PrsA=0x%08x\n",
+          Private->IsSd,
+          CmdIndex,
+          CmdArg,
+          Private->LastErrSts,
+          PrsBefore,
+          MmioRead32 (HcBase + SDHCI_REG_PRESENT_STATE)
+          ));
+      }
       if (Private->IsSd && (CmdIndex == 17 || CmdIndex == 18)) {
         DEBUG ((
           EFI_D_ERROR,
@@ -1552,6 +1555,7 @@ QcomSdhciIdentifySd (
   DEBUG ((EFI_D_ERROR, "QcomSdhci: SD CMD8 %r resp=0x%08x\n", Status, StsBlk.Resp0));
 
   // CMD55 + ACMD41: SD_SEND_OP_COND (HCS=1, 2.7-3.6V, S18R=0)
+  UINTN Cmd55Fails = 0;
   for (UINTN Retry = 0; Retry < 200; Retry++) {
     ZeroMem (&CmdBlk, sizeof (CmdBlk));
     ZeroMem (&StsBlk, sizeof (StsBlk));
@@ -1564,9 +1568,15 @@ QcomSdhciIdentifySd (
     Packet.SdMmcStatusBlk  = &StsBlk;
     Status = QcomSdhciPassThru (&Private->PassThru, 0, &Packet, NULL);
     if (EFI_ERROR (Status)) {
+      Cmd55Fails++;
+      if (Cmd55Fails >= 3) {
+        DEBUG ((EFI_D_INFO, "QcomSdhci: No microSD card inserted\n"));
+        return EFI_NO_MEDIA;
+      }
       MicroSecondDelay (10000);
       continue;
     }
+    Cmd55Fails = 0;
 
     ZeroMem (&CmdBlk, sizeof (CmdBlk));
     ZeroMem (&StsBlk, sizeof (StsBlk));
