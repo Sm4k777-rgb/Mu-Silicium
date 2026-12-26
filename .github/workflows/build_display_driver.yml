@@ -104,6 +104,7 @@ jobs:
           Remove-Item "SantoniFlashlight.obj" -Force -ErrorAction SilentlyContinue
           Copy-Item "Drivers\SantoniDisplay\SantoniDisplay.inf" $outDir
           Copy-Item "Drivers\SantoniDisplay\install_display.bat" $outDir
+          Copy-Item "Drivers\SantoniDisplay\boost_graphics.bat" $outDir
 
           # Generate test-signing certificate valid 2020..2040 (safe even when phone RTC is 2022)
           $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Santoni WoA Test Driver" -CertStoreLocation "Cert:\CurrentUser\My" -NotBefore (Get-Date "2020-01-01") -NotAfter (Get-Date "2040-01-01")

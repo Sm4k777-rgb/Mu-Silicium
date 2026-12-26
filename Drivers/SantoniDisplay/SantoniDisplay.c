@@ -2,15 +2,23 @@
 // SantoniDisplay.c
 // WDDM 1.2 Kernel-Mode Display-Only Driver (KMDOD) for Xiaomi Redmi 4X (santoni / MSM8940)
 // - Replaces Microsoft Basic Display Driver via ACPI\SANT0505
-// - Acquires UEFI GOP framebuffer (with MDSS MDP5 / 0x90001000 fallback)
+// - Acquires UEFI GOP framebuffer (with MDSS MDP5 / 0x90000000 fallback)
 // - Native Windows 11 brightness slider (DXGK_BRIGHTNESS_INTERFACE_2) via PMI8950 WLED4 SPMI
 // - True hardware backlight power off/on (PowerDeviceD3 / D0) via PMI8950 WLED_MOD_EN
-// - Fast shadow-buffered PresentDisplayOnly with Portrait & Landscape rotation support
+// - Hardware PMI8950 FLASH_LED torch control via DxgkDdiEscape
+// - ARM64 NEON SIMD 16x16 tiled rotation blitter, zero ShadowFb double-writes, dirty-rect coalescing
+// - Multi-resolution centered modes: 720x1280 (native), 600x800 (800x600), 540x960 (960x540), 480x640 (640x480)
 //
 
 #include <ntddk.h>
 #include <initguid.h>
 #include <dispmprt.h>
+#if defined(_ARM64_) || defined(_M_ARM64)
+#include <arm64_neon.h>
+#define SANTONI_USE_NEON 1
+#else
+#define SANTONI_USE_NEON 0
+#endif
 
 #define SANTONI_TAG                 'tnSD'
 #define SANTONI_CHILD_UID           0
@@ -81,7 +89,11 @@ typedef struct _SANTONI_DEVICE_CONTEXT {
     D3DDDIFORMAT                FbFormat;
     SIZE_T                      FbSize;
     PUCHAR                      FbVa;
-    PUCHAR                      ShadowFb;
+    BOOLEAN                     FbWriteCombined;
+    UINT                        SrcWidth;
+    UINT                        SrcHeight;
+    UINT                        DstOffX;
+    UINT                        DstOffY;
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION CurrentRotation;
     BOOLEAN                     SourceVisible;
     BOOLEAN                     FullscreenPresent;
@@ -498,6 +510,11 @@ static VOID BltRectUnrotated(
     INT SrcPitch,
     const RECT *Rect)
 {
+    LONG nativeW = (LONG)Ctx->SrcWidth;
+    LONG nativeH = (LONG)Ctx->SrcHeight;
+    LONG offX = (LONG)Ctx->DstOffX;
+    LONG offY = (LONG)Ctx->DstOffY;
+    LONG pitchPixels;
     LONG top = Rect->top;
     LONG bottom = Rect->bottom;
     LONG left = Rect->left;
@@ -505,55 +522,141 @@ static VOID BltRectUnrotated(
     LONG y;
     SIZE_T rowBytes;
 
+    if (SrcPitch <= 0) return;
+    pitchPixels = SrcPitch / 4;
+    if (nativeW <= 0 || nativeW > (LONG)Ctx->FbWidth) nativeW = (LONG)Ctx->FbWidth;
+    if (nativeH <= 0 || nativeH > (LONG)Ctx->FbHeight) nativeH = (LONG)Ctx->FbHeight;
+    if (offX + nativeW > (LONG)Ctx->FbWidth) offX = 0;
+    if (offY + nativeH > (LONG)Ctx->FbHeight) offY = 0;
+
     if (left < 0) left = 0;
     if (top < 0) top = 0;
-    if (right > (LONG)Ctx->FbWidth) right = (LONG)Ctx->FbWidth;
-    if (bottom > (LONG)Ctx->FbHeight) bottom = (LONG)Ctx->FbHeight;
+    if (right > nativeW) right = nativeW;
+    if (right > pitchPixels) right = pitchPixels;
+    if (bottom > nativeH) bottom = nativeH;
     if (left >= right || top >= bottom) return;
+
+    // Fast path: full-width contiguous band with matching pitch (single burst memcpy)
+    if (left == 0 && right == (LONG)Ctx->FbWidth && offX == 0 &&
+        SrcPitch == (INT)Ctx->FbPitch) {
+        SIZE_T totalBytes = (SIZE_T)(bottom - top) * (SIZE_T)Ctx->FbPitch;
+        SIZE_T srcOff = (SIZE_T)top * (SIZE_T)SrcPitch;
+        SIZE_T dstOff = (SIZE_T)(offY + top) * (SIZE_T)Ctx->FbPitch;
+        RtlCopyMemory(Ctx->FbVa + dstOff, SrcBase + srcOff, totalBytes);
+        return;
+    }
 
     rowBytes = (SIZE_T)(right - left) * 4;
     for (y = top; y < bottom; y++) {
         PUCHAR srcRow = SrcBase + (SIZE_T)y * (SIZE_T)SrcPitch + (SIZE_T)left * 4;
-        SIZE_T dstOff = (SIZE_T)y * (SIZE_T)Ctx->FbPitch + (SIZE_T)left * 4;
-        if (Ctx->ShadowFb) {
-            RtlCopyMemory(Ctx->ShadowFb + dstOff, srcRow, rowBytes);
-        }
+        SIZE_T dstOff = (SIZE_T)(offY + y) * (SIZE_T)Ctx->FbPitch + (SIZE_T)(offX + left) * 4;
         RtlCopyMemory(Ctx->FbVa + dstOff, srcRow, rowBytes);
     }
 }
+
+#if SANTONI_USE_NEON
+static __forceinline VOID NeonFlushRow64(PUCHAR Dst, const ULONG *Src16, BOOLEAN IsWriteCombined)
+{
+    if (IsWriteCombined) {
+        const uint32_t *s = (const uint32_t *)Src16;
+        uint32_t *d = (uint32_t *)Dst;
+        uint32x4_t v0 = vld1q_u32(s + 0);
+        uint32x4_t v1 = vld1q_u32(s + 4);
+        uint32x4_t v2 = vld1q_u32(s + 8);
+        uint32x4_t v3 = vld1q_u32(s + 12);
+        vst1q_u32(d + 0, v0);
+        vst1q_u32(d + 4, v1);
+        vst1q_u32(d + 8, v2);
+        vst1q_u32(d + 12, v3);
+    } else {
+        RtlCopyMemory(Dst, Src16, 64);
+    }
+}
+#endif
 
 static VOID BltRectRotated(
     PSANTONI_DEVICE_CONTEXT Ctx,
     const PUCHAR SrcBase,
     INT SrcPitch,
     const RECT *Rect,
-    D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rot)
+    D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rot,
+    BOOLEAN UseNeon)
 {
-    LONG fbW = (LONG)Ctx->FbWidth;
-    LONG fbH = (LONG)Ctx->FbHeight;
-    LONG srcW = (Rot == D3DKMDT_VPPR_ROTATE90 || Rot == D3DKMDT_VPPR_ROTATE270) ? fbH : fbW;
-    LONG srcH = (Rot == D3DKMDT_VPPR_ROTATE90 || Rot == D3DKMDT_VPPR_ROTATE270) ? fbW : fbH;
+    LONG nativeW = (LONG)Ctx->SrcWidth;
+    LONG nativeH = (LONG)Ctx->SrcHeight;
+    LONG offX = (LONG)Ctx->DstOffX;
+    LONG offY = (LONG)Ctx->DstOffY;
+    LONG srcW, srcH, pitchPixels;
     LONG left = Rect->left;
     LONG top = Rect->top;
     LONG right = Rect->right;
     LONG bottom = Rect->bottom;
     LONG tx, ty, lx, ly;
-    ULONG tile[16][16];
+    __declspec(align(16)) ULONG tile[16][16];
+
+#if !SANTONI_USE_NEON
+    UNREFERENCED_PARAMETER(UseNeon);
+#endif
+
+    if (SrcPitch <= 0) return;
+    pitchPixels = SrcPitch / 4;
+    if (nativeW <= 0 || nativeW > (LONG)Ctx->FbWidth) nativeW = (LONG)Ctx->FbWidth;
+    if (nativeH <= 0 || nativeH > (LONG)Ctx->FbHeight) nativeH = (LONG)Ctx->FbHeight;
+    if (offX + nativeW > (LONG)Ctx->FbWidth) offX = 0;
+    if (offY + nativeH > (LONG)Ctx->FbHeight) offY = 0;
+
+    srcW = (Rot == D3DKMDT_VPPR_ROTATE90 || Rot == D3DKMDT_VPPR_ROTATE270) ? nativeH : nativeW;
+    srcH = (Rot == D3DKMDT_VPPR_ROTATE90 || Rot == D3DKMDT_VPPR_ROTATE270) ? nativeW : nativeH;
 
     if (left < 0) left = 0;
     if (top < 0) top = 0;
     if (right > srcW) right = srcW;
+    if (right > pitchPixels) right = pitchPixels;
     if (bottom > srcH) bottom = srcH;
     if (left >= right || top >= bottom) return;
 
     if (Rot == D3DKMDT_VPPR_ROTATE90) {
-        // 16x16 cache-tiled ROTATE90: dx = y, dy = (fbH - 1) - x
+        // 16x16 cache-tiled ROTATE90: dx = offX + y, dy = offY + (nativeH - 1) - x
         for (ty = top; ty < bottom; ty += 16) {
             LONG th = (ty + 16 <= bottom) ? 16 : (bottom - ty);
             SIZE_T rowBytes = (SIZE_T)th * 4;
             for (tx = left; tx < right; tx += 16) {
                 LONG tw = (tx + 16 <= right) ? 16 : (right - tx);
-                LONG dstY0 = fbH - (tx + tw);
+                LONG dstY0 = offY + nativeH - (tx + tw);
+#if SANTONI_USE_NEON
+                if (UseNeon && tw == 16 && th == 16) {
+                    LONG bx, by;
+                    for (by = 0; by < 16; by += 4) {
+                        const uint32_t *sr0 = (const uint32_t *)(SrcBase + (SIZE_T)(ty + by + 0) * (SIZE_T)SrcPitch) + tx;
+                        const uint32_t *sr1 = (const uint32_t *)(SrcBase + (SIZE_T)(ty + by + 1) * (SIZE_T)SrcPitch) + tx;
+                        const uint32_t *sr2 = (const uint32_t *)(SrcBase + (SIZE_T)(ty + by + 2) * (SIZE_T)SrcPitch) + tx;
+                        const uint32_t *sr3 = (const uint32_t *)(SrcBase + (SIZE_T)(ty + by + 3) * (SIZE_T)SrcPitch) + tx;
+                        for (bx = 0; bx < 16; bx += 4) {
+                            uint32x4_t r0 = vld1q_u32(sr0 + bx);
+                            uint32x4_t r1 = vld1q_u32(sr1 + bx);
+                            uint32x4_t r2 = vld1q_u32(sr2 + bx);
+                            uint32x4_t r3 = vld1q_u32(sr3 + bx);
+                            uint32x4_t t0 = vtrn1q_u32(r0, r1);
+                            uint32x4_t t1 = vtrn2q_u32(r0, r1);
+                            uint32x4_t t2 = vtrn1q_u32(r2, r3);
+                            uint32x4_t t3 = vtrn2q_u32(r2, r3);
+                            uint32x4_t c0 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+                            uint32x4_t c1 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+                            uint32x4_t c2 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+                            uint32x4_t c3 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+                            vst1q_u32((uint32_t *)&tile[12 - bx][by], c3);
+                            vst1q_u32((uint32_t *)&tile[13 - bx][by], c2);
+                            vst1q_u32((uint32_t *)&tile[14 - bx][by], c1);
+                            vst1q_u32((uint32_t *)&tile[15 - bx][by], c0);
+                        }
+                    }
+                    for (lx = 0; lx < 16; lx++) {
+                        SIZE_T off = (SIZE_T)(dstY0 + lx) * (SIZE_T)Ctx->FbPitch + (SIZE_T)(offX + ty) * 4;
+                        NeonFlushRow64(Ctx->FbVa + off, &tile[lx][0], Ctx->FbWriteCombined);
+                    }
+                    continue;
+                }
+#endif
                 for (ly = 0; ly < th; ly++) {
                     const ULONG *srcRow = (const ULONG *)(SrcBase + (SIZE_T)(ty + ly) * (SIZE_T)SrcPitch) + tx;
                     for (lx = 0; lx < tw; lx++) {
@@ -561,22 +664,54 @@ static VOID BltRectRotated(
                     }
                 }
                 for (lx = 0; lx < tw; lx++) {
-                    SIZE_T off = (SIZE_T)(dstY0 + lx) * (SIZE_T)Ctx->FbPitch + (SIZE_T)ty * 4;
-                    if (Ctx->ShadowFb) {
-                        RtlCopyMemory(Ctx->ShadowFb + off, &tile[lx][0], rowBytes);
-                    }
+                    SIZE_T off = (SIZE_T)(dstY0 + lx) * (SIZE_T)Ctx->FbPitch + (SIZE_T)(offX + ty) * 4;
                     RtlCopyMemory(Ctx->FbVa + off, &tile[lx][0], rowBytes);
                 }
             }
         }
     } else if (Rot == D3DKMDT_VPPR_ROTATE270) {
-        // 16x16 cache-tiled ROTATE270: dx = (fbW - 1) - y, dy = x
+        // 16x16 cache-tiled ROTATE270: dx = offX + (nativeW - 1) - y, dy = offY + x
         for (ty = top; ty < bottom; ty += 16) {
             LONG th = (ty + 16 <= bottom) ? 16 : (bottom - ty);
-            LONG dstX0 = fbW - (ty + th);
+            LONG dstX0 = offX + nativeW - (ty + th);
             SIZE_T rowBytes = (SIZE_T)th * 4;
             for (tx = left; tx < right; tx += 16) {
                 LONG tw = (tx + 16 <= right) ? 16 : (right - tx);
+#if SANTONI_USE_NEON
+                if (UseNeon && tw == 16 && th == 16) {
+                    LONG bx, by;
+                    for (by = 0; by < 16; by += 4) {
+                        const uint32_t *sr0 = (const uint32_t *)(SrcBase + (SIZE_T)(ty + by + 3) * (SIZE_T)SrcPitch) + tx;
+                        const uint32_t *sr1 = (const uint32_t *)(SrcBase + (SIZE_T)(ty + by + 2) * (SIZE_T)SrcPitch) + tx;
+                        const uint32_t *sr2 = (const uint32_t *)(SrcBase + (SIZE_T)(ty + by + 1) * (SIZE_T)SrcPitch) + tx;
+                        const uint32_t *sr3 = (const uint32_t *)(SrcBase + (SIZE_T)(ty + by + 0) * (SIZE_T)SrcPitch) + tx;
+                        LONG dstCol = 12 - by;
+                        for (bx = 0; bx < 16; bx += 4) {
+                            uint32x4_t r0 = vld1q_u32(sr0 + bx);
+                            uint32x4_t r1 = vld1q_u32(sr1 + bx);
+                            uint32x4_t r2 = vld1q_u32(sr2 + bx);
+                            uint32x4_t r3 = vld1q_u32(sr3 + bx);
+                            uint32x4_t t0 = vtrn1q_u32(r0, r1);
+                            uint32x4_t t1 = vtrn2q_u32(r0, r1);
+                            uint32x4_t t2 = vtrn1q_u32(r2, r3);
+                            uint32x4_t t3 = vtrn2q_u32(r2, r3);
+                            uint32x4_t c0 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+                            uint32x4_t c1 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+                            uint32x4_t c2 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+                            uint32x4_t c3 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+                            vst1q_u32((uint32_t *)&tile[bx + 0][dstCol], c0);
+                            vst1q_u32((uint32_t *)&tile[bx + 1][dstCol], c1);
+                            vst1q_u32((uint32_t *)&tile[bx + 2][dstCol], c2);
+                            vst1q_u32((uint32_t *)&tile[bx + 3][dstCol], c3);
+                        }
+                    }
+                    for (lx = 0; lx < 16; lx++) {
+                        SIZE_T off = (SIZE_T)(offY + tx + lx) * (SIZE_T)Ctx->FbPitch + (SIZE_T)dstX0 * 4;
+                        NeonFlushRow64(Ctx->FbVa + off, &tile[lx][0], Ctx->FbWriteCombined);
+                    }
+                    continue;
+                }
+#endif
                 for (ly = 0; ly < th; ly++) {
                     const ULONG *srcRow = (const ULONG *)(SrcBase + (SIZE_T)(ty + ly) * (SIZE_T)SrcPitch) + tx;
                     LONG dxLocal = (th - 1) - ly;
@@ -585,37 +720,30 @@ static VOID BltRectRotated(
                     }
                 }
                 for (lx = 0; lx < tw; lx++) {
-                    SIZE_T off = (SIZE_T)(tx + lx) * (SIZE_T)Ctx->FbPitch + (SIZE_T)dstX0 * 4;
-                    if (Ctx->ShadowFb) {
-                        RtlCopyMemory(Ctx->ShadowFb + off, &tile[lx][0], rowBytes);
-                    }
+                    SIZE_T off = (SIZE_T)(offY + tx + lx) * (SIZE_T)Ctx->FbPitch + (SIZE_T)dstX0 * 4;
                     RtlCopyMemory(Ctx->FbVa + off, &tile[lx][0], rowBytes);
                 }
             }
         }
     } else if (Rot == D3DKMDT_VPPR_ROTATE180) {
-        // 16x16 cache-tiled ROTATE180: dx = (fbW - 1) - x, dy = (fbH - 1) - y
-        for (ty = top; ty < bottom; ty += 16) {
-            LONG th = (ty + 16 <= bottom) ? 16 : (bottom - ty);
-            LONG dstY0 = fbH - (ty + th);
-            for (tx = left; tx < right; tx += 16) {
-                LONG tw = (tx + 16 <= right) ? 16 : (right - tx);
-                LONG dstX0 = fbW - (tx + tw);
-                SIZE_T rowBytes = (SIZE_T)tw * 4;
-                for (ly = 0; ly < th; ly++) {
-                    const ULONG *srcRow = (const ULONG *)(SrcBase + (SIZE_T)(ty + ly) * (SIZE_T)SrcPitch) + tx;
-                    LONG dyLocal = (th - 1) - ly;
-                    for (lx = 0; lx < tw; lx++) {
-                        tile[dyLocal][(tw - 1) - lx] = srcRow[lx];
-                    }
+        // Streaming ROTATE180: dx = offX + (nativeW - 1) - x, dy = offY + (nativeH - 1) - y
+        for (ty = top; ty < bottom; ty++) {
+            const ULONG *srcRow = (const ULONG *)(SrcBase + (SIZE_T)ty * (SIZE_T)SrcPitch);
+            LONG dstY = offY + (nativeH - 1) - ty;
+            ULONG *dstRow = (ULONG *)(Ctx->FbVa + (SIZE_T)dstY * (SIZE_T)Ctx->FbPitch);
+            LONG x = left;
+#if SANTONI_USE_NEON
+            if (UseNeon && Ctx->FbWriteCombined) {
+                for (; x + 4 <= right; x += 4) {
+                    uint32x4_t v = vld1q_u32((const uint32_t *)(srcRow + x));
+                    uint32x4_t r64 = vrev64q_u32(v);
+                    uint32x4_t rev = vextq_u32(r64, r64, 2);
+                    vst1q_u32((uint32_t *)(dstRow + offX + nativeW - (x + 4)), rev);
                 }
-                for (ly = 0; ly < th; ly++) {
-                    SIZE_T off = (SIZE_T)(dstY0 + ly) * (SIZE_T)Ctx->FbPitch + (SIZE_T)dstX0 * 4;
-                    if (Ctx->ShadowFb) {
-                        RtlCopyMemory(Ctx->ShadowFb + off, &tile[ly][0], rowBytes);
-                    }
-                    RtlCopyMemory(Ctx->FbVa + off, &tile[ly][0], rowBytes);
-                }
+            }
+#endif
+            for (; x < right; x++) {
+                dstRow[offX + (nativeW - 1) - x] = srcRow[x];
             }
         }
     } else {
@@ -691,6 +819,7 @@ static NTSTATUS APIENTRY SantoniStartDevice(
 
     ctx->FbSize = (SIZE_T)ctx->FbPitch * (SIZE_T)ctx->FbHeight;
     ctx->FbVa = (PUCHAR)MmMapIoSpace(ctx->FbPhys, ctx->FbSize, MmWriteCombined);
+    ctx->FbWriteCombined = (ctx->FbVa != NULL);
     if (!ctx->FbVa) {
         ctx->FbVa = (PUCHAR)MmMapIoSpace(ctx->FbPhys, ctx->FbSize, MmNonCached);
     }
@@ -698,10 +827,10 @@ static NTSTATUS APIENTRY SantoniStartDevice(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ctx->ShadowFb = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolNx, ctx->FbSize, SANTONI_TAG);
-    if (ctx->ShadowFb) {
-        RtlCopyMemory(ctx->ShadowFb, ctx->FbVa, ctx->FbSize);
-    }
+    ctx->SrcWidth  = ctx->FbWidth;
+    ctx->SrcHeight = ctx->FbHeight;
+    ctx->DstOffX   = 0;
+    ctx->DstOffY   = 0;
 
     // Initialize PMI8950 WLED4 SPMI backlight control
     WledInit(ctx);
@@ -723,14 +852,11 @@ static NTSTATUS APIENTRY SantoniStopDevice(
     ctx->Started = FALSE;
     WledCleanup(ctx);
 
-    if (ctx->ShadowFb) {
-        ExFreePoolWithTag(ctx->ShadowFb, SANTONI_TAG);
-        ctx->ShadowFb = NULL;
-    }
     if (ctx->FbVa) {
         MmUnmapIoSpace(ctx->FbVa, ctx->FbSize);
         ctx->FbVa = NULL;
     }
+    ctx->FbWriteCombined = FALSE;
     return STATUS_SUCCESS;
 }
 
@@ -1071,11 +1197,25 @@ static NTSTATUS AddSourceModesForPath(
         return status;
     }
 
-    // Per Microsoft KMDOD (bdd_dmm.cxx): SourceMode PrimSurfSize is ALWAYS native FbWidth x FbHeight
+    // Native panel resolution (720x1280 -> 1280x720 in Landscape)
     status = AddOneSourceMode(modeSet, modeSetIf, Ctx->FbWidth, Ctx->FbHeight);
     if (!NT_SUCCESS(status)) {
         VidPnIf->pfnReleaseSourceModeSet(VidPn, modeSet);
         return status;
+    }
+
+    // Additional centered resolutions for legacy games & faster WARP rendering:
+    // - 600x800 -> 800x600 in Landscape (classic 4:3 games)
+    // - 540x960 -> 960x540 in Landscape (16:9 fast qHD)
+    // - 480x640 -> 640x480 in Landscape (classic VGA 4:3 games)
+    if (Ctx->FbWidth >= 600 && Ctx->FbHeight >= 800) {
+        AddOneSourceMode(modeSet, modeSetIf, 600, 800);
+    }
+    if (Ctx->FbWidth >= 540 && Ctx->FbHeight >= 960) {
+        AddOneSourceMode(modeSet, modeSetIf, 540, 960);
+    }
+    if (Ctx->FbWidth >= 480 && Ctx->FbHeight >= 640) {
+        AddOneSourceMode(modeSet, modeSetIf, 480, 640);
     }
 
     status = VidPnIf->pfnAssignSourceModeSet(VidPn, SourceId, modeSet);
@@ -1271,8 +1411,8 @@ static NTSTATUS APIENTRY SantoniSetVidPnSourceVisibility(
     ctx->SourceVisible = pArg->Visible;
     if (!pArg->Visible && ctx->FbVa) {
         RtlZeroMemory(ctx->FbVa, ctx->FbSize);
-    } else if (pArg->Visible && ctx->FbVa && ctx->ShadowFb) {
-        RtlCopyMemory(ctx->FbVa, ctx->ShadowFb, ctx->FbSize);
+    } else if (pArg->Visible) {
+        ctx->FullscreenPresent = TRUE;
     }
     return STATUS_SUCCESS;
 }
@@ -1309,10 +1449,43 @@ static NTSTATUS APIENTRY SantoniCommitVidPn(
 
     status = topoIf->pfnAcquireFirstPathInfo(topo, &path);
     if (NT_SUCCESS(status) && path) {
-        ctx->CurrentRotation = path->ContentTransformation.Rotation;
-        if (ctx->CurrentRotation == D3DKMDT_VPPR_UNPINNED ||
-            ctx->CurrentRotation == D3DKMDT_VPPR_UNINITIALIZED) {
-            ctx->CurrentRotation = D3DKMDT_VPPR_IDENTITY;
+        UINT newSrcW = ctx->FbWidth;
+        UINT newSrcH = ctx->FbHeight;
+        D3DKMDT_VIDPN_PRESENT_PATH_ROTATION newRot = path->ContentTransformation.Rotation;
+        D3DKMDT_HVIDPNSOURCEMODESET smSet = NULL;
+        CONST DXGK_VIDPNSOURCEMODESET_INTERFACE *smIf = NULL;
+        CONST D3DKMDT_VIDPN_SOURCE_MODE *pinnedSrc = NULL;
+
+        if (newRot == D3DKMDT_VPPR_UNPINNED || newRot == D3DKMDT_VPPR_UNINITIALIZED) {
+            newRot = D3DKMDT_VPPR_IDENTITY;
+        }
+
+        if (NT_SUCCESS(vidPnIf->pfnAcquireSourceModeSet(
+                pArg->hFunctionalVidPn, path->VidPnSourceId, &smSet, &smIf))) {
+            if (NT_SUCCESS(smIf->pfnAcquirePinnedModeInfo(smSet, &pinnedSrc)) && pinnedSrc) {
+                if (pinnedSrc->Type == D3DKMDT_RMT_GRAPHICS &&
+                    pinnedSrc->Format.Graphics.PrimSurfSize.cx > 0 &&
+                    pinnedSrc->Format.Graphics.PrimSurfSize.cx <= ctx->FbWidth &&
+                    pinnedSrc->Format.Graphics.PrimSurfSize.cy > 0 &&
+                    pinnedSrc->Format.Graphics.PrimSurfSize.cy <= ctx->FbHeight) {
+                    newSrcW = pinnedSrc->Format.Graphics.PrimSurfSize.cx;
+                    newSrcH = pinnedSrc->Format.Graphics.PrimSurfSize.cy;
+                }
+                smIf->pfnReleaseModeInfo(smSet, pinnedSrc);
+            }
+            vidPnIf->pfnReleaseSourceModeSet(pArg->hFunctionalVidPn, smSet);
+        }
+
+        if (newSrcW != ctx->SrcWidth || newSrcH != ctx->SrcHeight ||
+            newRot != ctx->CurrentRotation) {
+            ctx->SrcWidth = newSrcW;
+            ctx->SrcHeight = newSrcH;
+            ctx->DstOffX = ((ctx->FbWidth - newSrcW) / 2) & ~3U;
+            ctx->DstOffY = (ctx->FbHeight - newSrcH) / 2;
+            ctx->CurrentRotation = newRot;
+            if (ctx->FbVa && (newSrcW < ctx->FbWidth || newSrcH < ctx->FbHeight)) {
+                RtlZeroMemory(ctx->FbVa, ctx->FbSize);
+            }
         }
         ctx->FullscreenPresent = TRUE;
         topoIf->pfnReleasePathInfo(topo, path);
@@ -1326,13 +1499,19 @@ static NTSTATUS APIENTRY SantoniUpdateActiveVidPnPresentPath(
     _In_ CONST DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *CONST pArg)
 {
     PSANTONI_DEVICE_CONTEXT ctx = (PSANTONI_DEVICE_CONTEXT)MiniportDeviceContext;
+    D3DKMDT_VIDPN_PRESENT_PATH_ROTATION newRot;
     if (!ctx || !pArg) {
         return STATUS_INVALID_PARAMETER;
     }
-    ctx->CurrentRotation = pArg->VidPnPresentPathInfo.ContentTransformation.Rotation;
-    if (ctx->CurrentRotation == D3DKMDT_VPPR_UNPINNED ||
-        ctx->CurrentRotation == D3DKMDT_VPPR_UNINITIALIZED) {
-        ctx->CurrentRotation = D3DKMDT_VPPR_IDENTITY;
+    newRot = pArg->VidPnPresentPathInfo.ContentTransformation.Rotation;
+    if (newRot == D3DKMDT_VPPR_UNPINNED || newRot == D3DKMDT_VPPR_UNINITIALIZED) {
+        newRot = D3DKMDT_VPPR_IDENTITY;
+    }
+    if (newRot != ctx->CurrentRotation) {
+        ctx->CurrentRotation = newRot;
+        if (ctx->FbVa && (ctx->SrcWidth < ctx->FbWidth || ctx->SrcHeight < ctx->FbHeight)) {
+            RtlZeroMemory(ctx->FbVa, ctx->FbSize);
+        }
     }
     ctx->FullscreenPresent = TRUE;
     return STATUS_SUCCESS;
@@ -1394,6 +1573,7 @@ static NTSTATUS APIENTRY SantoniQueryVidPnHWCapability(
     }
     RtlZeroMemory(&pArg->VidPnHWCaps, sizeof(pArg->VidPnHWCaps));
     pArg->VidPnHWCaps.DriverRotation = 1;
+    pArg->VidPnHWCaps.DriverScaling = 1;
     return STATUS_SUCCESS;
 }
 
@@ -1403,69 +1583,157 @@ static NTSTATUS APIENTRY SantoniPresentDisplayOnly(
 {
     PSANTONI_DEVICE_CONTEXT ctx = (PSANTONI_DEVICE_CONTEXT)MiniportDeviceContext;
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot;
-    ULONG i;
+    LONG nativeW, nativeH, srcW, srcH, pitchPixels;
+    ULONG i, j, count;
+    RECT rects[64];
+    BOOLEAN useNeon = FALSE;
+    NTSTATUS status = STATUS_SUCCESS;
+#if SANTONI_USE_NEON
+    KFLOATING_SAVE fpSave;
+    BOOLEAN fpSaved = FALSE;
+#endif
 
     if (!ctx || !pArg || !ctx->FbVa) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (!pArg->pSource) {
+    if (!pArg->pSource || pArg->Pitch <= 0) {
         return STATUS_SUCCESS;
     }
+
+    nativeW = (LONG)ctx->SrcWidth;
+    nativeH = (LONG)ctx->SrcHeight;
+    if (nativeW <= 0 || nativeW > (LONG)ctx->FbWidth) nativeW = (LONG)ctx->FbWidth;
+    if (nativeH <= 0 || nativeH > (LONG)ctx->FbHeight) nativeH = (LONG)ctx->FbHeight;
 
     rot = ctx->CurrentRotation;
     if (rot == D3DKMDT_VPPR_UNINITIALIZED || rot == D3DKMDT_VPPR_UNPINNED) {
         rot = D3DKMDT_VPPR_IDENTITY;
     }
     if ((rot == D3DKMDT_VPPR_ROTATE90 || rot == D3DKMDT_VPPR_ROTATE270) &&
-        pArg->Pitch < (INT)(ctx->FbHeight * 4)) {
+        pArg->Pitch < (INT)(nativeH * 4)) {
         rot = D3DKMDT_VPPR_IDENTITY;
     }
+
+    pitchPixels = pArg->Pitch / 4;
+    srcW = (rot == D3DKMDT_VPPR_ROTATE90 || rot == D3DKMDT_VPPR_ROTATE270) ? nativeH : nativeW;
+    srcH = (rot == D3DKMDT_VPPR_ROTATE90 || rot == D3DKMDT_VPPR_ROTATE270) ? nativeW : nativeH;
+    if (srcW > pitchPixels) srcW = pitchPixels;
+
+#if SANTONI_USE_NEON
+    if (rot != D3DKMDT_VPPR_IDENTITY && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+        if (NT_SUCCESS(KeSaveFloatingPointState(&fpSave))) {
+            fpSaved = TRUE;
+            useNeon = TRUE;
+        }
+    }
+#endif
 
     __try {
         if (ctx->FullscreenPresent) {
             RECT fullRect;
             fullRect.left = 0;
             fullRect.top = 0;
-            if (rot == D3DKMDT_VPPR_ROTATE90 || rot == D3DKMDT_VPPR_ROTATE270) {
-                fullRect.right = (LONG)ctx->FbHeight;
-                fullRect.bottom = (LONG)ctx->FbWidth;
-                BltRectRotated(ctx, (PUCHAR)pArg->pSource, pArg->Pitch, &fullRect, rot);
-            } else if (rot == D3DKMDT_VPPR_ROTATE180) {
-                fullRect.right = (LONG)ctx->FbWidth;
-                fullRect.bottom = (LONG)ctx->FbHeight;
-                BltRectRotated(ctx, (PUCHAR)pArg->pSource, pArg->Pitch, &fullRect, rot);
-            } else {
-                fullRect.right = (LONG)ctx->FbWidth;
-                fullRect.bottom = (LONG)ctx->FbHeight;
+            fullRect.right = srcW;
+            fullRect.bottom = srcH;
+            if (rot == D3DKMDT_VPPR_IDENTITY) {
                 BltRectUnrotated(ctx, (PUCHAR)pArg->pSource, pArg->Pitch, &fullRect);
+            } else {
+                BltRectRotated(ctx, (PUCHAR)pArg->pSource, pArg->Pitch, &fullRect, rot, useNeon);
             }
             ctx->FullscreenPresent = FALSE;
-            return STATUS_SUCCESS;
-        }
+        } else {
+            ULONG totalIn = pArg->NumMoves + pArg->NumDirtyRects;
+            RECT bbox;
+            bbox.left = srcW;
+            bbox.top = srcH;
+            bbox.right = 0;
+            bbox.bottom = 0;
+            count = 0;
 
-        // Apply moves (copy from pSource DestRect directly for 100% glitch-free scrolling)
-        for (i = 0; i < pArg->NumMoves; i++) {
-            if (rot == D3DKMDT_VPPR_IDENTITY) {
-                BltRectUnrotated(ctx, (PUCHAR)pArg->pSource, pArg->Pitch, &pArg->pMoves[i].DestRect);
-            } else {
-                BltRectRotated(ctx, (PUCHAR)pArg->pSource, pArg->Pitch, &pArg->pMoves[i].DestRect, rot);
+            for (i = 0; i < totalIn; i++) {
+                RECT r = (i < pArg->NumMoves)
+                    ? pArg->pMoves[i].DestRect
+                    : pArg->pDirtyRect[i - pArg->NumMoves];
+                if (r.left < 0) r.left = 0;
+                if (r.top < 0) r.top = 0;
+                if (r.right > srcW) r.right = srcW;
+                if (r.bottom > srcH) r.bottom = srcH;
+                if (r.left >= r.right || r.top >= r.bottom) continue;
+
+                if (r.left < bbox.left) bbox.left = r.left;
+                if (r.top < bbox.top) bbox.top = r.top;
+                if (r.right > bbox.right) bbox.right = r.right;
+                if (r.bottom > bbox.bottom) bbox.bottom = r.bottom;
+
+                if (count < 64) {
+                    rects[count++] = r;
+                }
             }
-        }
 
-        // Apply dirty rects
-        for (i = 0; i < pArg->NumDirtyRects; i++) {
-            if (rot == D3DKMDT_VPPR_IDENTITY) {
-                BltRectUnrotated(ctx, (PUCHAR)pArg->pSource, pArg->Pitch, &pArg->pDirtyRect[i]);
-            } else {
-                BltRectRotated(ctx, (PUCHAR)pArg->pSource, pArg->Pitch, &pArg->pDirtyRect[i], rot);
+            if (bbox.left < bbox.right && bbox.top < bbox.bottom) {
+                ULONGLONG totalArea = 0;
+                ULONGLONG bboxArea = (ULONGLONG)(bbox.right - bbox.left) * (ULONGLONG)(bbox.bottom - bbox.top);
+                BOOLEAN useBbox = (totalIn > 64 || count > 16);
+
+                if (!useBbox) {
+                    for (i = 0; i < count; i++) {
+                        totalArea += (ULONGLONG)(rects[i].right - rects[i].left) *
+                                     (ULONGLONG)(rects[i].bottom - rects[i].top);
+                    }
+                    if (totalArea * 4ULL >= bboxArea * 3ULL && count > 2) {
+                        useBbox = TRUE;
+                    }
+                }
+
+                if (useBbox) {
+                    if (rot == D3DKMDT_VPPR_IDENTITY) {
+                        BltRectUnrotated(ctx, (PUCHAR)pArg->pSource, pArg->Pitch, &bbox);
+                    } else {
+                        BltRectRotated(ctx, (PUCHAR)pArg->pSource, pArg->Pitch, &bbox, rot, useNeon);
+                    }
+                } else {
+                    for (i = 0; i < count; i++) {
+                        BOOLEAN contained = FALSE;
+                        for (j = 0; j < count; j++) {
+                            if (i == j) continue;
+                            if (rects[j].left <= rects[i].left &&
+                                rects[j].top <= rects[i].top &&
+                                rects[j].right >= rects[i].right &&
+                                rects[j].bottom >= rects[i].bottom) {
+                                // Break ties for identical rects by keeping lower index
+                                if (j < i ||
+                                    rects[j].left != rects[i].left ||
+                                    rects[j].top != rects[i].top ||
+                                    rects[j].right != rects[i].right ||
+                                    rects[j].bottom != rects[i].bottom) {
+                                    contained = TRUE;
+                                    break;
+                                }
+                            }
+                        }
+                        if (contained) continue;
+
+                        if (rot == D3DKMDT_VPPR_IDENTITY) {
+                            BltRectUnrotated(ctx, (PUCHAR)pArg->pSource, pArg->Pitch, &rects[i]);
+                        } else {
+                            BltRectRotated(ctx, (PUCHAR)pArg->pSource, pArg->Pitch, &rects[i], rot, useNeon);
+                        }
+                    }
+                }
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return GetExceptionCode();
+        status = GetExceptionCode();
     }
 
-    return STATUS_SUCCESS;
+#if SANTONI_USE_NEON
+    if (fpSaved) {
+        KeRestoreFloatingPointState(&fpSave);
+    }
+#endif
+
+    return status;
 }
 
 static NTSTATUS APIENTRY SantoniStopDeviceAndReleasePostDisplayOwnership(
