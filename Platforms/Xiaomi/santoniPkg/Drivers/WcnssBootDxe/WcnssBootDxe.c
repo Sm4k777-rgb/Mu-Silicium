@@ -63,7 +63,9 @@
 #define GCC_CRYPTO_AHB_CBCR         0x01816024ULL
 #define GCC_APCS_CLK_BRANCH_VOTE    0x01845004ULL
 
-// TLMM WCNSS 5-wire GPIOs 39..43 (0x01000000 + 0x1000 * gpio)
+// TLMM WCNSS GPIOs on MSM8937/MSM8940 (santoni):
+// - GPIO 72..75: wcss_bt (func=1) — Bluetooth SSBI/DATA/CTL wires to WCN3620 IRIS!
+// - GPIO 76..80: wcss_wlan (func=1) — 5-wire WCNSS RF interface to WCN3620 IRIS!
 #define TLMM_GPIO_CFG(n)                  (0x01000000ULL + ((UINT64)(n) * 0x1000ULL))
 
 // SPMI Observer (read actual PM8937 L5/L7/L9/L19/RF_CLK2 hardware EN_CTL state)
@@ -774,8 +776,9 @@ TryBootWcnssFromRoot (
     SpmiReadRegByPpid (0x054, 0x46),
     SpmiReadRegByPpid (0x055, 0x46)
     ));
-  for (UINT32 g = 39; g <= 43; g++) {
-    MmioWrite32 ((UINTN)TLMM_GPIO_CFG (g), 0x00000087); // func=1, 6mA, pull-up
+  // Mux MSM8937/8940 WCNSS BT (GPIO 72..75) + 5-wire WLAN/IRIS (GPIO 76..80) to func=1, 6mA, pull-up
+  for (UINT32 g = 72; g <= 80; g++) {
+    MmioWrite32 ((UINTN)TLMM_GPIO_CFG (g), 0x00000087);
   }
   MicroSecondDelay (5000);
 
