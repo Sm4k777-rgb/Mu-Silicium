@@ -41,6 +41,11 @@
 #define FLASH_REG_EN_MODULE_CTRL    0x46U
 #define FLASH_REG_LED_STROBE_CTRL   0x47U
 #define FLASH_REG_LED_TMR_CTRL      0x48U
+#define FLASH_REG_HEADROOM          0x4AU
+#define FLASH_REG_STARTUP_DELAY     0x4BU
+#define FLASH_REG_CLAMP_CURR        0x4CU
+#define FLASH_REG_VREG_OK_FORCE     0x4FU
+#define FLASH_REG_SEC_ACCESS        0xD0U
 #define FLASH_REG_TORCH             0xE4U
 
 #define SANTONI_ESCAPE_MAGIC        0x544E4153UL  // "SANT"
@@ -251,13 +256,18 @@ static VOID FlashSetPower(PSANTONI_DEVICE_CONTEXT Ctx, BOOLEAN On)
         SpmiWriteByte(Ctx->FlashVa, FLASH_REG_MAX_CURR,        0x3F); // Max 1000 mA
         SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED0_CURR,       0x0F); // ~187 mA torch
         SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED1_CURR,       0x0F); // ~187 mA torch
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_CLAMP_CURR,      0x0F); // Clamp current
         SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED_TMR_CTRL,    0x00); // Continuous torch
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_HEADROOM,        0x03); // 300 mV headroom
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_VREG_OK_FORCE,   0x80); // Force VREG OK
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_SEC_ACCESS,      0xA5); // Unlock secure reg 0xE4!
         SpmiWriteByte(Ctx->FlashVa, FLASH_REG_TORCH,           0x80); // TORCH_ENABLE
-        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_EN_MODULE_CTRL,  0x80); // MODULE_ENABLE
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_EN_MODULE_CTRL,  0xE0); // MODULE_EN | LED0_EN | LED1_EN
         SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED_STROBE_CTRL, 0xC0); // SW strobe LED0+LED1
         Ctx->FlashOn = TRUE;
     } else {
         SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED_STROBE_CTRL, 0x00);
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_SEC_ACCESS,      0xA5);
         SpmiWriteByte(Ctx->FlashVa, FLASH_REG_TORCH,           0x00);
         SpmiWriteByte(Ctx->FlashVa, FLASH_REG_EN_MODULE_CTRL,  0x00);
         Ctx->FlashOn = FALSE;
