@@ -1,14 +1,19 @@
 //
-// SantoniWifi.c — Stage 1: WCN3620 (Pronto v3) HAL + DXE DMA Bring-up & 2.4 GHz Wi-Fi Scanner
+// SantoniWifi.c — v2.0.0: Full NDIS 6.20 Ethernet Miniport + WCN3620 (Pronto v3) 802.11 STA
+// Supports Scan, Open/WPA2-PSK (hardware AES-CCMP), TX/RX Ethernet over 802.11 LLC/SNAP
 // for Xiaomi Redmi 4X (santoni / MSM8940) — Windows 11 ARM64
 //
-// Based on upstream Linux drivers/net/wireless/ath/wcn36xx (hal.h, smd.c, dxe.h, dxe.c, txrx.c).
-//
 
-#include <ntddk.h>
+#define NDIS_MINIPORT_DRIVER 1
+#define NDIS620_MINIPORT     1
+
+#include <ndis.h>
 #include "SantoniWifi.h"
 
 #define SANTONI_WIFI_TAG            'fWnS'
+#define SANTONI_MAX_ETH_FRAME       1514UL
+#define SANTONI_MTU                 1500UL
+#define SANTONI_LINK_SPEED          72000000ULL // 72 Mbps (802.11n 20MHz)
 
 // Physical MMIO addresses (MSM8940 / santoni)
 #define SMEM_PHYS_BASE              0x86300000ULL
@@ -17,13 +22,12 @@
 #define APCS_IPC_PHYS_SIZE          0x00001000UL
 #define APCS_IPC_OFFSET             0x08UL
 #define APCS_IPC_WCNSS_SMD_BIT      (1UL << 17)
-
 #define DXE_PHYS_BASE               0x0A202000ULL
 #define DXE_PHYS_SIZE               0x00001000UL
 #define CCU_PHYS_BASE               0x0A204000ULL
 #define CCU_PHYS_SIZE               0x00002000UL
 
-// SMD constants (supports both 40-byte and 88-byte channel info)
+// SMD constants
 #define SMD_STATE_CLOSED            0U
 #define SMD_STATE_OPENING           1U
 #define SMD_STATE_OPENED            2U
@@ -51,20 +55,52 @@
 #define SMD_W_HALF_SIZE             44U
 #define SMD_PKT_HDR_SIZE            20U
 
-// WCN36XX HAL constants (from Linux wcn36xx/hal.h)
+// WCN36XX HAL Message IDs
 #define WCN36XX_HAL_START_REQ           0U
 #define WCN36XX_HAL_STOP_REQ            2U
 #define WCN36XX_HAL_INIT_SCAN_REQ       4U
 #define WCN36XX_HAL_START_SCAN_REQ      6U
 #define WCN36XX_HAL_END_SCAN_REQ        8U
 #define WCN36XX_HAL_FINISH_SCAN_REQ     10U
+#define WCN36XX_HAL_CONFIG_STA_REQ      12U
+#define WCN36XX_HAL_DELETE_STA_REQ      14U
+#define WCN36XX_HAL_CONFIG_BSS_REQ      16U
+#define WCN36XX_HAL_DELETE_BSS_REQ      18U
+#define WCN36XX_HAL_JOIN_REQ            20U
+#define WCN36XX_HAL_SET_BSSKEY_REQ      24U
+#define WCN36XX_HAL_SET_STAKEY_REQ      26U
+#define WCN36XX_HAL_CH_SWITCH_REQ       42U
+#define WCN36XX_HAL_SET_LINK_ST_REQ     44U
 #define WCN36XX_HAL_DOWNLOAD_NV_REQ     55U
+#define WCN36XX_HAL_ADD_STA_SELF_REQ    125U
+#define WCN36XX_HAL_DEL_STA_SELF_REQ    127U
 
 #define HAL_SYS_MODE_SCAN               2UL
+#define WCN36XX_HAL_LINK_IDLE_STATE     0UL
+#define WCN36XX_HAL_LINK_PREASSOC_STATE 1UL
+#define WCN36XX_HAL_LINK_POSTASSOC_STATE 2UL
+#define WCN36XX_HAL_ED_NONE             0UL
+#define WCN36XX_HAL_ED_CCMP             4UL
+#define WCN36XX_HAL_RX_ONLY             1UL
+#define WCN36XX_HAL_TX_RX               2UL
+#define WCN36XX_HAL_STA_INVALID_IDX     0xFFU
+#define WCN36XX_HAL_BSS_INVALID_IDX     0xFFU
+#define WCN36XX_DIFF_STA_PARAMS_V1_NOVHT 10UL
+#define WCN36XX_DIFF_BSS_PARAMS_V1_NOVHT 12UL
+
 #define WCN36XX_NV_FRAGMENT_SIZE        3072UL
 #define WCN36XX_HAL_BUF_SIZE            4096UL
 
-// Pronto v3 DXE register offsets & flags (from Linux wcn36xx/dxe.h)
+// TX BD constants
+#define WCN36XX_BMU_WQ_TX               25UL
+#define WCN36XX_TX_B_WQ_ID              0xAUL
+#define WCN36XX_TX_U_WQ_ID              0x9UL
+#define WCN36XX_BD_RATE_DATA            0UL
+#define WCN36XX_BD_RATE_MGMT            2UL
+#define WCN36XX_BD_RATE_CTRL            3UL
+#define WCN36XX_TXBD_SSN_FILL_DPU_NON_QOS 1UL
+
+// Pronto v3 DXE register offsets & flags
 #define WCN36XX_CCU_DXE_INT_SELECT_PRONTO   0x10DCUL
 #define WCN36XX_DXE_REG_CSR_RESET           0x0000UL
 #define WCN36XX_DXE_ENCH_ADDR               0x0004UL
@@ -120,6 +156,24 @@
     WCN36xx_DXE_CTRL_BTHLD_SEL(7) | WCN36xx_DXE_CTRL_PRIO(6) | WCN36xx_DXE_CTRL_INT | \
     WCN36xx_DXE_CTRL_SWAP | WCN36xx_DXE_CTRL_ENDIANNESS)
 
+#define WCN36XX_DXE_CTRL_TX_H_BD  (WCN36xx_DXE_CTRL_VLD | WCN36xx_DXE_CTRL_XTYPE(2) | \
+    WCN36xx_DXE_CTRL_DIQ | WCN36xx_DXE_CTRL_BTHLD_SEL(7) | WCN36xx_DXE_CTRL_PRIO(6) | \
+    WCN36xx_DXE_CTRL_SWAP | WCN36xx_DXE_CTRL_ENDIANNESS)
+
+#define WCN36XX_DXE_CTRL_TX_H_SKB (WCN36xx_DXE_CTRL_VLD | WCN36xx_DXE_CTRL_XTYPE(2) | \
+    WCN36xx_DXE_CTRL_EOP | WCN36xx_DXE_CTRL_DIQ | WCN36xx_DXE_CTRL_BTHLD_SEL(7) | \
+    WCN36xx_DXE_CTRL_PRIO(6) | WCN36xx_DXE_CTRL_INT | WCN36xx_DXE_CTRL_SWAP | \
+    WCN36xx_DXE_CTRL_ENDIANNESS)
+
+#define WCN36XX_DXE_CTRL_TX_L_BD  (WCN36xx_DXE_CTRL_VLD | WCN36xx_DXE_CTRL_XTYPE(2) | \
+    WCN36xx_DXE_CTRL_DIQ | WCN36xx_DXE_CTRL_BTHLD_SEL(5) | WCN36xx_DXE_CTRL_PRIO(4) | \
+    WCN36xx_DXE_CTRL_SWAP | WCN36xx_DXE_CTRL_ENDIANNESS)
+
+#define WCN36XX_DXE_CTRL_TX_L_SKB (WCN36xx_DXE_CTRL_VLD | WCN36xx_DXE_CTRL_XTYPE(2) | \
+    WCN36xx_DXE_CTRL_EOP | WCN36xx_DXE_CTRL_DIQ | WCN36xx_DXE_CTRL_BTHLD_SEL(5) | \
+    WCN36xx_DXE_CTRL_PRIO(4) | WCN36xx_DXE_CTRL_INT | WCN36xx_DXE_CTRL_SWAP | \
+    WCN36xx_DXE_CTRL_ENDIANNESS)
+
 #define WCN36XX_DXE_CTRL_RX_L (WCN36xx_DXE_CTRL_VLD | WCN36xx_DXE_CTRL_XTYPE(3) | \
     WCN36xx_DXE_CTRL_EOP | WCN36xx_DXE_CTRL_SIQ | WCN36xx_DXE_CTRL_PDU_REL | \
     WCN36xx_DXE_CTRL_BTHLD_SEL(6) | WCN36xx_DXE_CTRL_PRIO(5) | WCN36xx_DXE_CTRL_INT | \
@@ -140,143 +194,309 @@
     (8UL << 9) | (6UL << 13) | (1UL << 17) | (1UL << 18) | (1UL << 19) | \
     (1UL << 20) | (1UL << 21) | (3UL << 22) | (1UL << 26) | (1UL << 31))
 
+#define WCN36XX_DXE_CH_DEFAULT_CTL_TX_L ( \
+    (1UL << 0) | (2UL << 1) | (1UL << 3) | (1UL << 6) | (1UL << 8) | \
+    (5UL << 9) | (4UL << 13) | (1UL << 17) | (1UL << 18) | (1UL << 19) | \
+    (1UL << 20) | (1UL << 21) | (0UL << 22) | (1UL << 26) | (1UL << 31))
+
+#define WCN36XX_DXE_CH_DEFAULT_CTL_TX_H ( \
+    (1UL << 0) | (2UL << 1) | (1UL << 3) | (1UL << 6) | (1UL << 8) | \
+    (7UL << 9) | (6UL << 13) | (1UL << 17) | (1UL << 18) | (1UL << 19) | \
+    (1UL << 20) | (1UL << 21) | (4UL << 22) | (1UL << 26) | (1UL << 31))
+
 #define RX_LOW_DESC_NUM             32UL
 #define RX_HIGH_DESC_NUM            32UL
-#define TX_LOW_DESC_NUM             16UL
-#define TX_HIGH_DESC_NUM            8UL
-#define RX_BUF_STRIDE               4096UL // 0xF20 max packet fits easily in 4 KB aligned buffer
+#define TX_LOW_DESC_NUM             64UL   // 32 TX pairs
+#define TX_HIGH_DESC_NUM            16UL   // 8 TX pairs
+#define RX_BUF_STRIDE               4096UL
+#define TX_BD_STRIDE                128UL
+#define TX_BUF_STRIDE               2048UL
+#define EAPOL_QUEUE_SIZE            8UL
 
 #pragma pack(push, 1)
 typedef struct _SMEM_PTABLE_ENTRY {
-    ULONG  Offset;
-    ULONG  Size;
-    ULONG  Flags;
-    USHORT Host0;
-    USHORT Host1;
-    ULONG  Cacheline;
-    ULONG  Reserved[7];
+    ULONG Offset, Size, Flags; USHORT Host0, Host1; ULONG Cacheline, Reserved[7];
 } SMEM_PTABLE_ENTRY;
 
 typedef struct _SMEM_PTABLE {
-    ULONG             Magic;
-    ULONG             Version;
-    ULONG             NumEntries;
-    ULONG             Reserved[5];
+    ULONG Magic, Version, NumEntries, Reserved[5];
     SMEM_PTABLE_ENTRY Entries[16];
 } SMEM_PTABLE;
 
 typedef struct _SMEM_PARTITION_HEADER {
-    ULONG  Magic;
-    USHORT Host0;
-    USHORT Host1;
-    ULONG  Size;
-    ULONG  OffsetFreeUncached;
-    ULONG  OffsetFreeCached;
-    ULONG  Reserved[3];
+    ULONG Magic; USHORT Host0, Host1; ULONG Size, OffsetFreeUncached, OffsetFreeCached, Reserved[3];
 } SMEM_PARTITION_HEADER;
 
 typedef struct _SMEM_PRIVATE_ENTRY {
-    USHORT Canary;
-    USHORT Item;
-    ULONG  Size;
-    USHORT PaddingData;
-    USHORT PaddingHdr;
-    ULONG  Reserved;
+    USHORT Canary, Item; ULONG Size; USHORT PaddingData, PaddingHdr; ULONG Reserved;
 } SMEM_PRIVATE_ENTRY;
 
 typedef struct _SMD_ALLOC_ENTRY {
-    CHAR  Name[20];
-    ULONG Cid;
-    ULONG Flags;
-    ULONG RefCount;
+    CHAR Name[20]; ULONG Cid, Flags, RefCount;
 } SMD_ALLOC_ENTRY;
 
 typedef struct _WCN36XX_DXE_DESC {
-    ULONG Ctrl;
-    ULONG FrLen;
-    ULONG SrcAddrL;
-    ULONG DstAddrL;
-    ULONG PhyNextL;
-    ULONG SrcAddrH;
-    ULONG DstAddrH;
-    ULONG PhyNextH;
+    ULONG Ctrl, FrLen, SrcAddrL, DstAddrL, PhyNextL, SrcAddrH, DstAddrH, PhyNextH;
 } WCN36XX_DXE_DESC;
 
 typedef struct _HAL_MSG_HDR {
-    USHORT MsgType;
-    USHORT MsgVersion;
+    USHORT MsgType, MsgVersion;
     ULONG  Len;
 } HAL_MSG_HDR;
 
 typedef struct _HAL_CFG_TLV {
-    USHORT Id;
-    USHORT Len;
-    USHORT PadBytes;
-    USHORT Reserve;
+    USHORT Id, Len, PadBytes, Reserve;
     ULONG  Value;
 } HAL_CFG_TLV;
 
 typedef struct _HAL_START_REQ {
     HAL_MSG_HDR Hdr;
-    ULONG       DriverType; // 0 = PRODUCTION
-    ULONG       CfgLen;
+    ULONG       DriverType, CfgLen;
 } HAL_START_REQ;
 
 typedef struct _HAL_START_RSP {
     HAL_MSG_HDR Hdr;
-    USHORT      Status;
-    UCHAR       Stations;
-    UCHAR       Bssids;
-    UCHAR       Revision;
-    UCHAR       Version;
-    UCHAR       Minor;
-    UCHAR       Major;
-    CHAR        CrmVersion[64];
-    CHAR        WlanVersion[64];
+    USHORT Status;
+    UCHAR  Stations, Bssids, Revision, Version, Minor, Major;
+    CHAR   CrmVersion[64], WlanVersion[64];
 } HAL_START_RSP;
 
 typedef struct _HAL_DOWNLOAD_NV_REQ {
     HAL_MSG_HDR Hdr;
-    USHORT      FragNumber;
-    USHORT      LastFragment;
-    ULONG       NvImgBufferSize;
+    USHORT FragNumber, LastFragment;
+    ULONG  NvImgBufferSize;
 } HAL_DOWNLOAD_NV_REQ;
+
+typedef struct _HAL_ADD_STA_SELF_REQ {
+    HAL_MSG_HDR Hdr;
+    UCHAR SelfAddr[6];
+    ULONG Status;
+} HAL_ADD_STA_SELF_REQ;
+
+typedef struct _HAL_ADD_STA_SELF_RSP {
+    HAL_MSG_HDR Hdr;
+    ULONG Status;
+    UCHAR SelfStaIndex, DpuIndex, DpuSignature;
+} HAL_ADD_STA_SELF_RSP;
 
 typedef struct _HAL_INIT_SCAN_REQ {
     HAL_MSG_HDR Hdr;
-    ULONG       Mode;          // 2 = HAL_SYS_MODE_SCAN
-    UCHAR       Bssid[6];
-    UCHAR       Notify;
-    UCHAR       FrameType;
-    UCHAR       FrameLen;
-    UCHAR       MacMgmtHdr[24];
-    UCHAR       BssIndex[2];
-    UCHAR       ActiveBssCount;
+    ULONG Mode;
+    UCHAR Bssid[6], Notify, FrameType, FrameLen, MacMgmtHdr[24], BssIndex[2], ActiveBssCount;
 } HAL_INIT_SCAN_REQ;
 
 typedef struct _HAL_START_SCAN_REQ {
     HAL_MSG_HDR Hdr;
-    UCHAR       ScanChannel;
+    UCHAR ScanChannel;
 } HAL_START_SCAN_REQ;
 
 typedef struct _HAL_END_SCAN_REQ {
     HAL_MSG_HDR Hdr;
-    UCHAR       ScanChannel;
+    UCHAR ScanChannel;
 } HAL_END_SCAN_REQ;
 
 typedef struct _HAL_FINISH_SCAN_REQ {
     HAL_MSG_HDR Hdr;
-    ULONG       Mode;          // 2 = HAL_SYS_MODE_SCAN
-    UCHAR       OperChannel;
-    ULONG       CbState;       // 0 = PHY_SINGLE_CHANNEL_CENTERED
-    UCHAR       Bssid[6];
-    UCHAR       Notify;
-    UCHAR       FrameType;
-    UCHAR       FrameLen;
-    UCHAR       MacMgmtHdr[24];
-    UCHAR       BssIndex[2];
-    UCHAR       ActiveBssCount;
+    ULONG Mode;
+    UCHAR OperChannel;
+    ULONG CbState;
+    UCHAR Bssid[6], Notify, FrameType, FrameLen, MacMgmtHdr[24], BssIndex[2], ActiveBssCount;
 } HAL_FINISH_SCAN_REQ;
+
+typedef struct _HAL_SWITCH_CHANNEL_REQ {
+    HAL_MSG_HDR Hdr;
+    UCHAR ChannelNumber;
+    UCHAR LocalPowerConstraint;
+    ULONG SecondaryChannelOffset;
+    UCHAR TxMgmtPower;
+    UCHAR MaxTxPower;
+    UCHAR SelfStaMac[6];
+    UCHAR Bssid[6];
+} HAL_SWITCH_CHANNEL_REQ;
+
+typedef struct _HAL_SET_LINK_ST_REQ {
+    HAL_MSG_HDR Hdr;
+    UCHAR Bssid[6];
+    ULONG State;
+    UCHAR SelfMac[6];
+} HAL_SET_LINK_ST_REQ;
+
+typedef struct _HAL_JOIN_REQ {
+    HAL_MSG_HDR Hdr;
+    UCHAR Bssid[6];
+    UCHAR Channel;
+    UCHAR SelfStaMac[6];
+    UCHAR LocalPowerConstraint;
+    ULONG SecondaryChannelOffset;
+    ULONG LinkState;
+    CHAR  MaxTxPower;
+} HAL_JOIN_REQ;
+
+typedef struct _HAL_DELETE_BSS_REQ {
+    HAL_MSG_HDR Hdr;
+    UCHAR BssIndex;
+} HAL_DELETE_BSS_REQ;
+
+typedef struct _HAL_DELETE_STA_REQ {
+    HAL_MSG_HDR Hdr;
+    UCHAR StaIndex;
+} HAL_DELETE_STA_REQ;
+
+typedef struct _HAL_MAC_SSID {
+    UCHAR Length;
+    UCHAR Ssid[32];
+} HAL_MAC_SSID;
+
+typedef struct _HAL_RATE_SET {
+    UCHAR NumRates;
+    UCHAR Rate[12];
+} HAL_RATE_SET;
+
+typedef struct _HAL_EDCA_PARAM {
+    UCHAR Aci, Cw;
+    USHORT TxopLimit;
+} HAL_EDCA_PARAM;
+
+typedef struct _HAL_KEYS {
+    UCHAR  Id;
+    UCHAR  Unicast;
+    ULONG  Direction;
+    UCHAR  Rsc[16];
+    UCHAR  PaeRole;
+    USHORT Length;
+    UCHAR  Key[32];
+} HAL_KEYS;
+
+typedef struct _HAL_SET_STA_KEY_PARAMS {
+    USHORT   StaIndex;
+    ULONG    EncType;
+    ULONG    WepType;
+    UCHAR    DefWepIdx;
+    HAL_KEYS Key[4];
+    UCHAR    SingleTidRc;
+} HAL_SET_STA_KEY_PARAMS;
+
+typedef struct _HAL_SET_STA_KEY_REQ {
+    HAL_MSG_HDR            Hdr;
+    HAL_SET_STA_KEY_PARAMS Params;
+} HAL_SET_STA_KEY_REQ;
+
+typedef struct _HAL_SET_BSS_KEY_REQ {
+    HAL_MSG_HDR Hdr;
+    UCHAR       BssIdx;
+    ULONG       EncType;
+    UCHAR       NumKeys;
+    HAL_KEYS    Keys[4];
+    UCHAR       SingleTidRc;
+} HAL_SET_BSS_KEY_REQ;
+
+typedef struct _HAL_SUPPORTED_RATES_V1 {
+    ULONG  OpRateMode;          // 0=11B, 1=11A, 2=11G, 3=11N
+    USHORT DsssRates[4];
+    USHORT OfdmRates[8];
+    USHORT LegacyRates[3];
+    USHORT Reserved;
+    ULONG  EnhancedRateBitmap;
+    UCHAR  SupportedMcsSet[16];
+    USHORT RxHighestDataRate;
+    USHORT VhtRxMcsMap;
+    USHORT VhtRxHighestDataRate;
+    USHORT VhtTxMcsMap;
+    USHORT VhtTxHighestDataRate;
+} HAL_SUPPORTED_RATES_V1;
+
+typedef struct _HAL_CONFIG_STA_PARAMS_V1 {
+    UCHAR  Bssid[6];
+    USHORT Aid;
+    UCHAR  Type;
+    UCHAR  ShortPreambleSupported;
+    UCHAR  Mac[6];
+    USHORT ListenInterval;
+    UCHAR  WmmEnabled;
+    UCHAR  HtCapable;
+    UCHAR  TxChannelWidthSet;
+    UCHAR  RifsMode;
+    UCHAR  LsigTxopProtection;
+    UCHAR  MaxAmpduSize;
+    UCHAR  MaxAmpduDensity;
+    UCHAR  MaxAmsduSize;
+    UCHAR  Sgi40Mhz;
+    UCHAR  Sgi20Mhz;
+    UCHAR  Rmf;
+    ULONG  EncryptType;
+    UCHAR  Action;
+    UCHAR  Uapsd;
+    UCHAR  MaxSpLen;
+    UCHAR  GreenFieldCapable;
+    ULONG  MimoPs;
+    UCHAR  DelayedBaSupport;
+    UCHAR  MaxAmpduDuration;
+    UCHAR  DsssCckMode40Mhz;
+    UCHAR  StaIndex;
+    UCHAR  BssidIndex;
+    UCHAR  P2p;
+    UCHAR  LdpcVhtFlags;
+    HAL_SUPPORTED_RATES_V1 SupportedRates;
+    UCHAR  VhtCapable;
+    UCHAR  VhtTxChannelWidthSet;
+} HAL_CONFIG_STA_PARAMS_V1;
+
+typedef struct _HAL_CONFIG_STA_REQ_V1 {
+    HAL_MSG_HDR              Hdr;
+    HAL_CONFIG_STA_PARAMS_V1 StaParams;
+} HAL_CONFIG_STA_REQ_V1;
+
+typedef struct _HAL_CONFIG_STA_RSP {
+    HAL_MSG_HDR Hdr;
+    ULONG Status;
+    UCHAR StaIndex, BssidIndex, DpuIndex, BcastDpuIndex, BcastMgmtDpuIdx;
+    UCHAR UcUcastSig, UcBcastSig, UcMgmtSig, P2p;
+} HAL_CONFIG_STA_RSP;
+
+typedef struct _HAL_CONFIG_BSS_PARAMS_V1 {
+    UCHAR  Bssid[6];
+    UCHAR  SelfMacAddr[6];
+    ULONG  BssType;
+    UCHAR  OperMode;
+    ULONG  NwType;
+    UCHAR  ShortSlotTimeSupported;
+    UCHAR  LlaCoexist, LlbCoexist, LlgCoexist, Ht20Coexist, LlnNonGfCoexist;
+    UCHAR  LsigTxOpProtectionFullSupport, RifsMode;
+    USHORT BeaconInterval;
+    UCHAR  DtimPeriod, TxChannelWidthSet, OperChannel, ExtChannel, Reserved;
+    HAL_MAC_SSID Ssid;
+    UCHAR  Action;
+    HAL_RATE_SET RateSet;
+    UCHAR  Ht, ObssProtEnabled, Rmf;
+    ULONG  HtOperMode;
+    UCHAR  DualCtsProtection, MaxProbeRespRetryLimit, HiddenSsid, ProxyProbeResp;
+    UCHAR  EdcaParamsValid;
+    HAL_EDCA_PARAM Acbe, Acbk, Acvi, Acvo;
+    UCHAR  ExtSetStaKeyParamValid;
+    HAL_SET_STA_KEY_PARAMS ExtSetStaKeyParam;
+    UCHAR  Persona;
+    UCHAR  SpectrumMgtEnable;
+    CHAR   TxMgmtPower;
+    CHAR   MaxTxPower;
+    HAL_CONFIG_STA_PARAMS_V1 Sta;
+    UCHAR  VhtCapable;
+    UCHAR  VhtTxChannelWidthSet;
+} HAL_CONFIG_BSS_PARAMS_V1;
+
+typedef struct _HAL_CONFIG_BSS_REQ_V1 {
+    HAL_MSG_HDR              Hdr;
+    HAL_CONFIG_BSS_PARAMS_V1 BssParams;
+} HAL_CONFIG_BSS_REQ_V1;
+
+typedef struct _HAL_CONFIG_BSS_RSP {
+    HAL_MSG_HDR Hdr;
+    ULONG Status;
+    UCHAR BssIndex, DpuDescIndex, UcastDpuSignature;
+    UCHAR BcastDpuDescIdx, BcastDpuSignature, MgmtDpuDescIdx, MgmtDpuSignature;
+    UCHAR BssStaIndex, BssSelfStaIndex, BssBcastStaIdx;
+    UCHAR Mac[6];
+    CHAR  TxMgmtPower;
+} HAL_CONFIG_BSS_RSP;
 #pragma pack(pop)
 
 typedef struct _SMD_CHANNEL {
@@ -295,83 +515,137 @@ typedef struct _DXE_RING {
     ULONG             DescsPhys;
     PUCHAR            Bufs;
     ULONG             BufsPhys;
+    PUCHAR            BdBufs;      // TX only
+    ULONG             BdBufsPhys;  // TX only
     ULONG             Count;
     ULONG             Head;
 } DXE_RING;
 
-typedef struct _SANTONI_WIFI_EXT {
-    PDEVICE_OBJECT LowerDevice;
-    PDEVICE_OBJECT Pdo;
+typedef struct _SANTONI_WIFI_ADAPTER {
+    NDIS_HANDLE    MiniportHandle;
+    NDIS_HANDLE    NblPool;
 
     PUCHAR         SmemBase;
     PUCHAR         ApcsIpcBase;
     PUCHAR         DxeBase;
     PUCHAR         CcuBase;
-
     SMD_CHANNEL    WlanCtrl;
 
     DXE_RING       TxLow;
     DXE_RING       TxHigh;
     DXE_RING       RxLow;
     DXE_RING       RxHigh;
+    KSPIN_LOCK     TxLock;
 
     PUCHAR         HalBuf;
     FAST_MUTEX     OpMutex;
 
+    // Self & BSS/STA hardware indices
+    UCHAR          SelfMac[6];
+    UCHAR          SelfStaIndex;
+    UCHAR          SelfDpuDescIdx;
+    UCHAR          SelfDpuSign;
+
+    UCHAR          BssIndex;
+    UCHAR          BssStaIndex;
+    UCHAR          BssDpuDescIdx;
+    UCHAR          BssUcastSign;
+    UCHAR          StaIndex;
+    UCHAR          StaDpuDescIdx;
+    UCHAR          StaUcastSign;
+
+    ULONG          EncryptType;
+    BOOLEAN        DataEncrypted;
+    USHORT         TxSeqNum;
+
+    // Auth / Assoc wait events
+    KEVENT         AuthEvent;
+    USHORT         AuthStatus;
+    BOOLEAN        WaitingAuth;
+
+    KEVENT         AssocEvent;
+    USHORT         AssocStatus;
+    USHORT         AssocAid;
+    BOOLEAN        WaitingAssoc;
+
+    // Active scan collection
+    BOOLEAN                   Scanning;
+    UCHAR                     ScanChannel;
+    SANTONI_WIFI_SCAN_RESULT *ScanTarget;
+
+    // EAPOL RX queue (protected by EapolLock)
+    KSPIN_LOCK                EapolLock;
+    SANTONI_WIFI_EAPOL_FRAME  EapolQ[EAPOL_QUEUE_SIZE];
+    ULONG                     EapolHead;
+    ULONG                     EapolTail;
+
+    // NDIS state
+    ULONG          PacketFilter;
+    BOOLEAN        Paused;
+    volatile LONG  OutstandingRxNbls;
+
+    // Background polling thread
+    BOOLEAN        StopThread;
+    PETHREAD       PollThreadObj;
+
     SANTONI_WIFI_STATUS Status;
-    BOOLEAN             Started;
-} SANTONI_WIFI_EXT, *PSANTONI_WIFI_EXT;
+} SANTONI_WIFI_ADAPTER, *PSANTONI_WIFI_ADAPTER;
+
+static NDIS_HANDLE           gMiniportDriverHandle = NULL;
+static NDIS_HANDLE           gControlDeviceHandle  = NULL;
+static PDEVICE_OBJECT        gControlDeviceObject  = NULL;
+static PSANTONI_WIFI_ADAPTER gAdapter              = NULL;
 
 static const struct { USHORT Id; ULONG Val; } gWcn3620CfgVals[] = {
-    { 1,   1 },      // CURRENT_TX_ANTENNA
-    { 2,   1 },      // CURRENT_RX_ANTENNA
-    { 3,   0 },      // LOW_GAIN_OVERRIDE
-    { 4,   785 },    // POWER_STATE_PER_CHAIN
-    { 5,   5 },      // CAL_PERIOD
-    { 6,   1 },      // CAL_CONTROL
-    { 7,   0 },      // PROXIMITY
-    { 8,   3 },      // NETWORK_DENSITY
-    { 9,   6000 },   // MAX_MEDIUM_TIME
-    { 10,  64 },     // MAX_MPDUS_IN_AMPDU
-    { 11,  2347 },   // RTS_THRESHOLD
-    { 12,  15 },     // SHORT_RETRY_LIMIT
-    { 13,  15 },     // LONG_RETRY_LIMIT
-    { 14,  8000 },   // FRAGMENTATION_THRESHOLD
-    { 15,  5 },      // DYNAMIC_THRESHOLD_ZERO
-    { 16,  10 },     // DYNAMIC_THRESHOLD_ONE
-    { 17,  15 },     // DYNAMIC_THRESHOLD_TWO
-    { 18,  0 },      // FIXED_RATE
-    { 19,  4 },      // RETRYRATE_POLICY
-    { 20,  0 },      // RETRYRATE_SECONDARY
-    { 21,  0 },      // RETRYRATE_TERTIARY
-    { 22,  5 },      // FORCE_POLICY_PROTECTION
-    { 23,  1 },      // FIXED_RATE_MULTICAST_24GHZ
-    { 24,  5 },      // FIXED_RATE_MULTICAST_5GHZ
-    { 26,  5 },      // DEFAULT_RATE_INDEX_5GHZ
-    { 27,  40 },     // MAX_BA_SESSIONS
-    { 28,  200 },    // PS_DATA_INACTIVITY_TIMEOUT
-    { 29,  1 },      // PS_ENABLE_BCN_FILTER
-    { 30,  1 },      // PS_ENABLE_RSSI_MONITOR
-    { 31,  20 },     // NUM_BEACON_PER_RSSI_AVERAGE
-    { 32,  10 },     // STATS_PERIOD
-    { 33,  30000 },  // CFP_MAX_DURATION
-    { 34,  0 },      // FRAME_TRANS_ENABLED
-    { 40,  128 },    // BA_THRESHOLD_HIGH
-    { 41,  2560 },   // MAX_BA_BUFFERS
-    { 57,  0 },      // DYNAMIC_PS_POLL_VALUE
-    { 64,  1 },      // TX_PWR_CTRL_ENABLE
-    { 75,  1 },      // ENABLE_CLOSE_LOOP
-    { 99,  0 },      // ENABLE_LPWR_IMG_TRANSITION
-    { 87,  120000 }, // BTC_STATIC_LEN_LE_BT
-    { 91,  30000 },  // BTC_STATIC_LEN_LE_WLAN
-    { 98,  10 },     // MAX_ASSOC_LIMIT
-    { 100, 0 },      // ENABLE_MCC_ADAPTIVE_SCHEDULER
-    { 210, 133 },    // ENABLE_DYNAMIC_RA_START_RATE
-    { 215, 1000 }    // LINK_FAIL_TX_CNT
+    { 1, 1 }, { 2, 1 }, { 3, 0 }, { 4, 785 }, { 5, 5 }, { 6, 1 }, { 7, 0 }, { 8, 3 },
+    { 9, 6000 }, { 10, 64 }, { 11, 2347 }, { 12, 15 }, { 13, 15 }, { 14, 8000 },
+    { 15, 5 }, { 16, 10 }, { 17, 15 }, { 18, 0 }, { 19, 4 }, { 20, 0 }, { 21, 0 },
+    { 22, 5 }, { 23, 1 }, { 24, 5 }, { 26, 5 }, { 27, 40 }, { 28, 200 }, { 29, 1 },
+    { 30, 1 }, { 31, 20 }, { 32, 10 }, { 33, 30000 }, { 34, 0 }, { 40, 128 },
+    { 41, 2560 }, { 57, 0 }, { 64, 1 }, { 75, 1 }, { 99, 0 }, { 87, 120000 },
+    { 91, 30000 }, { 98, 10 }, { 100, 0 }, { 210, 133 }, { 215, 1000 }
+};
+
+static const NDIS_OID gSupportedOids[] = {
+    OID_GEN_SUPPORTED_LIST,
+    OID_GEN_HARDWARE_STATUS,
+    OID_GEN_MEDIA_SUPPORTED,
+    OID_GEN_MEDIA_IN_USE,
+    OID_GEN_MAXIMUM_LOOKAHEAD,
+    OID_GEN_MAXIMUM_FRAME_SIZE,
+    OID_GEN_LINK_SPEED,
+    OID_GEN_TRANSMIT_BUFFER_SPACE,
+    OID_GEN_RECEIVE_BUFFER_SPACE,
+    OID_GEN_TRANSMIT_BLOCK_SIZE,
+    OID_GEN_RECEIVE_BLOCK_SIZE,
+    OID_GEN_VENDOR_ID,
+    OID_GEN_VENDOR_DESCRIPTION,
+    OID_GEN_VENDOR_DRIVER_VERSION,
+    OID_GEN_CURRENT_PACKET_FILTER,
+    OID_GEN_CURRENT_LOOKAHEAD,
+    OID_GEN_DRIVER_VERSION,
+    OID_GEN_MAXIMUM_TOTAL_SIZE,
+    OID_GEN_MAC_OPTIONS,
+    OID_GEN_MEDIA_CONNECT_STATUS,
+    OID_GEN_MAXIMUM_SEND_PACKETS,
+    OID_GEN_XMIT_OK,
+    OID_GEN_RCV_OK,
+    OID_GEN_XMIT_ERROR,
+    OID_GEN_RCV_ERROR,
+    OID_GEN_RCV_NO_BUFFER,
+    OID_GEN_STATISTICS,
+    OID_GEN_LINK_STATE,
+    OID_802_3_PERMANENT_ADDRESS,
+    OID_802_3_CURRENT_ADDRESS,
+    OID_802_3_MULTICAST_LIST,
+    OID_802_3_MAXIMUM_LIST_SIZE,
+    OID_802_3_RCV_ERROR_ALIGNMENT,
+    OID_802_3_XMIT_ONE_COLLISION,
+    OID_802_3_XMIT_MORE_COLLISIONS
 };
 
 // ============================================================================
-// Low-level MMIO, SMD & Telemetry Helpers
+// Low-level MMIO, SMD & HAL Helpers
 // ============================================================================
 
 static __inline ULONG Rd32(volatile VOID *Base, ULONG Off)
@@ -392,12 +666,6 @@ static __inline ULONG Bswap32(ULONG x)
            ((x & 0xFF000000UL) >> 24);
 }
 
-static VOID WriteRegDword(PCWSTR Name, ULONG Val)
-{
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
-    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"SantoniWifi", Name, REG_DWORD, &Val, sizeof(Val));
-}
-
 static VOID SleepMs(ULONG Ms)
 {
     LARGE_INTEGER Intv;
@@ -405,11 +673,11 @@ static VOID SleepMs(ULONG Ms)
     KeDelayExecutionThread(KernelMode, FALSE, &Intv);
 }
 
-static __inline VOID RingWcnssDoorbell(PSANTONI_WIFI_EXT Ext)
+static __inline VOID RingWcnssDoorbell(PSANTONI_WIFI_ADAPTER A)
 {
-    if (Ext->ApcsIpcBase) {
+    if (A->ApcsIpcBase) {
         KeMemoryBarrier();
-        Wr32(Ext->ApcsIpcBase, APCS_IPC_OFFSET, APCS_IPC_WCNSS_SMD_BIT);
+        Wr32(A->ApcsIpcBase, APCS_IPC_OFFSET, APCS_IPC_WCNSS_SMD_BIT);
     }
 }
 
@@ -452,11 +720,11 @@ static PUCHAR SmemFindPrivateItem(PUCHAR PartBase, ULONG PartSize, USHORT ItemId
     return NULL;
 }
 
-static BOOLEAN SmdLocateChannel(PSANTONI_WIFI_EXT Ext, PCSTR TargetName, SMD_CHANNEL *OutCh)
+static BOOLEAN SmdLocateChannel(PSANTONI_WIFI_ADAPTER A, PCSTR TargetName, SMD_CHANNEL *OutCh)
 {
     RtlZeroMemory(OutCh, sizeof(*OutCh));
-    if (!Ext->SmemBase) return FALSE;
-    volatile SMEM_PTABLE *Pt = (volatile SMEM_PTABLE *)(Ext->SmemBase + SMEM_PHYS_SIZE - 0x1000UL);
+    if (!A->SmemBase) return FALSE;
+    volatile SMEM_PTABLE *Pt = (volatile SMEM_PTABLE *)(A->SmemBase + SMEM_PHYS_SIZE - 0x1000UL);
     if (Pt->Magic != 0x434F5424UL) return FALSE;
     ULONG Num = (Pt->NumEntries > 16UL) ? 16UL : Pt->NumEntries;
 
@@ -468,7 +736,7 @@ static BOOLEAN SmdLocateChannel(PSANTONI_WIFI_EXT Ext, PCSTR TargetName, SMD_CHA
         ULONG POff = Pt->Entries[p].Offset, PSize = Pt->Entries[p].Size;
         if (POff == 0 || PSize < sizeof(SMEM_PARTITION_HEADER) || (POff + PSize) > SMEM_PHYS_SIZE) continue;
         if (Pt->Entries[p].Host0 != 0 && Pt->Entries[p].Host1 != 0) continue;
-        PUCHAR PartBase = Ext->SmemBase + POff;
+        PUCHAR PartBase = A->SmemBase + POff;
         for (ULONG t = 0; t < 2; t++) {
             ULONG TblSize = 0;
             PUCHAR TblPtr = SmemFindPrivateItem(PartBase, PSize, AllocIds[t], &TblSize);
@@ -506,11 +774,9 @@ static BOOLEAN SmdLocateChannel(PSANTONI_WIFI_EXT Ext, PCSTR TargetName, SMD_CHA
     return FALSE;
 }
 
-static VOID SmdOpenChannel(PSANTONI_WIFI_EXT Ext, SMD_CHANNEL *Ch)
+static VOID SmdOpenChannel(PSANTONI_WIFI_ADAPTER A, SMD_CHANNEL *Ch)
 {
-    if (!Ch->Valid) return;
-    if (SmdGetState(Ch, Ch->TxInfo) == SMD_STATE_OPENED) return;
-
+    if (!Ch->Valid || SmdGetState(Ch, Ch->TxInfo) == SMD_STATE_OPENED) return;
     SmdSetHead(Ch, Ch->TxInfo, 0);
     SmdSetTail(Ch, Ch->TxInfo, 0);
     SmdSetFlag(Ch, Ch->TxInfo, SMD_W_FDSR, SMD_B_FDSR, 1);
@@ -520,26 +786,23 @@ static VOID SmdOpenChannel(PSANTONI_WIFI_EXT Ext, SMD_CHANNEL *Ch)
     SmdSetFlag(Ch, Ch->TxInfo, SMD_W_FBLOCKREADINTR, SMD_B_FBLOCKREADINTR, 0);
     SmdSetState(Ch, Ch->TxInfo, SMD_STATE_OPENING);
     SmdSetFlag(Ch, Ch->TxInfo, SMD_W_FSTATE, SMD_B_FSTATE, 1);
-    RingWcnssDoorbell(Ext);
-
+    RingWcnssDoorbell(A);
     for (ULONG i = 0; i < 200; i++) {
         ULONG st = SmdGetState(Ch, Ch->RxInfo);
         if (st == SMD_STATE_OPENING || st == SMD_STATE_OPENED) break;
         SleepMs(1);
     }
-
     SmdSetTail(Ch, Ch->RxInfo, SmdGetHead(Ch, Ch->RxInfo));
     SmdSetState(Ch, Ch->TxInfo, SMD_STATE_OPENED);
     SmdSetFlag(Ch, Ch->TxInfo, SMD_W_FSTATE, SMD_B_FSTATE, 1);
-    RingWcnssDoorbell(Ext);
-
+    RingWcnssDoorbell(A);
     for (ULONG i = 0; i < 200; i++) {
         if (SmdGetState(Ch, Ch->RxInfo) == SMD_STATE_OPENED) break;
         SleepMs(1);
     }
 }
 
-static BOOLEAN SmdWritePacket(PSANTONI_WIFI_EXT Ext, SMD_CHANNEL *Ch, const UCHAR *Data, ULONG Len)
+static BOOLEAN SmdWritePacket(PSANTONI_WIFI_ADAPTER A, SMD_CHANNEL *Ch, const UCHAR *Data, ULONG Len)
 {
     if (!Ch->Valid || Len == 0 || Len > WCN36XX_HAL_BUF_SIZE) return FALSE;
     ULONG Mask  = Ch->FifoHalf - 1UL;
@@ -568,11 +831,11 @@ static BOOLEAN SmdWritePacket(PSANTONI_WIFI_EXT Ext, SMD_CHANNEL *Ch, const UCHA
     KeMemoryBarrier();
     SmdSetHead(Ch, Ch->TxInfo, Pos);
     SmdSetFlag(Ch, Ch->TxInfo, SMD_W_FHEAD, SMD_B_FHEAD, 1);
-    RingWcnssDoorbell(Ext);
+    RingWcnssDoorbell(A);
     return TRUE;
 }
 
-static BOOLEAN SmdReadPacket(PSANTONI_WIFI_EXT Ext, SMD_CHANNEL *Ch, UCHAR *OutBuf, ULONG MaxLen, PULONG OutLen)
+static BOOLEAN SmdReadPacket(PSANTONI_WIFI_ADAPTER A, SMD_CHANNEL *Ch, UCHAR *OutBuf, ULONG MaxLen, PULONG OutLen)
 {
     if (!Ch->Valid) return FALSE;
     if (SmdGetFlag(Ch, Ch->RxInfo, SMD_W_FSTATE, SMD_B_FSTATE) != 0) {
@@ -595,7 +858,7 @@ static BOOLEAN SmdReadPacket(PSANTONI_WIFI_EXT Ext, SMD_CHANNEL *Ch, UCHAR *OutB
     if (PktLen == 0 || PktLen > Ch->FifoHalf - SMD_PKT_HDR_SIZE) {
         SmdSetTail(Ch, Ch->RxInfo, Head);
         SmdSetFlag(Ch, Ch->RxInfo, SMD_W_FTAIL, SMD_B_FTAIL, 1);
-        RingWcnssDoorbell(Ext);
+        RingWcnssDoorbell(A);
         return FALSE;
     }
     if (Have < SMD_PKT_HDR_SIZE + PktLen) return FALSE;
@@ -609,36 +872,31 @@ static BOOLEAN SmdReadPacket(PSANTONI_WIFI_EXT Ext, SMD_CHANNEL *Ch, UCHAR *OutB
     KeMemoryBarrier();
     SmdSetTail(Ch, Ch->RxInfo, Pos);
     SmdSetFlag(Ch, Ch->RxInfo, SMD_W_FTAIL, SMD_B_FTAIL, 1);
-    RingWcnssDoorbell(Ext);
+    RingWcnssDoorbell(A);
     *OutLen = CopyLen;
     return TRUE;
 }
 
-static BOOLEAN HalSendAndWait(PSANTONI_WIFI_EXT Ext, ULONG SendLen, PULONG OutRspLen)
+static BOOLEAN HalSendAndWait(PSANTONI_WIFI_ADAPTER A, ULONG SendLen, PULONG OutRspLen)
 {
-    USHORT ReqType = ((HAL_MSG_HDR *)Ext->HalBuf)->MsgType;
+    USHORT ReqType = ((HAL_MSG_HDR *)A->HalBuf)->MsgType;
     USHORT ExpRsp  = ReqType + 1;
-
-    // Drain stale packets first
-    ULONG DummyLen = 0;
-    UCHAR Trash[256];
-    while (SmdReadPacket(Ext, &Ext->WlanCtrl, Trash, sizeof(Trash), &DummyLen)) {}
+    ULONG  Dummy   = 0;
+    UCHAR  Trash[256];
+    while (SmdReadPacket(A, &A->WlanCtrl, Trash, sizeof(Trash), &Dummy)) {}
 
     BOOLEAN Sent = FALSE;
     for (ULONG r = 0; r < 200; r++) {
-        if (SmdWritePacket(Ext, &Ext->WlanCtrl, Ext->HalBuf, SendLen)) {
-            Sent = TRUE;
-            break;
-        }
+        if (SmdWritePacket(A, &A->WlanCtrl, A->HalBuf, SendLen)) { Sent = TRUE; break; }
         SleepMs(2);
     }
     if (!Sent) return FALSE;
 
     for (ULONG w = 0; w < 1000; w++) {
         ULONG RspLen = 0;
-        if (SmdReadPacket(Ext, &Ext->WlanCtrl, Ext->HalBuf, WCN36XX_HAL_BUF_SIZE, &RspLen)) {
+        if (SmdReadPacket(A, &A->WlanCtrl, A->HalBuf, WCN36XX_HAL_BUF_SIZE, &RspLen)) {
             if (RspLen >= sizeof(HAL_MSG_HDR)) {
-                USHORT RspType = ((HAL_MSG_HDR *)Ext->HalBuf)->MsgType;
+                USHORT RspType = ((HAL_MSG_HDR *)A->HalBuf)->MsgType;
                 if (RspType == ExpRsp) {
                     if (OutRspLen) *OutRspLen = RspLen;
                     return TRUE;
@@ -651,10 +909,10 @@ static BOOLEAN HalSendAndWait(PSANTONI_WIFI_EXT Ext, ULONG SendLen, PULONG OutRs
 }
 
 // ============================================================================
-// WCN3620 HAL NV Load & MAC Start
+// WCN3620 HAL Operations (NV, Start, AddStaSelf, Join, ConfigBSS/STA, Keys)
 // ============================================================================
 
-static BOOLEAN WcnHalLoadNv(PSANTONI_WIFI_EXT Ext)
+static BOOLEAN WcnHalLoadNv(PSANTONI_WIFI_ADAPTER A)
 {
     UNICODE_STRING Path;
     OBJECT_ATTRIBUTES ObjAttr;
@@ -669,33 +927,20 @@ static BOOLEAN WcnHalLoadNv(PSANTONI_WIFI_EXT Ext)
         FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OPEN,
         FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0
     );
-    if (!NT_SUCCESS(St)) {
-        Ext->Status.LastError = 101; // NV file missing
-        return FALSE;
-    }
+    if (!NT_SUCCESS(St)) { A->Status.LastError = 101; return FALSE; }
 
     St = ZwQueryInformationFile(FileHandle, &IoStatus, &FileInfo, sizeof(FileInfo), FileStandardInformation);
     ULONG FileSize = (NT_SUCCESS(St) && FileInfo.EndOfFile.QuadPart > 4 && FileInfo.EndOfFile.QuadPart <= 131072)
                        ? FileInfo.EndOfFile.LowPart : 0;
-    if (FileSize == 0) {
-        ZwClose(FileHandle);
-        Ext->Status.LastError = 102;
-        return FALSE;
-    }
+    if (FileSize == 0) { ZwClose(FileHandle); A->Status.LastError = 102; return FALSE; }
 
     PUCHAR NvBuf = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolNx, FileSize, SANTONI_WIFI_TAG);
-    if (!NvBuf) {
-        ZwClose(FileHandle);
-        Ext->Status.LastError = 103;
-        return FALSE;
-    }
+    if (!NvBuf) { ZwClose(FileHandle); A->Status.LastError = 103; return FALSE; }
 
     St = ZwReadFile(FileHandle, NULL, NULL, NULL, &IoStatus, NvBuf, FileSize, NULL, NULL);
     ZwClose(FileHandle);
     if (!NT_SUCCESS(St) || IoStatus.Information < 8) {
-        ExFreePoolWithTag(NvBuf, SANTONI_WIFI_TAG);
-        Ext->Status.LastError = 104;
-        return FALSE;
+        ExFreePoolWithTag(NvBuf, SANTONI_WIFI_TAG); A->Status.LastError = 104; return FALSE;
     }
 
     PUCHAR Data = NvBuf + 4;
@@ -705,99 +950,280 @@ static BOOLEAN WcnHalLoadNv(PSANTONI_WIFI_EXT Ext)
 
     while (Left > 0) {
         ULONG Frag = (Left > WCN36XX_NV_FRAGMENT_SIZE) ? WCN36XX_NV_FRAGMENT_SIZE : Left;
-        HAL_DOWNLOAD_NV_REQ *Req = (HAL_DOWNLOAD_NV_REQ *)Ext->HalBuf;
+        HAL_DOWNLOAD_NV_REQ *Req = (HAL_DOWNLOAD_NV_REQ *)A->HalBuf;
         RtlZeroMemory(Req, sizeof(*Req));
-        Req->Hdr.MsgType      = WCN36XX_HAL_DOWNLOAD_NV_REQ;
-        Req->Hdr.MsgVersion   = 0;
-        Req->Hdr.Len          = (ULONG)sizeof(*Req) + Frag;
-        Req->FragNumber       = FragNum;
-        Req->LastFragment     = (Left <= WCN36XX_NV_FRAGMENT_SIZE) ? 1 : 0;
-        Req->NvImgBufferSize  = Frag;
-        RtlCopyMemory(Ext->HalBuf + sizeof(*Req), Data, Frag);
+        Req->Hdr.MsgType     = WCN36XX_HAL_DOWNLOAD_NV_REQ;
+        Req->Hdr.Len         = (ULONG)sizeof(*Req) + Frag;
+        Req->FragNumber      = FragNum;
+        Req->LastFragment    = (Left <= WCN36XX_NV_FRAGMENT_SIZE) ? 1 : 0;
+        Req->NvImgBufferSize = Frag;
+        RtlCopyMemory(A->HalBuf + sizeof(*Req), Data, Frag);
 
         ULONG RspLen = 0;
-        if (!HalSendAndWait(Ext, Req->Hdr.Len, &RspLen) || RspLen < sizeof(HAL_MSG_HDR) + 4) {
-            Ext->Status.LastError = 105;
+        if (!HalSendAndWait(A, Req->Hdr.Len, &RspLen) || RspLen < sizeof(HAL_MSG_HDR) + 4 ||
+            *(ULONG *)(A->HalBuf + sizeof(HAL_MSG_HDR)) != 0) {
+            A->Status.LastError = 105;
             Ok = FALSE;
             break;
         }
-        ULONG RspSt = *(ULONG *)(Ext->HalBuf + sizeof(HAL_MSG_HDR));
-        if (RspSt != 0) {
-            Ext->Status.LastError = 106;
-            Ok = FALSE;
-            break;
-        }
-
-        Ext->Status.NvChunks++;
-        Data += Frag;
-        Left -= Frag;
-        FragNum++;
+        A->Status.NvChunks++;
+        Data += Frag; Left -= Frag; FragNum++;
     }
-
     ExFreePoolWithTag(NvBuf, SANTONI_WIFI_TAG);
     return Ok;
 }
 
-static BOOLEAN WcnHalStart(PSANTONI_WIFI_EXT Ext)
+static BOOLEAN WcnHalStart(PSANTONI_WIFI_ADAPTER A)
 {
-    HAL_START_REQ *Req = (HAL_START_REQ *)Ext->HalBuf;
+    HAL_START_REQ *Req = (HAL_START_REQ *)A->HalBuf;
     RtlZeroMemory(Req, sizeof(*Req));
-    Req->Hdr.MsgType    = WCN36XX_HAL_START_REQ;
-    Req->Hdr.MsgVersion = 0;
-    Req->DriverType     = 0; // DRIVER_TYPE_PRODUCTION
+    Req->Hdr.MsgType = WCN36XX_HAL_START_REQ;
+    Req->DriverType  = 0;
 
     ULONG Pos = sizeof(*Req);
     for (ULONG i = 0; i < RTL_NUMBER_OF(gWcn3620CfgVals); i++) {
-        HAL_CFG_TLV *Tlv = (HAL_CFG_TLV *)(Ext->HalBuf + Pos);
-        Tlv->Id       = gWcn3620CfgVals[i].Id;
-        Tlv->Len      = sizeof(ULONG);
-        Tlv->PadBytes = 0;
-        Tlv->Reserve  = 0;
-        Tlv->Value    = gWcn3620CfgVals[i].Val;
+        HAL_CFG_TLV *Tlv = (HAL_CFG_TLV *)(A->HalBuf + Pos);
+        Tlv->Id = gWcn3620CfgVals[i].Id; Tlv->Len = sizeof(ULONG);
+        Tlv->PadBytes = 0; Tlv->Reserve = 0; Tlv->Value = gWcn3620CfgVals[i].Val;
         Pos += sizeof(*Tlv);
     }
     Req->Hdr.Len = Pos;
     Req->CfgLen  = Pos - sizeof(*Req);
 
     ULONG RspLen = 0;
-    if (!HalSendAndWait(Ext, Pos, &RspLen) || RspLen < sizeof(HAL_START_RSP)) {
-        Ext->Status.LastError = 201;
-        return FALSE;
+    if (!HalSendAndWait(A, Pos, &RspLen) || RspLen < sizeof(HAL_START_RSP)) {
+        A->Status.LastError = 201; return FALSE;
     }
-
-    HAL_START_RSP *Rsp = (HAL_START_RSP *)Ext->HalBuf;
-    Ext->Status.HalStartStatus = Rsp->Status;
-    if (Rsp->Status != 0) {
-        Ext->Status.LastError = 202;
-        return FALSE;
-    }
-
-    Ext->Status.FwMajor    = Rsp->Major;
-    Ext->Status.FwMinor    = Rsp->Minor;
-    Ext->Status.FwVersion  = Rsp->Version;
-    Ext->Status.FwRevision = Rsp->Revision;
-    RtlCopyMemory(Ext->Status.WlanVersion, Rsp->WlanVersion, 64);
-    Ext->Status.WlanVersion[64] = '\0';
-    RtlCopyMemory(Ext->Status.CrmVersion, Rsp->CrmVersion, 64);
-    Ext->Status.CrmVersion[64] = '\0';
+    HAL_START_RSP *Rsp = (HAL_START_RSP *)A->HalBuf;
+    A->Status.HalStartStatus = Rsp->Status;
+    if (Rsp->Status != 0) { A->Status.LastError = 202; return FALSE; }
+    A->Status.FwMajor    = Rsp->Major;
+    A->Status.FwMinor    = Rsp->Minor;
+    A->Status.FwVersion  = Rsp->Version;
+    A->Status.FwRevision = Rsp->Revision;
     return TRUE;
 }
 
+static BOOLEAN WcnHalAddStaSelf(PSANTONI_WIFI_ADAPTER A)
+{
+    HAL_ADD_STA_SELF_REQ *Req = (HAL_ADD_STA_SELF_REQ *)A->HalBuf;
+    RtlZeroMemory(Req, sizeof(*Req));
+    Req->Hdr.MsgType = WCN36XX_HAL_ADD_STA_SELF_REQ;
+    Req->Hdr.Len     = sizeof(*Req);
+    RtlCopyMemory(Req->SelfAddr, A->SelfMac, 6);
+    ULONG RspLen = 0;
+    if (!HalSendAndWait(A, sizeof(*Req), &RspLen) || RspLen < sizeof(HAL_ADD_STA_SELF_RSP)) return FALSE;
+    HAL_ADD_STA_SELF_RSP *Rsp = (HAL_ADD_STA_SELF_RSP *)A->HalBuf;
+    if (Rsp->Status != 0) return FALSE;
+    A->SelfStaIndex   = Rsp->SelfStaIndex;
+    A->SelfDpuDescIdx = Rsp->DpuIndex;
+    A->SelfDpuSign    = Rsp->DpuSignature;
+    return TRUE;
+}
+
+static BOOLEAN WcnHalSwitchChannel(PSANTONI_WIFI_ADAPTER A, UCHAR Ch, const UCHAR *Bssid)
+{
+    HAL_SWITCH_CHANNEL_REQ *Req = (HAL_SWITCH_CHANNEL_REQ *)A->HalBuf;
+    RtlZeroMemory(Req, sizeof(*Req));
+    Req->Hdr.MsgType   = WCN36XX_HAL_CH_SWITCH_REQ;
+    Req->Hdr.Len       = sizeof(*Req);
+    Req->ChannelNumber = Ch;
+    Req->MaxTxPower    = 20;
+    RtlCopyMemory(Req->SelfStaMac, A->SelfMac, 6);
+    if (Bssid) RtlCopyMemory(Req->Bssid, Bssid, 6);
+    ULONG RspLen = 0;
+    return HalSendAndWait(A, sizeof(*Req), &RspLen);
+}
+
+static BOOLEAN WcnHalSetLinkSt(PSANTONI_WIFI_ADAPTER A, const UCHAR *Bssid, ULONG State)
+{
+    HAL_SET_LINK_ST_REQ *Req = (HAL_SET_LINK_ST_REQ *)A->HalBuf;
+    RtlZeroMemory(Req, sizeof(*Req));
+    Req->Hdr.MsgType = WCN36XX_HAL_SET_LINK_ST_REQ;
+    Req->Hdr.Len     = sizeof(*Req);
+    if (Bssid) RtlCopyMemory(Req->Bssid, Bssid, 6);
+    Req->State       = State;
+    RtlCopyMemory(Req->SelfMac, A->SelfMac, 6);
+    ULONG RspLen = 0;
+    return HalSendAndWait(A, sizeof(*Req), &RspLen);
+}
+
+static BOOLEAN WcnHalJoin(PSANTONI_WIFI_ADAPTER A, const UCHAR *Bssid, UCHAR Ch)
+{
+    HAL_JOIN_REQ *Req = (HAL_JOIN_REQ *)A->HalBuf;
+    RtlZeroMemory(Req, sizeof(*Req));
+    Req->Hdr.MsgType = WCN36XX_HAL_JOIN_REQ;
+    Req->Hdr.Len     = sizeof(*Req);
+    RtlCopyMemory(Req->Bssid, Bssid, 6);
+    Req->Channel     = Ch;
+    RtlCopyMemory(Req->SelfStaMac, A->SelfMac, 6);
+    Req->LinkState   = WCN36XX_HAL_LINK_PREASSOC_STATE;
+    Req->MaxTxPower  = (CHAR)0xBF;
+    ULONG RspLen = 0;
+    return HalSendAndWait(A, sizeof(*Req), &RspLen);
+}
+
+static VOID FillDefaultStaParamsV1(PSANTONI_WIFI_ADAPTER A, const UCHAR *Bssid, USHORT Aid, HAL_CONFIG_STA_PARAMS_V1 *S)
+{
+    RtlZeroMemory(S, sizeof(*S));
+    RtlCopyMemory(S->Bssid, Bssid, 6);
+    RtlCopyMemory(S->Mac, A->SelfMac, 6);
+    S->Aid                    = Aid;
+    S->Type                   = 0; // Self/STA
+    S->ShortPreambleSupported = 1;
+    S->ListenInterval         = 10;
+    S->WmmEnabled             = 0;
+    S->HtCapable              = 0; // 11b/g rock-solid compatibility (54 Mbps!)
+    S->EncryptType            = A->EncryptType;
+    S->Action                 = 0;
+    S->MimoPs                 = 3; // STATIC
+    S->StaIndex               = A->SelfStaIndex;
+    S->BssidIndex             = A->BssIndex;
+
+    // 11b + 11g default rates (units of 500 kbps)
+    S->SupportedRates.OpRateMode    = 2; // 11G
+    S->SupportedRates.DsssRates[0]  = 2;
+    S->SupportedRates.DsssRates[1]  = 4;
+    S->SupportedRates.DsssRates[2]  = 11;
+    S->SupportedRates.DsssRates[3]  = 22;
+    S->SupportedRates.OfdmRates[0]  = 12;
+    S->SupportedRates.OfdmRates[1]  = 18;
+    S->SupportedRates.OfdmRates[2]  = 24;
+    S->SupportedRates.OfdmRates[3]  = 36;
+    S->SupportedRates.OfdmRates[4]  = 48;
+    S->SupportedRates.OfdmRates[5]  = 72;
+    S->SupportedRates.OfdmRates[6]  = 96;
+    S->SupportedRates.OfdmRates[7]  = 108;
+}
+
+static BOOLEAN WcnHalConfigBss(PSANTONI_WIFI_ADAPTER A, const UCHAR *Bssid, const UCHAR *Ssid, UCHAR SsidLen, UCHAR Ch, USHORT Aid, BOOLEAN Update)
+{
+    HAL_CONFIG_BSS_REQ_V1 *Req = (HAL_CONFIG_BSS_REQ_V1 *)A->HalBuf;
+    RtlZeroMemory(Req, sizeof(*Req));
+    Req->Hdr.MsgType = WCN36XX_HAL_CONFIG_BSS_REQ;
+    Req->Hdr.Len     = (ULONG)sizeof(*Req) - WCN36XX_DIFF_BSS_PARAMS_V1_NOVHT;
+
+    HAL_CONFIG_BSS_PARAMS_V1 *B = &Req->BssParams;
+    RtlCopyMemory(B->Bssid, Bssid, 6);
+    RtlCopyMemory(B->SelfMacAddr, A->SelfMac, 6);
+    B->BssType                = 0; // INFRASTRUCTURE
+    B->OperMode               = 1; // STA
+    B->NwType                 = 2; // 11G
+    B->ShortSlotTimeSupported = 1;
+    B->BeaconInterval         = 100;
+    B->DtimPeriod             = 1;
+    B->OperChannel            = Ch;
+    B->Ssid.Length            = (SsidLen > 32) ? 32 : SsidLen;
+    if (B->Ssid.Length > 0) RtlCopyMemory(B->Ssid.Ssid, Ssid, B->Ssid.Length);
+    B->Action                 = Update ? 1 : 0;
+    B->Persona                = 0; // STA
+    B->MaxTxPower             = 20;
+
+    FillDefaultStaParamsV1(A, Bssid, Aid, &B->Sta);
+
+    ULONG RspLen = 0;
+    if (!HalSendAndWait(A, Req->Hdr.Len, &RspLen) || RspLen < sizeof(HAL_CONFIG_BSS_RSP)) return FALSE;
+    HAL_CONFIG_BSS_RSP *Rsp = (HAL_CONFIG_BSS_RSP *)A->HalBuf;
+    if (Rsp->Status != 0) return FALSE;
+
+    A->BssIndex      = Rsp->BssIndex;
+    A->BssStaIndex   = Rsp->BssStaIndex;
+    A->BssDpuDescIdx = Rsp->DpuDescIndex;
+    A->BssUcastSign  = Rsp->UcastDpuSignature;
+    A->Status.BssIndex    = A->BssIndex;
+    A->Status.BssStaIndex = A->BssStaIndex;
+    return TRUE;
+}
+
+static BOOLEAN WcnHalConfigSta(PSANTONI_WIFI_ADAPTER A, const UCHAR *Bssid, USHORT Aid)
+{
+    HAL_CONFIG_STA_REQ_V1 *Req = (HAL_CONFIG_STA_REQ_V1 *)A->HalBuf;
+    RtlZeroMemory(Req, sizeof(*Req));
+    Req->Hdr.MsgType = WCN36XX_HAL_CONFIG_STA_REQ;
+    Req->Hdr.Len     = (ULONG)sizeof(*Req) - WCN36XX_DIFF_STA_PARAMS_V1_NOVHT;
+    FillDefaultStaParamsV1(A, Bssid, Aid, &Req->StaParams);
+
+    ULONG RspLen = 0;
+    if (!HalSendAndWait(A, Req->Hdr.Len, &RspLen) || RspLen < sizeof(HAL_CONFIG_STA_RSP)) return FALSE;
+    HAL_CONFIG_STA_RSP *Rsp = (HAL_CONFIG_STA_RSP *)A->HalBuf;
+    if (Rsp->Status != 0) return FALSE;
+
+    A->StaIndex      = Rsp->StaIndex;
+    A->StaDpuDescIdx = Rsp->DpuIndex;
+    A->StaUcastSign  = Rsp->UcUcastSig;
+    return TRUE;
+}
+
+static BOOLEAN WcnHalDeleteBss(PSANTONI_WIFI_ADAPTER A)
+{
+    if (A->BssIndex == WCN36XX_HAL_BSS_INVALID_IDX) return TRUE;
+    HAL_DELETE_BSS_REQ *Req = (HAL_DELETE_BSS_REQ *)A->HalBuf;
+    RtlZeroMemory(Req, sizeof(*Req));
+    Req->Hdr.MsgType = WCN36XX_HAL_DELETE_BSS_REQ;
+    Req->Hdr.Len     = sizeof(*Req);
+    Req->BssIndex    = A->BssIndex;
+    ULONG RspLen = 0;
+    HalSendAndWait(A, sizeof(*Req), &RspLen);
+    A->BssIndex    = WCN36XX_HAL_BSS_INVALID_IDX;
+    A->BssStaIndex = WCN36XX_HAL_STA_INVALID_IDX;
+    return TRUE;
+}
+
+static BOOLEAN WcnHalSetStaKey(PSANTONI_WIFI_ADAPTER A, const UCHAR *Key16)
+{
+    HAL_SET_STA_KEY_REQ *Req = (HAL_SET_STA_KEY_REQ *)A->HalBuf;
+    RtlZeroMemory(Req, sizeof(*Req));
+    Req->Hdr.MsgType             = WCN36XX_HAL_SET_STAKEY_REQ;
+    Req->Hdr.Len                 = sizeof(*Req);
+    Req->Params.StaIndex         = A->BssStaIndex;
+    Req->Params.EncType          = WCN36XX_HAL_ED_CCMP;
+    Req->Params.Key[0].Id        = 0;
+    Req->Params.Key[0].Unicast   = 1;
+    Req->Params.Key[0].Direction = WCN36XX_HAL_TX_RX;
+    Req->Params.Key[0].PaeRole   = 0;
+    Req->Params.Key[0].Length    = 16;
+    RtlCopyMemory(Req->Params.Key[0].Key, Key16, 16);
+    Req->Params.SingleTidRc      = 1;
+
+    ULONG RspLen = 0;
+    if (!HalSendAndWait(A, sizeof(*Req), &RspLen) || RspLen < sizeof(HAL_MSG_HDR) + 4) return FALSE;
+    return (*(ULONG *)(A->HalBuf + sizeof(HAL_MSG_HDR)) == 0);
+}
+
+static BOOLEAN WcnHalSetBssKey(PSANTONI_WIFI_ADAPTER A, UCHAR KeyId, const UCHAR *Key16)
+{
+    HAL_SET_BSS_KEY_REQ *Req = (HAL_SET_BSS_KEY_REQ *)A->HalBuf;
+    RtlZeroMemory(Req, sizeof(*Req));
+    Req->Hdr.MsgType        = WCN36XX_HAL_SET_BSSKEY_REQ;
+    Req->Hdr.Len            = sizeof(*Req);
+    Req->BssIdx             = A->BssIndex;
+    Req->EncType            = WCN36XX_HAL_ED_CCMP;
+    Req->NumKeys            = 1;
+    Req->Keys[0].Id         = KeyId;
+    Req->Keys[0].Unicast    = 0;
+    Req->Keys[0].Direction  = WCN36XX_HAL_RX_ONLY;
+    Req->Keys[0].PaeRole    = 0;
+    Req->Keys[0].Length     = 16;
+    RtlCopyMemory(Req->Keys[0].Key, Key16, 16);
+    Req->SingleTidRc        = 1;
+
+    ULONG RspLen = 0;
+    if (!HalSendAndWait(A, sizeof(*Req), &RspLen) || RspLen < sizeof(HAL_MSG_HDR) + 4) return FALSE;
+    return (*(ULONG *)(A->HalBuf + sizeof(HAL_MSG_HDR)) == 0);
+}
+
 // ============================================================================
-// Pronto v3 DXE DMA Initialization & RX Frame Parsing
+// Pronto v3 DXE DMA Init, TX & RX
 // ============================================================================
 
 static PVOID AllocDma32(SIZE_T Bytes, PULONG OutPhys32)
 {
     PHYSICAL_ADDRESS Low, High, Boundary;
-    Low.QuadPart      = 0;
-    High.QuadPart     = 0xFFFFFFFFULL; // DXE descriptors use 32-bit physical addresses
-    Boundary.QuadPart = 0;
+    Low.QuadPart = 0; High.QuadPart = 0xFFFFFFFFULL; Boundary.QuadPart = 0;
     PVOID Va = MmAllocateContiguousMemorySpecifyCache(Bytes, Low, High, Boundary, MmNonCached);
     if (Va) {
         RtlZeroMemory(Va, Bytes);
-        PHYSICAL_ADDRESS Pa = MmGetPhysicalAddress(Va);
-        *OutPhys32 = Pa.LowPart;
+        *OutPhys32 = MmGetPhysicalAddress(Va).LowPart;
     }
     return Va;
 }
@@ -811,9 +1237,16 @@ static BOOLEAN InitDxeRing(DXE_RING *Ring, ULONG Count, BOOLEAN IsRx, ULONG Init
 
     if (IsRx) {
         Ring->Bufs = (PUCHAR)AllocDma32(Count * RX_BUF_STRIDE, &Ring->BufsPhys);
-        if (!Ring->Bufs) {
+        if (!Ring->Bufs) { MmFreeContiguousMemory(Ring->Descs); Ring->Descs = NULL; return FALSE; }
+    } else {
+        ULONG Pairs = Count / 2UL;
+        Ring->BdBufs = (PUCHAR)AllocDma32(Pairs * TX_BD_STRIDE,  &Ring->BdBufsPhys);
+        Ring->Bufs   = (PUCHAR)AllocDma32(Pairs * TX_BUF_STRIDE, &Ring->BufsPhys);
+        if (!Ring->BdBufs || !Ring->Bufs) {
+            if (Ring->BdBufs) MmFreeContiguousMemory(Ring->BdBufs);
+            if (Ring->Bufs)   MmFreeContiguousMemory(Ring->Bufs);
             MmFreeContiguousMemory(Ring->Descs);
-            Ring->Descs = NULL;
+            RtlZeroMemory(Ring, sizeof(*Ring));
             return FALSE;
         }
     }
@@ -827,8 +1260,7 @@ static BOOLEAN InitDxeRing(DXE_RING *Ring, ULONG Count, BOOLEAN IsRx, ULONG Init
         } else {
             d->DstAddrL = Wq;
         }
-        ULONG NextIdx = (i + 1) % Count;
-        d->PhyNextL = Ring->DescsPhys + NextIdx * sizeof(WCN36XX_DXE_DESC);
+        d->PhyNextL = Ring->DescsPhys + ((i + 1UL) % Count) * sizeof(WCN36XX_DXE_DESC);
     }
     KeMemoryBarrier();
     return TRUE;
@@ -836,96 +1268,181 @@ static BOOLEAN InitDxeRing(DXE_RING *Ring, ULONG Count, BOOLEAN IsRx, ULONG Init
 
 static VOID FreeDxeRing(DXE_RING *Ring)
 {
-    if (Ring->Bufs)  { MmFreeContiguousMemory(Ring->Bufs);  Ring->Bufs  = NULL; }
-    if (Ring->Descs) { MmFreeContiguousMemory(Ring->Descs); Ring->Descs = NULL; }
+    if (Ring->BdBufs) { MmFreeContiguousMemory(Ring->BdBufs); Ring->BdBufs = NULL; }
+    if (Ring->Bufs)   { MmFreeContiguousMemory(Ring->Bufs);   Ring->Bufs   = NULL; }
+    if (Ring->Descs)  { MmFreeContiguousMemory(Ring->Descs);  Ring->Descs  = NULL; }
 }
 
-static BOOLEAN WcnDxeInit(PSANTONI_WIFI_EXT Ext)
+static BOOLEAN WcnDxeInit(PSANTONI_WIFI_ADAPTER A)
 {
-    if (!Ext->DxeBase || !Ext->CcuBase) return FALSE;
-
-    Ext->Status.DxeCsrRaw = Rd32(Ext->DxeBase, WCN36XX_DXE_REG_CSR_RESET);
-    Ext->Status.CcuIntRaw = Rd32(Ext->CcuBase, WCN36XX_CCU_DXE_INT_SELECT_PRONTO);
-    WriteRegDword(L"DbgDxeCsrRaw", Ext->Status.DxeCsrRaw);
-    WriteRegDword(L"DbgCcuIntRaw", Ext->Status.CcuIntRaw);
-
-    if (Ext->Status.DxeCsrRaw == 0xBAADBAADUL || Ext->Status.CcuIntRaw == 0xBAADBAADUL) {
-        Ext->Status.LastError = 301; // XPU blocked!
-        return FALSE;
+    if (!A->DxeBase || !A->CcuBase) return FALSE;
+    A->Status.DxeCsrRaw = Rd32(A->DxeBase, WCN36XX_DXE_REG_CSR_RESET);
+    A->Status.CcuIntRaw = Rd32(A->CcuBase, WCN36XX_CCU_DXE_INT_SELECT_PRONTO);
+    if (A->Status.DxeCsrRaw == 0xBAADBAADUL || A->Status.CcuIntRaw == 0xBAADBAADUL) {
+        A->Status.LastError = 301; return FALSE;
     }
 
-    if (!InitDxeRing(&Ext->TxLow,  TX_LOW_DESC_NUM,  FALSE, WCN36XX_DXE_CTRL_TX_L, WCN36XX_DXE_WQ_TX_PRONTO_V3) ||
-        !InitDxeRing(&Ext->TxHigh, TX_HIGH_DESC_NUM, FALSE, WCN36XX_DXE_CTRL_TX_H, WCN36XX_DXE_WQ_TX_PRONTO_V3) ||
-        !InitDxeRing(&Ext->RxLow,  RX_LOW_DESC_NUM,  TRUE,  WCN36XX_DXE_CTRL_RX_L, WCN36XX_DXE_WQ_RX_L) ||
-        !InitDxeRing(&Ext->RxHigh, RX_HIGH_DESC_NUM, TRUE,  WCN36XX_DXE_CTRL_RX_H, WCN36XX_DXE_WQ_RX_H))
+    if (!InitDxeRing(&A->TxLow,  TX_LOW_DESC_NUM,  FALSE, WCN36XX_DXE_CTRL_TX_L, WCN36XX_DXE_WQ_TX_PRONTO_V3) ||
+        !InitDxeRing(&A->TxHigh, TX_HIGH_DESC_NUM, FALSE, WCN36XX_DXE_CTRL_TX_H, WCN36XX_DXE_WQ_TX_PRONTO_V3) ||
+        !InitDxeRing(&A->RxLow,  RX_LOW_DESC_NUM,  TRUE,  WCN36XX_DXE_CTRL_RX_L, WCN36XX_DXE_WQ_RX_L) ||
+        !InitDxeRing(&A->RxHigh, RX_HIGH_DESC_NUM, TRUE,  WCN36XX_DXE_CTRL_RX_H, WCN36XX_DXE_WQ_RX_H))
     {
-        Ext->Status.LastError = 302;
-        return FALSE;
+        A->Status.LastError = 302; return FALSE;
     }
 
-    // Reset DXE
-    Wr32(Ext->DxeBase, WCN36XX_DXE_REG_CSR_RESET, WCN36XX_DXE_REG_RESET);
+    Wr32(A->DxeBase, WCN36XX_DXE_REG_CSR_RESET, WCN36XX_DXE_REG_RESET);
 
-    // Select channels for Pronto CCU interrupts
     ULONG IntSel = ((WCN36XX_INT_MASK_CHAN_RX_H | WCN36XX_INT_MASK_CHAN_RX_L) << 16) |
                    WCN36XX_INT_MASK_CHAN_TX_L | WCN36XX_INT_MASK_CHAN_TX_H;
-    Wr32(Ext->CcuBase, WCN36XX_CCU_DXE_INT_SELECT_PRONTO, IntSel);
+    Wr32(A->CcuBase, WCN36XX_CCU_DXE_INT_SELECT_PRONTO, IntSel);
 
     // TX_L
-    Wr32(Ext->DxeBase, WCN36XX_DXE_TX_LOW_OFFSET + WCN36XX_DXE_CH_NEXT_DESC_OFF, Ext->TxLow.DescsPhys);
-    Wr32(Ext->DxeBase, WCN36XX_DXE_TX_LOW_OFFSET + WCN36XX_DXE_CH_DEST_ADDR_OFF, WCN36XX_DXE_WQ_TX_PRONTO_V3);
-    (void)Rd32(Ext->DxeBase, WCN36XX_DXE_REG_CH_EN);
+    Wr32(A->DxeBase, WCN36XX_DXE_TX_LOW_OFFSET  + WCN36XX_DXE_CH_NEXT_DESC_OFF, A->TxLow.DescsPhys);
+    Wr32(A->DxeBase, WCN36XX_DXE_TX_LOW_OFFSET  + WCN36XX_DXE_CH_DEST_ADDR_OFF, WCN36XX_DXE_WQ_TX_PRONTO_V3);
+    (void)Rd32(A->DxeBase, WCN36XX_DXE_REG_CH_EN);
 
     // TX_H
-    Wr32(Ext->DxeBase, WCN36XX_DXE_TX_HIGH_OFFSET + WCN36XX_DXE_CH_NEXT_DESC_OFF, Ext->TxHigh.DescsPhys);
-    Wr32(Ext->DxeBase, WCN36XX_DXE_TX_HIGH_OFFSET + WCN36XX_DXE_CH_DEST_ADDR_OFF, WCN36XX_DXE_WQ_TX_PRONTO_V3);
-    (void)Rd32(Ext->DxeBase, WCN36XX_DXE_REG_CH_EN);
+    Wr32(A->DxeBase, WCN36XX_DXE_TX_HIGH_OFFSET + WCN36XX_DXE_CH_NEXT_DESC_OFF, A->TxHigh.DescsPhys);
+    Wr32(A->DxeBase, WCN36XX_DXE_TX_HIGH_OFFSET + WCN36XX_DXE_CH_DEST_ADDR_OFF, WCN36XX_DXE_WQ_TX_PRONTO_V3);
+    (void)Rd32(A->DxeBase, WCN36XX_DXE_REG_CH_EN);
 
     // RX_L
-    Wr32(Ext->DxeBase, WCN36XX_DXE_RX_LOW_OFFSET + WCN36XX_DXE_CH_NEXT_DESC_OFF, Ext->RxLow.DescsPhys);
-    Wr32(Ext->DxeBase, WCN36XX_DXE_RX_LOW_OFFSET + WCN36XX_DXE_CH_SRC_ADDR_OFF,  WCN36XX_DXE_WQ_RX_L);
-    Wr32(Ext->DxeBase, WCN36XX_DXE_RX_LOW_OFFSET + WCN36XX_DXE_CH_DEST_ADDR_OFF, Ext->RxLow.Descs[0].PhyNextL);
-    Wr32(Ext->DxeBase, WCN36XX_DXE_RX_LOW_OFFSET, WCN36XX_DXE_CH_DEFAULT_CTL_RX_L);
+    Wr32(A->DxeBase, WCN36XX_DXE_RX_LOW_OFFSET  + WCN36XX_DXE_CH_NEXT_DESC_OFF, A->RxLow.DescsPhys);
+    Wr32(A->DxeBase, WCN36XX_DXE_RX_LOW_OFFSET  + WCN36XX_DXE_CH_SRC_ADDR_OFF,  WCN36XX_DXE_WQ_RX_L);
+    Wr32(A->DxeBase, WCN36XX_DXE_RX_LOW_OFFSET  + WCN36XX_DXE_CH_DEST_ADDR_OFF, A->RxLow.Descs[0].PhyNextL);
+    Wr32(A->DxeBase, WCN36XX_DXE_RX_LOW_OFFSET, WCN36XX_DXE_CH_DEFAULT_CTL_RX_L);
 
     // RX_H
-    Wr32(Ext->DxeBase, WCN36XX_DXE_RX_HIGH_OFFSET + WCN36XX_DXE_CH_NEXT_DESC_OFF, Ext->RxHigh.DescsPhys);
-    Wr32(Ext->DxeBase, WCN36XX_DXE_RX_HIGH_OFFSET + WCN36XX_DXE_CH_SRC_ADDR_OFF,  WCN36XX_DXE_WQ_RX_H);
-    Wr32(Ext->DxeBase, WCN36XX_DXE_RX_HIGH_OFFSET + WCN36XX_DXE_CH_DEST_ADDR_OFF, Ext->RxHigh.Descs[0].PhyNextL);
-    Wr32(Ext->DxeBase, WCN36XX_DXE_RX_HIGH_OFFSET, WCN36XX_DXE_CH_DEFAULT_CTL_RX_H);
+    Wr32(A->DxeBase, WCN36XX_DXE_RX_HIGH_OFFSET + WCN36XX_DXE_CH_NEXT_DESC_OFF, A->RxHigh.DescsPhys);
+    Wr32(A->DxeBase, WCN36XX_DXE_RX_HIGH_OFFSET + WCN36XX_DXE_CH_SRC_ADDR_OFF,  WCN36XX_DXE_WQ_RX_H);
+    Wr32(A->DxeBase, WCN36XX_DXE_RX_HIGH_OFFSET + WCN36XX_DXE_CH_DEST_ADDR_OFF, A->RxHigh.Descs[0].PhyNextL);
+    Wr32(A->DxeBase, WCN36XX_DXE_RX_HIGH_OFFSET, WCN36XX_DXE_CH_DEFAULT_CTL_RX_H);
 
-    // Enable channel interrupt masks so raw status bits latch
-    ULONG Mask = Rd32(Ext->DxeBase, WCN36XX_DXE_INT_MASK_REG);
+    ULONG Mask = Rd32(A->DxeBase, WCN36XX_DXE_INT_MASK_REG);
     Mask |= WCN36XX_INT_MASK_CHAN_TX_L | WCN36XX_INT_MASK_CHAN_TX_H |
             WCN36XX_INT_MASK_CHAN_RX_L | WCN36XX_INT_MASK_CHAN_RX_H;
-    Wr32(Ext->DxeBase, WCN36XX_DXE_INT_MASK_REG, Mask);
-
+    Wr32(A->DxeBase, WCN36XX_DXE_INT_MASK_REG, Mask);
     return TRUE;
 }
 
+static BOOLEAN WcnDxeTx80211(
+    PSANTONI_WIFI_ADAPTER A,
+    const UCHAR          *Frame,
+    ULONG                 FrameLen,
+    BOOLEAN               IsData,
+    BOOLEAN               Encrypt,
+    BOOLEAN               IsBcast
+)
+{
+    if (A->Status.Stage < 4 || FrameLen < 24 || FrameLen > TX_BUF_STRIDE) return FALSE;
+
+    // Build 40-byte wcn36xx_tx_bd (10 ULONGs)
+    ULONG Bd[10];
+    RtlZeroMemory(Bd, sizeof(Bd));
+
+    UCHAR StaIdx = IsData ? A->BssStaIndex : A->SelfStaIndex;
+    UCHAR DpuIdx = IsData ? A->BssDpuDescIdx : A->SelfDpuDescIdx;
+    UCHAR DpuSig = IsData ? A->BssUcastSign : A->SelfDpuSign;
+    ULONG DpuNe  = Encrypt ? 0UL : 1UL;
+    ULONG Ub     = IsBcast ? 1UL : 0UL;
+    ULONG AckPol = IsBcast ? 1UL : 0UL;
+    ULONG Qid    = IsData ? 0UL : (IsBcast ? WCN36XX_TX_B_WQ_ID : WCN36XX_TX_U_WQ_ID);
+    ULONG BdRate = IsData ? WCN36XX_BD_RATE_DATA : WCN36XX_BD_RATE_MGMT;
+    ULONG Tid    = IsData ? 0UL : 7UL;
+
+    // Word 0: dpu_ne[3], ub[7], dpu_sign[23:21], dpu_rf[31:24]
+    Bd[0] = (DpuNe << 3) | (Ub << 7) | (((ULONG)DpuSig & 7UL) << 21) | (WCN36XX_BMU_WQ_TX << 24);
+    // Word 3 (pdu + 0x08): mpdu_data_off[15:7] = 40+24=64, mpdu_header_off[23:16] = 40, mpdu_header_len[31:24] = 24
+    Bd[3] = ((40UL + 24UL) << 7) | (40UL << 16) | (24UL << 24);
+    // Word 4 (pdu + 0x0C): tid[11:8], bd_ssn[13:12]=1, mpdu_len[31:16]=FrameLen
+    Bd[4] = (Tid << 8) | (WCN36XX_TXBD_SSN_FILL_DPU_NON_QOS << 12) | (FrameLen << 16);
+    // Word 5: queue_id[11:7], bd_rate[13:12], ack_policy[15:14], sta_index[23:16], dpu_desc_idx[31:24]
+    Bd[5] = (Qid << 7) | (BdRate << 12) | (AckPol << 14) | ((ULONG)StaIdx << 16) | ((ULONG)DpuIdx << 24);
+
+    for (ULONG k = 0; k < 10; k++) Bd[k] = Bswap32(Bd[k]);
+    Bd[6] = 0xBDBDBDBDUL;
+
+    DXE_RING *Ring = IsData ? &A->TxLow : &A->TxHigh;
+    ULONG CtrlBd   = IsData ? WCN36XX_DXE_CTRL_TX_L_BD  : WCN36XX_DXE_CTRL_TX_H_BD;
+    ULONG CtrlSkb  = IsData ? WCN36XX_DXE_CTRL_TX_L_SKB : WCN36XX_DXE_CTRL_TX_H_SKB;
+    ULONG RegCtrl  = IsData ? WCN36XX_DXE_TX_LOW_OFFSET : WCN36XX_DXE_TX_HIGH_OFFSET;
+    ULONG DefCtrl  = IsData ? WCN36XX_DXE_CH_DEFAULT_CTL_TX_L : WCN36XX_DXE_CH_DEFAULT_CTL_TX_H;
+
+    KIRQL OldIrql;
+    KeAcquireSpinLock(&A->TxLock, &OldIrql);
+
+    ULONG IdxBd  = Ring->Head;
+    ULONG IdxSkb = (IdxBd + 1UL) % Ring->Count;
+    ULONG Pair   = IdxBd / 2UL;
+
+    WCN36XX_DXE_DESC *DescBd  = &Ring->Descs[IdxBd];
+    WCN36XX_DXE_DESC *DescSkb = &Ring->Descs[IdxSkb];
+
+    if ((READ_REGISTER_ULONG((volatile ULONG *)&DescBd->Ctrl) & WCN36xx_DXE_CTRL_VLD) ||
+        (READ_REGISTER_ULONG((volatile ULONG *)&DescSkb->Ctrl) & WCN36xx_DXE_CTRL_VLD))
+    {
+        KeReleaseSpinLock(&A->TxLock, OldIrql);
+        return FALSE;
+    }
+
+    PUCHAR BdVa  = Ring->BdBufs + Pair * TX_BD_STRIDE;
+    ULONG  BdPa  = Ring->BdBufsPhys + Pair * TX_BD_STRIDE;
+    PUCHAR BufVa = Ring->Bufs   + Pair * TX_BUF_STRIDE;
+    ULONG  BufPa = Ring->BufsPhys + Pair * TX_BUF_STRIDE;
+
+    RtlCopyMemory(BdVa, Bd, 40);
+    RtlCopyMemory(BufVa, Frame, FrameLen);
+
+    DescBd->SrcAddrL  = BdPa;
+    DescBd->DstAddrL  = WCN36XX_DXE_WQ_TX_PRONTO_V3;
+    DescBd->FrLen     = 40;
+
+    DescSkb->SrcAddrL = BufPa;
+    DescSkb->DstAddrL = WCN36XX_DXE_WQ_TX_PRONTO_V3;
+    DescSkb->FrLen    = FrameLen;
+
+    Ring->Head = (IdxSkb + 1UL) % Ring->Count;
+
+    KeMemoryBarrier();
+    WRITE_REGISTER_ULONG((volatile ULONG *)&DescSkb->Ctrl, CtrlSkb);
+    KeMemoryBarrier();
+    WRITE_REGISTER_ULONG((volatile ULONG *)&DescBd->Ctrl, CtrlBd);
+    KeMemoryBarrier();
+    Wr32(A->DxeBase, RegCtrl, DefCtrl);
+
+    KeReleaseSpinLock(&A->TxLock, OldIrql);
+    return TRUE;
+}
+
+static VOID ClearTxInt(PSANTONI_WIFI_ADAPTER A, ULONG StatusReg, ULONG Mask)
+{
+    ULONG St = Rd32(A->DxeBase, StatusReg);
+    if (St & (WCN36XX_CH_STAT_INT_DONE_MASK | WCN36XX_CH_STAT_INT_ED_MASK | WCN36XX_CH_STAT_INT_ERR_MASK)) {
+        Wr32(A->DxeBase, WCN36XX_DXE_0_INT_CLR, Mask);
+        if (St & WCN36XX_CH_STAT_INT_ERR_MASK)  Wr32(A->DxeBase, WCN36XX_DXE_0_INT_ERR_CLR,  Mask);
+        if (St & WCN36XX_CH_STAT_INT_DONE_MASK) Wr32(A->DxeBase, WCN36XX_DXE_0_INT_DONE_CLR, Mask);
+        if (St & WCN36XX_CH_STAT_INT_ED_MASK)   Wr32(A->DxeBase, WCN36XX_DXE_0_INT_ED_CLR,   Mask);
+    }
+}
+
+// ============================================================================
+// 802.11 Frame Processing (Beacons, Auth/Assoc, EAPOL, Ethernet Data)
+// ============================================================================
+
 static VOID RecordBeacon(SANTONI_WIFI_SCAN_RESULT *Res, const UCHAR *Frame, ULONG Len, UCHAR DefChan, CHAR Rssi)
 {
-    if (Len < 38) return;
-    USHORT Fc = (USHORT)Frame[0] | ((USHORT)Frame[1] << 8);
-    UCHAR  TypeSub = (UCHAR)(Fc & 0xFCU);
-    if (TypeSub != 0x80U && TypeSub != 0x50U) return; // Only Beacon (0x80) & ProbeResp (0x50)
-
+    if (!Res || Len < 38) return;
     const UCHAR *Bssid = Frame + 16;
     CHAR  Ssid[33];
-    UCHAR SsidLen = 0;
-    UCHAR Chan = DefChan;
-    UCHAR Sec  = 0;
-
+    UCHAR SsidLen = 0, Chan = DefChan, Sec = 0;
     RtlZeroMemory(Ssid, sizeof(Ssid));
 
-    // Check Privacy bit in Capability Info (offset 34..35, bit 4)
     USHORT Cap = (USHORT)Frame[34] | ((USHORT)Frame[35] << 8);
     if (Cap & 0x0010U) Sec = 1;
 
-    // Walk tagged IEs starting at offset 36
     ULONG Pos = 36;
     while (Pos + 2 <= Len) {
-        UCHAR Tag = Frame[Pos];
-        UCHAR TLen = Frame[Pos + 1];
+        UCHAR Tag = Frame[Pos], TLen = Frame[Pos + 1];
         Pos += 2;
         if (Pos + TLen > Len) break;
         if (Tag == 0 && TLen > 0) {
@@ -935,12 +1452,11 @@ static VOID RecordBeacon(SANTONI_WIFI_SCAN_RESULT *Res, const UCHAR *Frame, ULON
         } else if (Tag == 3 && TLen == 1) {
             Chan = Frame[Pos];
         } else if (Tag == 48) {
-            Sec = 1; // RSN (WPA2)
+            Sec = 1;
         }
         Pos += TLen;
     }
 
-    // Update existing BSSID or add new entry
     for (ULONG i = 0; i < Res->Count; i++) {
         if (RtlCompareMemory(Res->Aps[i].Bssid, Bssid, 6) == 6) {
             if (Rssi > Res->Aps[i].Rssi) Res->Aps[i].Rssi = Rssi;
@@ -951,73 +1467,159 @@ static VOID RecordBeacon(SANTONI_WIFI_SCAN_RESULT *Res, const UCHAR *Frame, ULON
             return;
         }
     }
-
     if (Res->Count < SANTONI_WIFI_MAX_APS) {
         SANTONI_WIFI_AP *Ap = &Res->Aps[Res->Count++];
         RtlCopyMemory(Ap->Bssid, Bssid, 6);
-        Ap->Channel = Chan;
-        Ap->Security = Sec;
-        Ap->Rssi = Rssi;
-        Ap->SsidLen = SsidLen;
-        RtlCopyMemory(Ap->Ssid, Ssid, 33);
+        Ap->Channel = Chan; Ap->Security = Sec; Ap->Rssi = Rssi;
+        Ap->SsidLen = SsidLen; RtlCopyMemory(Ap->Ssid, Ssid, 33);
     }
 }
 
-static VOID PollDxeRxRing(
-    PSANTONI_WIFI_EXT         Ext,
-    DXE_RING                 *Ring,
-    ULONG                     RearmCtrl,
-    ULONG                     ChMask,
-    ULONG                     StatusReg,
-    UCHAR                     CurChan,
-    SANTONI_WIFI_SCAN_RESULT *ScanRes
-)
+static VOID IndicateEthernetRx(PSANTONI_WIFI_ADAPTER A, const UCHAR *EthFrame, ULONG EthLen)
 {
-    ULONG IntReason = Rd32(Ext->DxeBase, StatusReg);
-    Wr32(Ext->DxeBase, WCN36XX_DXE_0_INT_CLR, ChMask);
-    if (IntReason & WCN36XX_CH_STAT_INT_ERR_MASK)  Wr32(Ext->DxeBase, WCN36XX_DXE_0_INT_ERR_CLR,  ChMask);
-    if (IntReason & WCN36XX_CH_STAT_INT_DONE_MASK) Wr32(Ext->DxeBase, WCN36XX_DXE_0_INT_DONE_CLR, ChMask);
-    if (IntReason & WCN36XX_CH_STAT_INT_ED_MASK)   Wr32(Ext->DxeBase, WCN36XX_DXE_0_INT_ED_CLR,   ChMask);
+    if (!A->MiniportHandle || !A->NblPool || A->Paused || EthLen < 14 || EthLen > SANTONI_MAX_ETH_FRAME) return;
+
+    PUCHAR Buf = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolNx, EthLen, SANTONI_WIFI_TAG);
+    if (!Buf) return;
+    RtlCopyMemory(Buf, EthFrame, EthLen);
+
+    PMDL Mdl = NdisAllocateMdl(A->MiniportHandle, Buf, EthLen);
+    if (!Mdl) { ExFreePoolWithTag(Buf, SANTONI_WIFI_TAG); return; }
+
+    PNET_BUFFER_LIST Nbl = NdisAllocateNetBufferAndNetBufferList(A->NblPool, 0, 0, Mdl, 0, EthLen);
+    if (!Nbl) { NdisFreeMdl(Mdl); ExFreePoolWithTag(Buf, SANTONI_WIFI_TAG); return; }
+
+    Nbl->SourceHandle = A->MiniportHandle;
+    Nbl->MiniportReserved[0] = Buf;
+    Nbl->MiniportReserved[1] = Mdl;
+    NDIS_SET_NET_BUFFER_LIST_STATUS(Nbl, NDIS_STATUS_SUCCESS);
+
+    InterlockedIncrement(&A->OutstandingRxNbls);
+    A->Status.RxDataFrames++;
+    NdisMIndicateReceiveNetBufferLists(A->MiniportHandle, Nbl, NDIS_DEFAULT_PORT_NUMBER, 1, 0);
+}
+
+static VOID HandleRx80211Frame(PSANTONI_WIFI_ADAPTER A, const UCHAR *Buf, ULONG HdrOff, ULONG DataOff, ULONG MpduLen, CHAR Rssi)
+{
+    const UCHAR *Frame = Buf + HdrOff;
+    USHORT Fc      = (USHORT)Frame[0] | ((USHORT)Frame[1] << 8);
+    UCHAR  Type    = (UCHAR)((Fc >> 2) & 0x03U);
+    UCHAR  Subtype = (UCHAR)((Fc >> 4) & 0x0FU);
+
+    if (Type == 0) { // Management
+        if (Subtype == 8 || Subtype == 5) { // Beacon or ProbeResp
+            A->Status.RxBeaconsTotal++;
+            if (A->Scanning && A->ScanTarget) {
+                RecordBeacon(A->ScanTarget, Frame, MpduLen, A->ScanChannel, Rssi);
+            }
+            if (A->Status.LinkState >= SANTONI_LINK_HANDSHAKE &&
+                RtlCompareMemory(Frame + 16, A->Status.CurBssid, 6) == 6) {
+                A->Status.CurRssi = Rssi;
+            }
+        } else if (Subtype == 11 && A->WaitingAuth && MpduLen >= 30) { // Authentication
+            if (RtlCompareMemory(Frame + 4, A->SelfMac, 6) == 6 &&
+                RtlCompareMemory(Frame + 16, A->Status.CurBssid, 6) == 6) {
+                USHORT Seq    = (USHORT)Frame[26] | ((USHORT)Frame[27] << 8);
+                USHORT Status = (USHORT)Frame[28] | ((USHORT)Frame[29] << 8);
+                if (Seq == 2) {
+                    A->AuthStatus  = Status;
+                    A->WaitingAuth = FALSE;
+                    KeSetEvent(&A->AuthEvent, IO_NO_INCREMENT, FALSE);
+                }
+            }
+        } else if (Subtype == 1 && A->WaitingAssoc && MpduLen >= 30) { // Association Response
+            if (RtlCompareMemory(Frame + 4, A->SelfMac, 6) == 6 &&
+                RtlCompareMemory(Frame + 16, A->Status.CurBssid, 6) == 6) {
+                USHORT Status = (USHORT)Frame[26] | ((USHORT)Frame[27] << 8);
+                USHORT Aid    = ((USHORT)Frame[28] | ((USHORT)Frame[29] << 8)) & 0x3FFFU;
+                A->AssocStatus  = Status;
+                A->AssocAid     = Aid;
+                A->WaitingAssoc = FALSE;
+                KeSetEvent(&A->AssocEvent, IO_NO_INCREMENT, FALSE);
+            }
+        }
+    } else if (Type == 2 && A->Status.LinkState >= SANTONI_LINK_HANDSHAKE) { // Data
+        if ((Subtype & 0x04U) != 0) return; // Ignore Null / QoS-Null
+        if ((Fc & 0x0300U) != 0x0200U) return; // Must be FromDS=1, ToDS=0
+        if (RtlCompareMemory(Frame + 10, A->Status.CurBssid, 6) != 6) return; // Addr2 == BSSID
+
+        ULONG HdrLen = (Subtype & 0x08U) ? 26UL : 24UL;
+        ULONG PayOff = (DataOff >= HdrOff + HdrLen && DataOff < HdrOff + MpduLen) ? DataOff : (HdrOff + HdrLen);
+        if (PayOff + 8 > HdrOff + MpduLen) return;
+
+        const UCHAR *Llc = Buf + PayOff;
+        ULONG LlcLen = (HdrOff + MpduLen) - PayOff;
+
+        // LLC/SNAP: AA AA 03 00 00 00 <EtherTypeHi> <EtherTypeLo>
+        if (Llc[0] == 0xAA && Llc[1] == 0xAA && Llc[2] == 0x03 &&
+            Llc[3] == 0x00 && Llc[4] == 0x00 && Llc[5] == 0x00)
+        {
+            USHORT EtherType = ((USHORT)Llc[6] << 8) | (USHORT)Llc[7];
+            const UCHAR *Payload = Llc + 8;
+            ULONG PayLen = LlcLen - 8;
+
+            if (EtherType == 0x888EU) { // EAPOL (WPA2 4-way handshake)
+                if (PayLen > 0 && PayLen <= SANTONI_WIFI_MAX_EAPOL) {
+                    KIRQL OldIrql;
+                    KeAcquireSpinLock(&A->EapolLock, &OldIrql);
+                    ULONG NextHead = (A->EapolHead + 1UL) % EAPOL_QUEUE_SIZE;
+                    if (NextHead != A->EapolTail) {
+                        A->EapolQ[A->EapolHead].Length = PayLen;
+                        RtlCopyMemory(A->EapolQ[A->EapolHead].Data, Payload, PayLen);
+                        A->EapolHead = NextHead;
+                        A->Status.EapolRxCount++;
+                    }
+                    KeReleaseSpinLock(&A->EapolLock, OldIrql);
+                }
+            } else if (A->Status.LinkState == SANTONI_LINK_CONNECTED) {
+                if (PayLen + 14 <= SANTONI_MAX_ETH_FRAME) {
+                    UCHAR Eth[SANTONI_MAX_ETH_FRAME];
+                    RtlCopyMemory(Eth + 0, Frame + 4, 6);   // Dst = Addr1
+                    RtlCopyMemory(Eth + 6, Frame + 16, 6);  // Src = Addr3
+                    Eth[12] = Llc[6];
+                    Eth[13] = Llc[7];
+                    if (PayLen > 0) RtlCopyMemory(Eth + 14, Payload, PayLen);
+                    IndicateEthernetRx(A, Eth, PayLen + 14);
+                }
+            }
+        }
+    }
+}
+
+static VOID PollDxeRxRing(PSANTONI_WIFI_ADAPTER A, DXE_RING *Ring, ULONG RearmCtrl, ULONG ChMask, ULONG StatusReg)
+{
+    ULONG IntReason = Rd32(A->DxeBase, StatusReg);
+    if (IntReason & (WCN36XX_CH_STAT_INT_DONE_MASK | WCN36XX_CH_STAT_INT_ED_MASK | WCN36XX_CH_STAT_INT_ERR_MASK)) {
+        Wr32(A->DxeBase, WCN36XX_DXE_0_INT_CLR, ChMask);
+        if (IntReason & WCN36XX_CH_STAT_INT_ERR_MASK)  Wr32(A->DxeBase, WCN36XX_DXE_0_INT_ERR_CLR,  ChMask);
+        if (IntReason & WCN36XX_CH_STAT_INT_DONE_MASK) Wr32(A->DxeBase, WCN36XX_DXE_0_INT_DONE_CLR, ChMask);
+        if (IntReason & WCN36XX_CH_STAT_INT_ED_MASK)   Wr32(A->DxeBase, WCN36XX_DXE_0_INT_ED_CLR,   ChMask);
+    }
 
     ULONG Reaped = 0;
     while (Reaped < Ring->Count) {
         WCN36XX_DXE_DESC *d = &Ring->Descs[Ring->Head];
-        if ((READ_REGISTER_ULONG((volatile ULONG *)&d->Ctrl) & WCN36xx_DXE_CTRL_VLD) != 0) {
-            break;
-        }
+        if ((READ_REGISTER_ULONG((volatile ULONG *)&d->Ctrl) & WCN36xx_DXE_CTRL_VLD) != 0) break;
         KeMemoryBarrier();
 
         PUCHAR Buf = Ring->Bufs + Ring->Head * RX_BUF_STRIDE;
-        ULONG BdWords[19]; // sizeof(wcn36xx_rx_bd) = 76 bytes = 19 dwords
-        for (ULONG k = 0; k < 19; k++) {
-            BdWords[k] = Bswap32(((volatile ULONG *)Buf)[k]);
-        }
+        ULONG BdWords[19];
+        for (ULONG k = 0; k < 19; k++) BdWords[k] = Bswap32(((volatile ULONG *)Buf)[k]);
 
-        // wcn36xx_pdu is at BdWords[1..4]:
-        // BdWords[3]: pdu_count[6:0], mpdu_data_off[15:7], mpdu_header_off[23:16], mpdu_header_len[31:24]
-        // BdWords[4]: reserved[7:0], tid[11:8], bd_ssn[13:12], reserved[15:14], mpdu_len[31:16]
-        // BdWords[7]: phy_stat0 -> rssi0 = 100 - ((phy_stat0 >> 24) & 0xFF)
+        ULONG DataOff = (BdWords[3] >> 7)  & 0x1FFUL;
         ULONG HdrOff  = (BdWords[3] >> 16) & 0xFFUL;
         ULONG MpduLen = (BdWords[4] >> 16) & 0xFFFFUL;
         LONG  Rssi    = -(100L - (LONG)((BdWords[7] >> 24) & 0xFFUL));
         if (Rssi < -120) Rssi = -120;
         if (Rssi > -10)  Rssi = -10;
 
-        Ext->Status.RxPacketsTotal++;
-        if (ScanRes) ScanRes->RxDuringScan++;
+        A->Status.RxPacketsTotal++;
+        if (A->Scanning && A->ScanTarget) A->ScanTarget->RxDuringScan++;
 
         if (HdrOff >= 76 && MpduLen >= 24 && (HdrOff + MpduLen) <= RX_BUF_STRIDE) {
-            USHORT Fc = (USHORT)Buf[HdrOff] | ((USHORT)Buf[HdrOff + 1] << 8);
-            UCHAR TypeSub = (UCHAR)(Fc & 0xFCU);
-            if (TypeSub == 0x80U || TypeSub == 0x50U) {
-                Ext->Status.RxBeaconsTotal++;
-                if (ScanRes) {
-                    RecordBeacon(ScanRes, Buf + HdrOff, MpduLen, CurChan, (CHAR)Rssi);
-                }
-            }
+            HandleRx80211Frame(A, Buf, HdrOff, DataOff, MpduLen, (CHAR)Rssi);
         }
 
-        // Re-arm descriptor for next DMA packet
         d->DstAddrL = Ring->BufsPhys + Ring->Head * RX_BUF_STRIDE;
         KeMemoryBarrier();
         WRITE_REGISTER_ULONG((volatile ULONG *)&d->Ctrl, RearmCtrl);
@@ -1027,207 +1629,408 @@ static VOID PollDxeRxRing(
     }
 
     if (Reaped > 0 || (IntReason & (WCN36XX_CH_STAT_INT_DONE_MASK | WCN36XX_CH_STAT_INT_ED_MASK))) {
-        Wr32(Ext->DxeBase, WCN36XX_DXE_ENCH_ADDR, ChMask);
+        Wr32(A->DxeBase, WCN36XX_DXE_ENCH_ADDR, ChMask);
     }
 }
 
-static NTSTATUS PerformWifiScan(PSANTONI_WIFI_EXT Ext, SANTONI_WIFI_SCAN_RESULT *OutRes)
+static VOID DxePollThread(PVOID Context)
 {
-    RtlZeroMemory(OutRes, sizeof(*OutRes));
-    if (Ext->Status.Stage < 4) {
-        return STATUS_DEVICE_NOT_READY;
+    PSANTONI_WIFI_ADAPTER A = (PSANTONI_WIFI_ADAPTER)Context;
+    while (!A->StopThread) {
+        if (A->Status.Stage >= 4) {
+            PollDxeRxRing(A, &A->RxHigh, WCN36XX_DXE_CTRL_RX_H, WCN36XX_INT_MASK_CHAN_RX_H,
+                          WCN36XX_DXE_RX_HIGH_OFFSET + WCN36XX_DXE_CH_STATUS_OFF);
+            PollDxeRxRing(A, &A->RxLow,  WCN36XX_DXE_CTRL_RX_L, WCN36XX_INT_MASK_CHAN_RX_L,
+                          WCN36XX_DXE_RX_LOW_OFFSET  + WCN36XX_DXE_CH_STATUS_OFF);
+            ClearTxInt(A, WCN36XX_DXE_TX_HIGH_OFFSET + WCN36XX_DXE_CH_STATUS_OFF, WCN36XX_INT_MASK_CHAN_TX_H);
+            ClearTxInt(A, WCN36XX_DXE_TX_LOW_OFFSET  + WCN36XX_DXE_CH_STATUS_OFF, WCN36XX_INT_MASK_CHAN_TX_L);
+        }
+        SleepMs((A->Status.LinkState >= SANTONI_LINK_AUTH || A->Scanning) ? 1 : 10);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+// ============================================================================
+// High-Level Wi-Fi Control Operations (Scan, Connect, Disconnect, EAPOL, Keys)
+// ============================================================================
+
+static VOID IndicateNdisLinkState(PSANTONI_WIFI_ADAPTER A, BOOLEAN Connected)
+{
+    if (!A->MiniportHandle) return;
+    NDIS_LINK_STATE Link;
+    NdisZeroMemory(&Link, sizeof(Link));
+    Link.Header.Type     = NDIS_OBJECT_TYPE_DEFAULT;
+    Link.Header.Revision = NDIS_LINK_STATE_REVISION_1;
+    Link.Header.Size     = NDIS_SIZEOF_LINK_STATE_REVISION_1;
+    Link.MediaConnectState = Connected ? MediaConnectStateConnected : MediaConnectStateDisconnected;
+    Link.MediaDuplexState  = MediaDuplexStateFull;
+    Link.XmitLinkSpeed     = Connected ? SANTONI_LINK_SPEED : NDIS_LINK_SPEED_UNKNOWN;
+    Link.RcvLinkSpeed      = Connected ? SANTONI_LINK_SPEED : NDIS_LINK_SPEED_UNKNOWN;
+
+    NDIS_STATUS_INDICATION Ind;
+    NdisZeroMemory(&Ind, sizeof(Ind));
+    Ind.Header.Type     = NDIS_OBJECT_TYPE_STATUS_INDICATION;
+    Ind.Header.Revision = NDIS_STATUS_INDICATION_REVISION_1;
+    Ind.Header.Size     = NDIS_SIZEOF_STATUS_INDICATION_REVISION_1;
+    Ind.SourceHandle    = A->MiniportHandle;
+    Ind.StatusCode      = NDIS_STATUS_LINK_STATE;
+    Ind.StatusBuffer    = &Link;
+    Ind.StatusBufferSize = sizeof(Link);
+    NdisMIndicateStatusEx(A->MiniportHandle, &Ind);
+}
+
+static VOID WifiDisconnectInternal(PSANTONI_WIFI_ADAPTER A)
+{
+    BOOLEAN WasConnected = (A->Status.LinkState == SANTONI_LINK_CONNECTED);
+    A->Status.LinkState = SANTONI_LINK_DISCONNECTED;
+    A->DataEncrypted    = FALSE;
+    A->EncryptType      = WCN36XX_HAL_ED_NONE;
+    A->WaitingAuth      = FALSE;
+    A->WaitingAssoc     = FALSE;
+
+    if (A->Status.Stage >= 4) {
+        WcnHalDeleteBss(A);
+        UCHAR ZeroMac[6] = { 0 };
+        WcnHalSetLinkSt(A, ZeroMac, WCN36XX_HAL_LINK_IDLE_STATE);
     }
 
-    ExAcquireFastMutex(&Ext->OpMutex);
+    RtlZeroMemory(A->Status.CurBssid, 6);
+    RtlZeroMemory(A->Status.CurSsid, sizeof(A->Status.CurSsid));
+    A->Status.CurSsidLen = 0;
+    A->Status.CurChannel = 0;
+    A->Status.AssocId    = 0;
 
-    // 1. INIT_SCAN_REQ
+    if (WasConnected) IndicateNdisLinkState(A, FALSE);
+}
+
+static NTSTATUS WifiScan(PSANTONI_WIFI_ADAPTER A, SANTONI_WIFI_SCAN_RESULT *OutRes)
+{
+    RtlZeroMemory(OutRes, sizeof(*OutRes));
+    if (A->Status.Stage < 4) return STATUS_DEVICE_NOT_READY;
+
+    ExAcquireFastMutex(&A->OpMutex);
+    A->ScanTarget = OutRes;
+    A->Scanning   = TRUE;
+
     {
-        HAL_INIT_SCAN_REQ *Req = (HAL_INIT_SCAN_REQ *)Ext->HalBuf;
+        HAL_INIT_SCAN_REQ *Req = (HAL_INIT_SCAN_REQ *)A->HalBuf;
         RtlZeroMemory(Req, sizeof(*Req));
         Req->Hdr.MsgType = WCN36XX_HAL_INIT_SCAN_REQ;
         Req->Hdr.Len     = sizeof(*Req);
         Req->Mode        = HAL_SYS_MODE_SCAN;
         ULONG RspLen = 0;
-        HalSendAndWait(Ext, sizeof(*Req), &RspLen);
+        HalSendAndWait(A, sizeof(*Req), &RspLen);
     }
 
-    // 2. Scan 2.4 GHz channels 1..11 (130 ms passive dwell per channel)
     for (UCHAR ch = 1; ch <= 11; ch++) {
-        HAL_START_SCAN_REQ *SReq = (HAL_START_SCAN_REQ *)Ext->HalBuf;
+        A->ScanChannel = ch;
+        HAL_START_SCAN_REQ *SReq = (HAL_START_SCAN_REQ *)A->HalBuf;
         RtlZeroMemory(SReq, sizeof(*SReq));
         SReq->Hdr.MsgType = WCN36XX_HAL_START_SCAN_REQ;
         SReq->Hdr.Len     = sizeof(*SReq);
         SReq->ScanChannel = ch;
         ULONG RspLen = 0;
-        if (HalSendAndWait(Ext, sizeof(*SReq), &RspLen)) {
-            for (ULONG t = 0; t < 26; t++) { // 26 * 5 ms = 130 ms
-                PollDxeRxRing(Ext, &Ext->RxHigh, WCN36XX_DXE_CTRL_RX_H,
-                              WCN36XX_INT_MASK_CHAN_RX_H,
-                              WCN36XX_DXE_RX_HIGH_OFFSET + WCN36XX_DXE_CH_STATUS_OFF,
-                              ch, OutRes);
-                PollDxeRxRing(Ext, &Ext->RxLow, WCN36XX_DXE_CTRL_RX_L,
-                              WCN36XX_INT_MASK_CHAN_RX_L,
-                              WCN36XX_DXE_RX_LOW_OFFSET + WCN36XX_DXE_CH_STATUS_OFF,
-                              ch, OutRes);
-                SleepMs(5);
-            }
-
-            HAL_END_SCAN_REQ *EReq = (HAL_END_SCAN_REQ *)Ext->HalBuf;
+        if (HalSendAndWait(A, sizeof(*SReq), &RspLen)) {
+            SleepMs(120);
+            HAL_END_SCAN_REQ *EReq = (HAL_END_SCAN_REQ *)A->HalBuf;
             RtlZeroMemory(EReq, sizeof(*EReq));
             EReq->Hdr.MsgType = WCN36XX_HAL_END_SCAN_REQ;
             EReq->Hdr.Len     = sizeof(*EReq);
             EReq->ScanChannel = ch;
-            HalSendAndWait(Ext, sizeof(*EReq), &RspLen);
+            HalSendAndWait(A, sizeof(*EReq), &RspLen);
         }
     }
 
-    // 3. FINISH_SCAN_REQ
     {
-        HAL_FINISH_SCAN_REQ *FReq = (HAL_FINISH_SCAN_REQ *)Ext->HalBuf;
+        HAL_FINISH_SCAN_REQ *FReq = (HAL_FINISH_SCAN_REQ *)A->HalBuf;
         RtlZeroMemory(FReq, sizeof(*FReq));
         FReq->Hdr.MsgType = WCN36XX_HAL_FINISH_SCAN_REQ;
         FReq->Hdr.Len     = sizeof(*FReq);
         FReq->Mode        = HAL_SYS_MODE_SCAN;
-        FReq->OperChannel = 1;
+        FReq->OperChannel = (A->Status.CurChannel >= 1 && A->Status.CurChannel <= 13) ? A->Status.CurChannel : 1;
         ULONG RspLen = 0;
-        HalSendAndWait(Ext, sizeof(*FReq), &RspLen);
+        HalSendAndWait(A, sizeof(*FReq), &RspLen);
     }
 
-    WriteRegDword(L"DbgRxPackets", Ext->Status.RxPacketsTotal);
-    WriteRegDword(L"DbgRxBeacons", Ext->Status.RxBeaconsTotal);
-    WriteRegDword(L"DbgLastScanAps", OutRes->Count);
-
-    ExReleaseFastMutex(&Ext->OpMutex);
+    A->Scanning   = FALSE;
+    A->ScanTarget = NULL;
+    ExReleaseFastMutex(&A->OpMutex);
     return STATUS_SUCCESS;
 }
 
-// ============================================================================
-// Hardware Start / Stop & WDM Dispatch
-// ============================================================================
-
-static NTSTATUS StartHardware(PSANTONI_WIFI_EXT Ext)
+static NTSTATUS WifiConnect(PSANTONI_WIFI_ADAPTER A, const SANTONI_WIFI_CONNECT_REQ *Req)
 {
-    PHYSICAL_ADDRESS Pa;
-    RtlZeroMemory(&Ext->Status, sizeof(Ext->Status));
+    if (A->Status.Stage < 4 || Req->Channel < 1 || Req->Channel > 13) return STATUS_INVALID_PARAMETER;
 
-    Ext->HalBuf = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolNx, WCN36XX_HAL_BUF_SIZE, SANTONI_WIFI_TAG);
-    if (!Ext->HalBuf) return STATUS_INSUFFICIENT_RESOURCES;
+    ExAcquireFastMutex(&A->OpMutex);
+    WifiDisconnectInternal(A);
 
-    Pa.QuadPart = SMEM_PHYS_BASE;     Ext->SmemBase    = (PUCHAR)MmMapIoSpace(Pa, SMEM_PHYS_SIZE, MmNonCached);
-    Pa.QuadPart = APCS_IPC_PHYS_BASE; Ext->ApcsIpcBase = (PUCHAR)MmMapIoSpace(Pa, APCS_IPC_PHYS_SIZE, MmNonCached);
-    Pa.QuadPart = DXE_PHYS_BASE;      Ext->DxeBase     = (PUCHAR)MmMapIoSpace(Pa, DXE_PHYS_SIZE, MmNonCached);
-    Pa.QuadPart = CCU_PHYS_BASE;      Ext->CcuBase     = (PUCHAR)MmMapIoSpace(Pa, CCU_PHYS_SIZE, MmNonCached);
-
-    if (!Ext->SmemBase || !Ext->ApcsIpcBase || !Ext->DxeBase || !Ext->CcuBase) {
-        Ext->Status.LastError = 1;
-        return STATUS_INSUFFICIENT_RESOURCES;
+    // Clear EAPOL queue
+    {
+        KIRQL OldIrql;
+        KeAcquireSpinLock(&A->EapolLock, &OldIrql);
+        A->EapolHead = A->EapolTail = 0;
+        KeReleaseSpinLock(&A->EapolLock, OldIrql);
     }
 
-    // 1. Locate & open WLAN_CTRL SMD channel
-    if (!SmdLocateChannel(Ext, "WLAN_CTRL", &Ext->WlanCtrl)) {
-        Ext->Status.LastError = 2;
-        WriteRegDword(L"DbgStage", 0);
-        WriteRegDword(L"DbgLastErr", 2);
-        return STATUS_SUCCESS; // Still expose device so 4X Wi-Fi.exe can show diagnostic status!
-    }
-    SmdOpenChannel(Ext, &Ext->WlanCtrl);
-    Ext->Status.Stage = 1;
+    RtlCopyMemory(A->Status.CurBssid, Req->Bssid, 6);
+    A->Status.CurChannel  = Req->Channel;
+    A->Status.CurSecurity = Req->Security;
+    A->Status.CurSsidLen  = (Req->SsidLen > 32) ? 32 : Req->SsidLen;
+    RtlCopyMemory(A->Status.CurSsid, Req->Ssid, A->Status.CurSsidLen);
+    A->Status.CurSsid[A->Status.CurSsidLen] = '\0';
+    A->Status.LastError   = 0;
 
-    // 2. Load NV via WLAN_CTRL HAL
-    if (WcnHalLoadNv(Ext)) {
-        Ext->Status.Stage = 2;
-        // 3. HAL_START_REQ
-        if (WcnHalStart(Ext)) {
-            Ext->Status.Stage = 3;
-            // 4. Init Pronto v3 DXE DMA
-            if (WcnDxeInit(Ext)) {
-                Ext->Status.Stage = 4; // FULLY READY!
-            }
+    // 1. Pre-association HAL setup
+    WcnHalSwitchChannel(A, Req->Channel, Req->Bssid);
+    WcnHalSetLinkSt(A, Req->Bssid, WCN36XX_HAL_LINK_PREASSOC_STATE);
+    WcnHalJoin(A, Req->Bssid, Req->Channel);
+    if (!WcnHalConfigBss(A, Req->Bssid, (const UCHAR *)A->Status.CurSsid, A->Status.CurSsidLen, Req->Channel, 0, FALSE)) {
+        A->Status.LastError = 401;
+        WifiDisconnectInternal(A);
+        ExReleaseFastMutex(&A->OpMutex);
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    // 2. 802.11 Open Authentication (retry up to 4x)
+    A->Status.LinkState = SANTONI_LINK_AUTH;
+    BOOLEAN AuthOk = FALSE;
+    for (ULONG attempt = 0; attempt < 4 && !AuthOk; attempt++) {
+        UCHAR Auth[30];
+        RtlZeroMemory(Auth, sizeof(Auth));
+        Auth[0] = 0xB0; Auth[1] = 0x00; // Authentication
+        Auth[2] = 0x3A; Auth[3] = 0x01; // Duration
+        RtlCopyMemory(Auth + 4,  Req->Bssid, 6);
+        RtlCopyMemory(Auth + 10, A->SelfMac, 6);
+        RtlCopyMemory(Auth + 16, Req->Bssid, 6);
+        USHORT Seq = (USHORT)((++A->TxSeqNum) << 4);
+        Auth[22] = (UCHAR)(Seq & 0xFF); Auth[23] = (UCHAR)(Seq >> 8);
+        Auth[24] = 0; Auth[25] = 0;     // Open System (0)
+        Auth[26] = 1; Auth[27] = 0;     // Seq 1
+        Auth[28] = 0; Auth[29] = 0;     // Status 0
+
+        KeClearEvent(&A->AuthEvent);
+        A->AuthStatus  = 0xFFFF;
+        A->WaitingAuth = TRUE;
+        WcnDxeTx80211(A, Auth, sizeof(Auth), FALSE, FALSE, FALSE);
+
+        LARGE_INTEGER To; To.QuadPart = -400LL * 10000LL; // 400 ms
+        if (KeWaitForSingleObject(&A->AuthEvent, Executive, KernelMode, FALSE, &To) == STATUS_SUCCESS &&
+            A->AuthStatus == 0) {
+            AuthOk = TRUE;
         }
+        A->WaitingAuth = FALSE;
+    }
+    if (!AuthOk) {
+        A->Status.LastError = 402; // Auth timeout / rejected
+        WifiDisconnectInternal(A);
+        ExReleaseFastMutex(&A->OpMutex);
+        return STATUS_IO_TIMEOUT;
     }
 
-    WriteRegDword(L"DbgStage",   Ext->Status.Stage);
-    WriteRegDword(L"DbgLastErr", Ext->Status.LastError);
-    WriteRegDword(L"DbgNvChunks",Ext->Status.NvChunks);
-    Ext->Started = TRUE;
+    // 3. 802.11 Association Request (retry up to 4x)
+    A->Status.LinkState = SANTONI_LINK_ASSOC;
+    BOOLEAN AssocOk = FALSE;
+    for (ULONG attempt = 0; attempt < 4 && !AssocOk; attempt++) {
+        UCHAR Assoc[128];
+        RtlZeroMemory(Assoc, sizeof(Assoc));
+        Assoc[0] = 0x00; Assoc[1] = 0x00; // Assoc Req
+        Assoc[2] = 0x3A; Assoc[3] = 0x01;
+        RtlCopyMemory(Assoc + 4,  Req->Bssid, 6);
+        RtlCopyMemory(Assoc + 10, A->SelfMac, 6);
+        RtlCopyMemory(Assoc + 16, Req->Bssid, 6);
+        USHORT Seq = (USHORT)((++A->TxSeqNum) << 4);
+        Assoc[22] = (UCHAR)(Seq & 0xFF); Assoc[23] = (UCHAR)(Seq >> 8);
+
+        // Capability: ESS | ShortPreamble | ShortSlot | (Privacy if WPA2)
+        USHORT Cap = 0x0421U | (Req->Security ? 0x0010U : 0x0000U);
+        Assoc[24] = (UCHAR)(Cap & 0xFF); Assoc[25] = (UCHAR)(Cap >> 8);
+        Assoc[26] = 10; Assoc[27] = 0; // Listen interval = 10
+
+        ULONG p = 28;
+        // SSID IE
+        Assoc[p++] = 0; Assoc[p++] = A->Status.CurSsidLen;
+        RtlCopyMemory(Assoc + p, A->Status.CurSsid, A->Status.CurSsidLen); p += A->Status.CurSsidLen;
+        // Supported Rates (1,2,5.5,11,6,9,12,18 Mbps)
+        static const UCHAR SuppRates[] = { 1, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24 };
+        RtlCopyMemory(Assoc + p, SuppRates, sizeof(SuppRates)); p += sizeof(SuppRates);
+        // Extended Rates (24,36,48,54 Mbps)
+        static const UCHAR ExtRates[]  = { 50, 4, 0x30, 0x48, 0x60, 0x6C };
+        RtlCopyMemory(Assoc + p, ExtRates, sizeof(ExtRates)); p += sizeof(ExtRates);
+        // RSN IE for WPA2-PSK (AES-CCMP)
+        if (Req->Security) {
+            static const UCHAR RsnIe[] = {
+                0x30, 0x14, 0x01, 0x00,
+                0x00, 0x0F, 0xAC, 0x04, // Group: CCMP
+                0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, // Pairwise: CCMP
+                0x01, 0x00, 0x00, 0x0F, 0xAC, 0x02, // AKM: PSK
+                0x00, 0x00
+            };
+            RtlCopyMemory(Assoc + p, RsnIe, sizeof(RsnIe)); p += sizeof(RsnIe);
+        }
+
+        KeClearEvent(&A->AssocEvent);
+        A->AssocStatus  = 0xFFFF;
+        A->AssocAid     = 0;
+        A->WaitingAssoc = TRUE;
+        WcnDxeTx80211(A, Assoc, p, FALSE, FALSE, FALSE);
+
+        LARGE_INTEGER To; To.QuadPart = -500LL * 10000LL; // 500 ms
+        if (KeWaitForSingleObject(&A->AssocEvent, Executive, KernelMode, FALSE, &To) == STATUS_SUCCESS &&
+            A->AssocStatus == 0) {
+            AssocOk = TRUE;
+        }
+        A->WaitingAssoc = FALSE;
+    }
+    if (!AssocOk) {
+        A->Status.LastError = 403; // Assoc timeout / rejected
+        WifiDisconnectInternal(A);
+        ExReleaseFastMutex(&A->OpMutex);
+        return STATUS_IO_TIMEOUT;
+    }
+
+    A->Status.AssocId = A->AssocAid;
+
+    // 4. Post-association HAL setup
+    WcnHalSetLinkSt(A, Req->Bssid, WCN36XX_HAL_LINK_POSTASSOC_STATE);
+    if (!WcnHalConfigBss(A, Req->Bssid, (const UCHAR *)A->Status.CurSsid, A->Status.CurSsidLen, Req->Channel, A->AssocAid, TRUE) ||
+        !WcnHalConfigSta(A, Req->Bssid, A->AssocAid)) {
+        A->Status.LastError = 404;
+        WifiDisconnectInternal(A);
+        ExReleaseFastMutex(&A->OpMutex);
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    if (Req->Security == 0) {
+        A->Status.LinkState = SANTONI_LINK_CONNECTED;
+        IndicateNdisLinkState(A, TRUE);
+    } else {
+        A->Status.LinkState = SANTONI_LINK_HANDSHAKE;
+    }
+
+    ExReleaseFastMutex(&A->OpMutex);
     return STATUS_SUCCESS;
 }
 
-static VOID StopHardware(PSANTONI_WIFI_EXT Ext)
+static NTSTATUS WifiSendEapol(PSANTONI_WIFI_ADAPTER A, const SANTONI_WIFI_EAPOL_FRAME *Frm)
 {
-    Ext->Started = FALSE;
-    if (Ext->DxeBase && Ext->Status.Stage >= 4) {
-        Wr32(Ext->DxeBase, WCN36XX_DXE_INT_MASK_REG, 0);
-        Wr32(Ext->DxeBase, WCN36XX_DXE_REG_CSR_RESET, WCN36XX_DXE_REG_RESET);
+    if (A->Status.LinkState < SANTONI_LINK_HANDSHAKE || Frm->Length == 0 || Frm->Length > SANTONI_WIFI_MAX_EAPOL) {
+        return STATUS_INVALID_PARAMETER;
     }
-    FreeDxeRing(&Ext->TxLow);
-    FreeDxeRing(&Ext->TxHigh);
-    FreeDxeRing(&Ext->RxLow);
-    FreeDxeRing(&Ext->RxHigh);
+    UCHAR Dot11[32 + SANTONI_WIFI_MAX_EAPOL];
+    RtlZeroMemory(Dot11, 32);
+    Dot11[0] = 0x08; Dot11[1] = 0x01; // Data, ToDS=1, unencrypted
+    Dot11[2] = 0x3A; Dot11[3] = 0x01;
+    RtlCopyMemory(Dot11 + 4,  A->Status.CurBssid, 6); // Addr1 = BSSID
+    RtlCopyMemory(Dot11 + 10, A->SelfMac, 6);         // Addr2 = Self
+    RtlCopyMemory(Dot11 + 16, A->Status.CurBssid, 6); // Addr3 = Dst (AP)
+    Dot11[24] = 0xAA; Dot11[25] = 0xAA; Dot11[26] = 0x03;
+    Dot11[27] = 0x00; Dot11[28] = 0x00; Dot11[29] = 0x00;
+    Dot11[30] = 0x88; Dot11[31] = 0x8E;
+    RtlCopyMemory(Dot11 + 32, Frm->Data, Frm->Length);
 
-    Ext->WlanCtrl.Valid = FALSE;
-    if (Ext->SmemBase)    { MmUnmapIoSpace(Ext->SmemBase, SMEM_PHYS_SIZE);        Ext->SmemBase = NULL; }
-    if (Ext->ApcsIpcBase) { MmUnmapIoSpace(Ext->ApcsIpcBase, APCS_IPC_PHYS_SIZE); Ext->ApcsIpcBase = NULL; }
-    if (Ext->DxeBase)     { MmUnmapIoSpace(Ext->DxeBase, DXE_PHYS_SIZE);          Ext->DxeBase = NULL; }
-    if (Ext->CcuBase)     { MmUnmapIoSpace(Ext->CcuBase, CCU_PHYS_SIZE);          Ext->CcuBase = NULL; }
-    if (Ext->HalBuf)      { ExFreePoolWithTag(Ext->HalBuf, SANTONI_WIFI_TAG);     Ext->HalBuf = NULL; }
-}
-
-static NTSTATUS ForwardSyncComp(PDEVICE_OBJECT Dev, PIRP Irp, PVOID Ctx)
-{
-    UNREFERENCED_PARAMETER(Dev); UNREFERENCED_PARAMETER(Irp);
-    KeSetEvent((PKEVENT)Ctx, IO_NO_INCREMENT, FALSE);
-    return STATUS_MORE_PROCESSING_REQUIRED;
-}
-
-static NTSTATUS ForwardSync(PDEVICE_OBJECT Lower, PIRP Irp)
-{
-    KEVENT Ev;
-    KeInitializeEvent(&Ev, NotificationEvent, FALSE);
-    IoCopyCurrentIrpStackLocationToNext(Irp);
-    IoSetCompletionRoutine(Irp, ForwardSyncComp, &Ev, TRUE, TRUE, TRUE);
-    NTSTATUS St = IoCallDriver(Lower, Irp);
-    if (St == STATUS_PENDING) {
-        KeWaitForSingleObject(&Ev, Executive, KernelMode, FALSE, NULL);
-        St = Irp->IoStatus.Status;
+    if (!WcnDxeTx80211(A, Dot11, 32 + Frm->Length, TRUE, FALSE, FALSE)) {
+        return STATUS_DEVICE_BUSY;
     }
-    return St;
+    A->Status.EapolTxCount++;
+    return STATUS_SUCCESS;
 }
 
-static NTSTATUS DispatchCreateClose(PDEVICE_OBJECT Dev, PIRP Irp)
+static NTSTATUS WifiSetKeys(PSANTONI_WIFI_ADAPTER A, const SANTONI_WIFI_KEYS *Keys)
+{
+    if (A->Status.LinkState < SANTONI_LINK_HANDSHAKE) return STATUS_INVALID_DEVICE_STATE;
+
+    ExAcquireFastMutex(&A->OpMutex);
+    A->EncryptType = WCN36XX_HAL_ED_CCMP;
+
+    // Re-configure BSS & STA with EncryptType=CCMP (exact wcn36xx_set_key sequence!)
+    WcnHalConfigBss(A, A->Status.CurBssid, (const UCHAR *)A->Status.CurSsid, A->Status.CurSsidLen,
+                    A->Status.CurChannel, A->Status.AssocId, TRUE);
+    WcnHalConfigSta(A, A->Status.CurBssid, A->Status.AssocId);
+
+    if (!WcnHalSetStaKey(A, Keys->PtkTk)) {
+        A->Status.LastError = 501;
+        ExReleaseFastMutex(&A->OpMutex);
+        return STATUS_UNSUCCESSFUL;
+    }
+    if (Keys->HasGtk) {
+        WcnHalSetBssKey(A, Keys->GtkKeyId, Keys->Gtk);
+    }
+
+    A->DataEncrypted    = TRUE;
+    A->Status.LinkState = SANTONI_LINK_CONNECTED;
+    IndicateNdisLinkState(A, TRUE);
+    ExReleaseFastMutex(&A->OpMutex);
+    return STATUS_SUCCESS;
+}
+
+// ============================================================================
+// Control Device IOCTLs (\\.\SantoniWifi for 4X Wi-Fi.exe)
+// ============================================================================
+
+static NTSTATUS ControlCreateClose(PDEVICE_OBJECT Dev, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(Dev);
-    Irp->IoStatus.Status      = STATUS_SUCCESS;
+    Irp->IoStatus.Status = STATUS_SUCCESS;
     Irp->IoStatus.Information = 0;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS DispatchIoctl(PDEVICE_OBJECT Dev, PIRP Irp)
+static NTSTATUS ControlIoctl(PDEVICE_OBJECT Dev, PIRP Irp)
 {
-    PSANTONI_WIFI_EXT  Ext  = (PSANTONI_WIFI_EXT)Dev->DeviceExtension;
+    UNREFERENCED_PARAMETER(Dev);
     PIO_STACK_LOCATION Sp   = IoGetCurrentIrpStackLocation(Irp);
     ULONG              Code = Sp->Parameters.DeviceIoControl.IoControlCode;
+    ULONG              InL  = Sp->Parameters.DeviceIoControl.InputBufferLength;
     ULONG              OutL = Sp->Parameters.DeviceIoControl.OutputBufferLength;
     PVOID              Buf  = Irp->AssociatedIrp.SystemBuffer;
     NTSTATUS           St   = STATUS_INVALID_DEVICE_REQUEST;
     ULONG_PTR          Info = 0;
 
-    if (Code == IOCTL_SANTONI_WIFI_STATUS) {
+    PSANTONI_WIFI_ADAPTER A = gAdapter;
+    if (!A) {
+        St = STATUS_DEVICE_NOT_READY;
+    } else if (Code == IOCTL_SANTONI_WIFI_STATUS) {
         if (Buf && OutL >= sizeof(SANTONI_WIFI_STATUS)) {
-            RtlCopyMemory(Buf, &Ext->Status, sizeof(SANTONI_WIFI_STATUS));
-            St   = STATUS_SUCCESS;
-            Info = sizeof(SANTONI_WIFI_STATUS);
-        } else {
-            St = STATUS_BUFFER_TOO_SMALL;
-        }
+            RtlCopyMemory(Buf, &A->Status, sizeof(SANTONI_WIFI_STATUS));
+            St = STATUS_SUCCESS; Info = sizeof(SANTONI_WIFI_STATUS);
+        } else St = STATUS_BUFFER_TOO_SMALL;
     } else if (Code == IOCTL_SANTONI_WIFI_SCAN) {
         if (Buf && OutL >= sizeof(SANTONI_WIFI_SCAN_RESULT)) {
-            St = PerformWifiScan(Ext, (SANTONI_WIFI_SCAN_RESULT *)Buf);
+            St = WifiScan(A, (SANTONI_WIFI_SCAN_RESULT *)Buf);
             if (NT_SUCCESS(St)) Info = sizeof(SANTONI_WIFI_SCAN_RESULT);
-        } else {
-            St = STATUS_BUFFER_TOO_SMALL;
-        }
+        } else St = STATUS_BUFFER_TOO_SMALL;
+    } else if (Code == IOCTL_SANTONI_WIFI_CONNECT) {
+        if (Buf && InL >= sizeof(SANTONI_WIFI_CONNECT_REQ)) {
+            St = WifiConnect(A, (const SANTONI_WIFI_CONNECT_REQ *)Buf);
+        } else St = STATUS_BUFFER_TOO_SMALL;
+    } else if (Code == IOCTL_SANTONI_WIFI_DISCONNECT) {
+        ExAcquireFastMutex(&A->OpMutex);
+        WifiDisconnectInternal(A);
+        ExReleaseFastMutex(&A->OpMutex);
+        St = STATUS_SUCCESS;
+    } else if (Code == IOCTL_SANTONI_WIFI_RECV_EAPOL) {
+        if (Buf && OutL >= sizeof(SANTONI_WIFI_EAPOL_FRAME)) {
+            SANTONI_WIFI_EAPOL_FRAME *Out = (SANTONI_WIFI_EAPOL_FRAME *)Buf;
+            Out->Length = 0;
+            KIRQL OldIrql;
+            KeAcquireSpinLock(&A->EapolLock, &OldIrql);
+            if (A->EapolTail != A->EapolHead) {
+                RtlCopyMemory(Out, &A->EapolQ[A->EapolTail], sizeof(*Out));
+                A->EapolTail = (A->EapolTail + 1UL) % EAPOL_QUEUE_SIZE;
+            }
+            KeReleaseSpinLock(&A->EapolLock, OldIrql);
+            St = STATUS_SUCCESS; Info = sizeof(SANTONI_WIFI_EAPOL_FRAME);
+        } else St = STATUS_BUFFER_TOO_SMALL;
+    } else if (Code == IOCTL_SANTONI_WIFI_SEND_EAPOL) {
+        if (Buf && InL >= sizeof(SANTONI_WIFI_EAPOL_FRAME)) {
+            St = WifiSendEapol(A, (const SANTONI_WIFI_EAPOL_FRAME *)Buf);
+        } else St = STATUS_BUFFER_TOO_SMALL;
+    } else if (Code == IOCTL_SANTONI_WIFI_SET_KEYS) {
+        if (Buf && InL >= sizeof(SANTONI_WIFI_KEYS)) {
+            St = WifiSetKeys(A, (const SANTONI_WIFI_KEYS *)Buf);
+        } else St = STATUS_BUFFER_TOO_SMALL;
     }
 
     Irp->IoStatus.Status      = St;
@@ -1236,102 +2039,426 @@ static NTSTATUS DispatchIoctl(PDEVICE_OBJECT Dev, PIRP Irp)
     return St;
 }
 
-static NTSTATUS DispatchPnp(PDEVICE_OBJECT Dev, PIRP Irp)
+// ============================================================================
+// NDIS 6.20 Miniport Handlers
+// ============================================================================
+
+static NDIS_STATUS MiniportInitializeEx(
+    NDIS_HANDLE MiniportAdapterHandle,
+    NDIS_HANDLE MiniportDriverContext,
+    PNDIS_MINIPORT_INIT_PARAMETERS MiniportInitParameters
+)
 {
-    PSANTONI_WIFI_EXT  Ext = (PSANTONI_WIFI_EXT)Dev->DeviceExtension;
-    PIO_STACK_LOCATION Sp  = IoGetCurrentIrpStackLocation(Irp);
-    NTSTATUS           St;
+    UNREFERENCED_PARAMETER(MiniportDriverContext);
+    UNREFERENCED_PARAMETER(MiniportInitParameters);
 
-    switch (Sp->MinorFunction) {
-        case IRP_MN_START_DEVICE:
-            St = ForwardSync(Ext->LowerDevice, Irp);
-            if (NT_SUCCESS(St)) {
-                St = StartHardware(Ext);
+    PSANTONI_WIFI_ADAPTER A = (PSANTONI_WIFI_ADAPTER)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*A), SANTONI_WIFI_TAG);
+    if (!A) return NDIS_STATUS_RESOURCES;
+    RtlZeroMemory(A, sizeof(*A));
+
+    A->MiniportHandle = MiniportAdapterHandle;
+    A->BssIndex       = WCN36XX_HAL_BSS_INVALID_IDX;
+    A->BssStaIndex    = WCN36XX_HAL_STA_INVALID_IDX;
+    A->SelfMac[0] = 0x64; A->SelfMac[1] = 0xCC; A->SelfMac[2] = 0x2E;
+    A->SelfMac[3] = 0x89; A->SelfMac[4] = 0x40; A->SelfMac[5] = 0x02;
+    RtlCopyMemory(A->Status.SelfMac, A->SelfMac, 6);
+
+    ExInitializeFastMutex(&A->OpMutex);
+    KeInitializeSpinLock(&A->TxLock);
+    KeInitializeSpinLock(&A->EapolLock);
+    KeInitializeEvent(&A->AuthEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&A->AssocEvent, NotificationEvent, FALSE);
+
+    // 1. NDIS Registration Attributes
+    NDIS_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES RegAttr;
+    NdisZeroMemory(&RegAttr, sizeof(RegAttr));
+    RegAttr.Header.Type     = NDIS_OBJECT_TYPE_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES;
+    RegAttr.Header.Revision = NDIS_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES_REVISION_1;
+    RegAttr.Header.Size     = NDIS_SIZEOF_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES_REVISION_1;
+    RegAttr.MiniportAdapterContext = (NDIS_HANDLE)A;
+    RegAttr.AttributeFlags         = 0;
+    RegAttr.CheckForHangTimeInSeconds = 0;
+    RegAttr.InterfaceType          = NdisInterfaceInternal;
+
+    NDIS_STATUS Status = NdisMSetMiniportAttributes(MiniportAdapterHandle, (PNDIS_MINIPORT_ADAPTER_ATTRIBUTES)&RegAttr);
+    if (Status != NDIS_STATUS_SUCCESS) { ExFreePoolWithTag(A, SANTONI_WIFI_TAG); return Status; }
+
+    // 2. NDIS General Attributes (Standard 802.3 Ethernet so DHCP works out of the box!)
+    NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES GenAttr;
+    NdisZeroMemory(&GenAttr, sizeof(GenAttr));
+    GenAttr.Header.Type     = NDIS_OBJECT_TYPE_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES;
+    GenAttr.Header.Revision = NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES_REVISION_2;
+    GenAttr.Header.Size     = NDIS_SIZEOF_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES_REVISION_2;
+    GenAttr.MediaType          = NdisMedium802_3;
+    GenAttr.PhysicalMediumType = NdisPhysicalMedium802_3;
+    GenAttr.MtuSize            = SANTONI_MTU;
+    GenAttr.MaxXmitLinkSpeed   = SANTONI_LINK_SPEED;
+    GenAttr.MaxRcvLinkSpeed    = SANTONI_LINK_SPEED;
+    GenAttr.XmitLinkSpeed      = NDIS_LINK_SPEED_UNKNOWN;
+    GenAttr.RcvLinkSpeed       = NDIS_LINK_SPEED_UNKNOWN;
+    GenAttr.MediaConnectState  = MediaConnectStateDisconnected;
+    GenAttr.MediaDuplexState   = MediaDuplexStateFull;
+    GenAttr.LookaheadSize      = SANTONI_MTU;
+    GenAttr.MacOptions         = NDIS_MAC_OPTION_COPY_LOOKAHEAD_DATA | NDIS_MAC_OPTION_TRANSFERS_NOT_PEND | NDIS_MAC_OPTION_NO_LOOPBACK;
+    GenAttr.SupportedPacketFilters = NDIS_PACKET_TYPE_DIRECTED | NDIS_PACKET_TYPE_MULTICAST |
+                                     NDIS_PACKET_TYPE_ALL_MULTICAST | NDIS_PACKET_TYPE_BROADCAST | NDIS_PACKET_TYPE_PROMISCUOUS;
+    GenAttr.MaxMulticastListSize = 32;
+    GenAttr.MacAddressLength     = 6;
+    RtlCopyMemory(GenAttr.PermanentMacAddress, A->SelfMac, 6);
+    RtlCopyMemory(GenAttr.CurrentMacAddress,   A->SelfMac, 6);
+    GenAttr.AccessType         = NET_IF_ACCESS_BROADCAST;
+    GenAttr.DirectionType      = NET_IF_DIRECTION_SENDRECEIVE;
+    GenAttr.ConnectionType     = NET_IF_CONNECTION_DEDICATED;
+    GenAttr.IfType             = IF_TYPE_ETHERNET_CSMACD;
+    GenAttr.IfConnectorPresent = TRUE;
+    GenAttr.SupportedStatistics = NDIS_STATISTICS_XMIT_OK_SUPPORTED | NDIS_STATISTICS_RCV_OK_SUPPORTED;
+    GenAttr.SupportedOidList      = (PNDIS_OID)gSupportedOids;
+    GenAttr.SupportedOidListLength = sizeof(gSupportedOids);
+
+    Status = NdisMSetMiniportAttributes(MiniportAdapterHandle, (PNDIS_MINIPORT_ADAPTER_ATTRIBUTES)&GenAttr);
+    if (Status != NDIS_STATUS_SUCCESS) { ExFreePoolWithTag(A, SANTONI_WIFI_TAG); return Status; }
+
+    // 3. Allocate NBL Pool
+    NET_BUFFER_LIST_POOL_PARAMETERS PoolP;
+    NdisZeroMemory(&PoolP, sizeof(PoolP));
+    PoolP.Header.Type     = NDIS_OBJECT_TYPE_DEFAULT;
+    PoolP.Header.Revision = NET_BUFFER_LIST_POOL_PARAMETERS_REVISION_1;
+    PoolP.Header.Size     = NDIS_SIZEOF_NET_BUFFER_LIST_POOL_PARAMETERS_REVISION_1;
+    PoolP.ProtocolId      = NDIS_PROTOCOL_ID_DEFAULT;
+    PoolP.fAllocateNetBuffer = TRUE;
+    PoolP.PoolTag         = SANTONI_WIFI_TAG;
+    A->NblPool = NdisAllocateNetBufferListPool(MiniportAdapterHandle, &PoolP);
+    if (!A->NblPool) { ExFreePoolWithTag(A, SANTONI_WIFI_TAG); return NDIS_STATUS_RESOURCES; }
+
+    // 4. Hardware init (SMEM, APCS, DXE, CCU -> WLAN_CTRL -> NV -> HAL_START -> ADD_STA_SELF -> DXE)
+    A->HalBuf = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolNx, WCN36XX_HAL_BUF_SIZE, SANTONI_WIFI_TAG);
+    PHYSICAL_ADDRESS Pa;
+    Pa.QuadPart = SMEM_PHYS_BASE;     A->SmemBase    = (PUCHAR)MmMapIoSpace(Pa, SMEM_PHYS_SIZE, MmNonCached);
+    Pa.QuadPart = APCS_IPC_PHYS_BASE; A->ApcsIpcBase = (PUCHAR)MmMapIoSpace(Pa, APCS_IPC_PHYS_SIZE, MmNonCached);
+    Pa.QuadPart = DXE_PHYS_BASE;      A->DxeBase     = (PUCHAR)MmMapIoSpace(Pa, DXE_PHYS_SIZE, MmNonCached);
+    Pa.QuadPart = CCU_PHYS_BASE;      A->CcuBase     = (PUCHAR)MmMapIoSpace(Pa, CCU_PHYS_SIZE, MmNonCached);
+
+    if (A->HalBuf && A->SmemBase && A->ApcsIpcBase && A->DxeBase && A->CcuBase) {
+        if (SmdLocateChannel(A, "WLAN_CTRL", &A->WlanCtrl)) {
+            SmdOpenChannel(A, &A->WlanCtrl);
+            A->Status.Stage = 1;
+            if (WcnHalLoadNv(A)) {
+                A->Status.Stage = 2;
+                if (WcnHalStart(A)) {
+                    A->Status.Stage = 3;
+                    WcnHalAddStaSelf(A);
+                    if (WcnDxeInit(A)) {
+                        A->Status.Stage = 4;
+                    }
+                }
             }
-            Irp->IoStatus.Status = St;
-            IoCompleteRequest(Irp, IO_NO_INCREMENT);
-            return St;
+        } else {
+            A->Status.LastError = 2;
+        }
+    }
 
-        case IRP_MN_STOP_DEVICE:
-        case IRP_MN_SURPRISE_REMOVAL:
-            StopHardware(Ext);
-            IoSkipCurrentIrpStackLocation(Irp);
-            return IoCallDriver(Ext->LowerDevice, Irp);
+    gAdapter = A;
 
-        case IRP_MN_REMOVE_DEVICE: {
-            UNICODE_STRING SymLink;
-            RtlInitUnicodeString(&SymLink, SANTONI_WIFI_DOS_NAME);
-            IoDeleteSymbolicLink(&SymLink);
-            StopHardware(Ext);
-            IoSkipCurrentIrpStackLocation(Irp);
-            St = IoCallDriver(Ext->LowerDevice, Irp);
-            IoDetachDevice(Ext->LowerDevice);
-            IoDeleteDevice(Dev);
-            return St;
+    // 5. Register \\.\SantoniWifi control device
+    if (!gControlDeviceHandle) {
+        UNICODE_STRING DevName, SymName;
+        RtlInitUnicodeString(&DevName, L"\\Device\\SantoniWifi");
+        RtlInitUnicodeString(&SymName, SANTONI_WIFI_DOS_NAME);
+        PDRIVER_DISPATCH MajorFn[IRP_MJ_MAXIMUM_FUNCTION + 1];
+        RtlZeroMemory(MajorFn, sizeof(MajorFn));
+        MajorFn[IRP_MJ_CREATE]         = ControlCreateClose;
+        MajorFn[IRP_MJ_CLOSE]          = ControlCreateClose;
+        MajorFn[IRP_MJ_DEVICE_CONTROL] = ControlIoctl;
+
+        NDIS_DEVICE_OBJECT_ATTRIBUTES DevAttr;
+        NdisZeroMemory(&DevAttr, sizeof(DevAttr));
+        DevAttr.Header.Type     = NDIS_OBJECT_TYPE_DEVICE_OBJECT_ATTRIBUTES;
+        DevAttr.Header.Revision = NDIS_DEVICE_OBJECT_ATTRIBUTES_REVISION_1;
+        DevAttr.Header.Size     = NDIS_SIZEOF_DEVICE_OBJECT_ATTRIBUTES_REVISION_1;
+        DevAttr.DeviceName      = &DevName;
+        DevAttr.SymbolicName    = &SymName;
+        DevAttr.MajorFunctions  = MajorFn;
+        NdisRegisterDeviceEx(gMiniportDriverHandle, &DevAttr, &gControlDeviceObject, &gControlDeviceHandle);
+    }
+
+    // 6. Launch background DXE RX/TX poll thread
+    HANDLE ThreadHandle = NULL;
+    if (NT_SUCCESS(PsCreateSystemThread(&ThreadHandle, THREAD_ALL_ACCESS, NULL, NULL, NULL, DxePollThread, A))) {
+        ObReferenceObjectByHandle(ThreadHandle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&A->PollThreadObj, NULL);
+        ZwClose(ThreadHandle);
+    }
+
+    return NDIS_STATUS_SUCCESS;
+}
+
+static VOID MiniportHaltEx(NDIS_HANDLE MiniportAdapterContext, NDIS_HALT_ACTION HaltAction)
+{
+    UNREFERENCED_PARAMETER(HaltAction);
+    PSANTONI_WIFI_ADAPTER A = (PSANTONI_WIFI_ADAPTER)MiniportAdapterContext;
+    if (!A) return;
+
+    A->Paused     = TRUE;
+    A->StopThread = TRUE;
+    if (A->PollThreadObj) {
+        KeWaitForSingleObject(A->PollThreadObj, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(A->PollThreadObj);
+        A->PollThreadObj = NULL;
+    }
+
+    while (InterlockedCompareExchange(&A->OutstandingRxNbls, 0, 0) > 0) SleepMs(5);
+
+    if (gControlDeviceHandle) {
+        NdisDeregisterDeviceEx(gControlDeviceHandle);
+        gControlDeviceHandle = NULL;
+        gControlDeviceObject = NULL;
+    }
+    gAdapter = NULL;
+
+    WifiDisconnectInternal(A);
+
+    if (A->DxeBase && A->Status.Stage >= 4) {
+        Wr32(A->DxeBase, WCN36XX_DXE_INT_MASK_REG, 0);
+        Wr32(A->DxeBase, WCN36XX_DXE_REG_CSR_RESET, WCN36XX_DXE_REG_RESET);
+    }
+    FreeDxeRing(&A->TxLow);
+    FreeDxeRing(&A->TxHigh);
+    FreeDxeRing(&A->RxLow);
+    FreeDxeRing(&A->RxHigh);
+
+    A->WlanCtrl.Valid = FALSE;
+    if (A->SmemBase)    MmUnmapIoSpace(A->SmemBase, SMEM_PHYS_SIZE);
+    if (A->ApcsIpcBase) MmUnmapIoSpace(A->ApcsIpcBase, APCS_IPC_PHYS_SIZE);
+    if (A->DxeBase)     MmUnmapIoSpace(A->DxeBase, DXE_PHYS_SIZE);
+    if (A->CcuBase)     MmUnmapIoSpace(A->CcuBase, CCU_PHYS_SIZE);
+    if (A->HalBuf)      ExFreePoolWithTag(A->HalBuf, SANTONI_WIFI_TAG);
+    if (A->NblPool)     NdisFreeNetBufferListPool(A->NblPool);
+    ExFreePoolWithTag(A, SANTONI_WIFI_TAG);
+}
+
+static NDIS_STATUS MiniportPause(NDIS_HANDLE Ctx, PNDIS_MINIPORT_PAUSE_PARAMETERS Params)
+{
+    UNREFERENCED_PARAMETER(Params);
+    PSANTONI_WIFI_ADAPTER A = (PSANTONI_WIFI_ADAPTER)Ctx;
+    A->Paused = TRUE;
+    return NDIS_STATUS_SUCCESS;
+}
+
+static NDIS_STATUS MiniportRestart(NDIS_HANDLE Ctx, PNDIS_MINIPORT_RESTART_PARAMETERS Params)
+{
+    UNREFERENCED_PARAMETER(Params);
+    PSANTONI_WIFI_ADAPTER A = (PSANTONI_WIFI_ADAPTER)Ctx;
+    A->Paused = FALSE;
+    return NDIS_STATUS_SUCCESS;
+}
+
+static VOID MiniportSendNetBufferLists(NDIS_HANDLE Ctx, PNET_BUFFER_LIST NblList, NDIS_PORT_NUMBER Port, ULONG SendFlags)
+{
+    UNREFERENCED_PARAMETER(Port);
+    PSANTONI_WIFI_ADAPTER A = (PSANTONI_WIFI_ADAPTER)Ctx;
+    ULONG CompleteFlags = NDIS_TEST_SEND_AT_DISPATCH_LEVEL(SendFlags) ? NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0;
+
+    PNET_BUFFER_LIST Cur = NblList;
+    while (Cur) {
+        PNET_BUFFER_LIST Next = NET_BUFFER_LIST_NEXT_NBL(Cur);
+        NET_BUFFER_LIST_NEXT_NBL(Cur) = NULL;
+        NDIS_STATUS St = NDIS_STATUS_SUCCESS;
+
+        if (A->Paused || A->Status.LinkState != SANTONI_LINK_CONNECTED) {
+            St = NDIS_STATUS_MEDIA_DISCONNECTED;
+        } else {
+            for (PNET_BUFFER Nb = NET_BUFFER_LIST_FIRST_NB(Cur); Nb; Nb = NET_BUFFER_NEXT_NB(Nb)) {
+                ULONG EthLen = NET_BUFFER_DATA_LENGTH(Nb);
+                if (EthLen < 14 || EthLen > SANTONI_MAX_ETH_FRAME) continue;
+
+                UCHAR EthBuf[SANTONI_MAX_ETH_FRAME];
+                PUCHAR EthPtr = (PUCHAR)NdisGetDataBuffer(Nb, EthLen, EthBuf, 1, 0);
+                if (!EthPtr) continue;
+
+                // Encapsulate Ethernet II -> 802.11 Data (ToDS=1) + LLC/SNAP
+                UCHAR Dot11[32 + SANTONI_MAX_ETH_FRAME];
+                RtlZeroMemory(Dot11, 32);
+                Dot11[0] = 0x08;
+                Dot11[1] = A->DataEncrypted ? 0x41 : 0x01; // ToDS=1 | Protected if WPA2
+                Dot11[2] = 0x3A; Dot11[3] = 0x01;
+                RtlCopyMemory(Dot11 + 4,  A->Status.CurBssid, 6); // Addr1 = BSSID
+                RtlCopyMemory(Dot11 + 10, A->SelfMac, 6);         // Addr2 = Src (our MAC)
+                RtlCopyMemory(Dot11 + 16, EthPtr + 0, 6);         // Addr3 = Dst MAC
+                Dot11[24] = 0xAA; Dot11[25] = 0xAA; Dot11[26] = 0x03;
+                Dot11[27] = 0x00; Dot11[28] = 0x00; Dot11[29] = 0x00;
+                Dot11[30] = EthPtr[12];
+                Dot11[31] = EthPtr[13];
+                ULONG PayLen = EthLen - 14;
+                if (PayLen > 0) RtlCopyMemory(Dot11 + 32, EthPtr + 14, PayLen);
+
+                // In STA mode (ToDS=1), Addr1 is always the AP's unicast BSSID
+                if (WcnDxeTx80211(A, Dot11, 32 + PayLen, TRUE, A->DataEncrypted, FALSE)) {
+                    A->Status.TxDataFrames++;
+                }
+            }
+        }
+        NDIS_SET_NET_BUFFER_LIST_STATUS(Cur, St);
+        NdisMSendNetBufferListsComplete(A->MiniportHandle, Cur, CompleteFlags);
+        Cur = Next;
+    }
+}
+
+static VOID MiniportReturnNetBufferLists(NDIS_HANDLE Ctx, PNET_BUFFER_LIST NblList, ULONG ReturnFlags)
+{
+    UNREFERENCED_PARAMETER(ReturnFlags);
+    PSANTONI_WIFI_ADAPTER A = (PSANTONI_WIFI_ADAPTER)Ctx;
+    PNET_BUFFER_LIST Cur = NblList;
+    while (Cur) {
+        PNET_BUFFER_LIST Next = NET_BUFFER_LIST_NEXT_NBL(Cur);
+        PUCHAR Buf = (PUCHAR)Cur->MiniportReserved[0];
+        PMDL   Mdl = (PMDL)Cur->MiniportReserved[1];
+        NdisFreeNetBufferList(Cur);
+        if (Mdl) NdisFreeMdl(Mdl);
+        if (Buf) ExFreePoolWithTag(Buf, SANTONI_WIFI_TAG);
+        InterlockedDecrement(&A->OutstandingRxNbls);
+        Cur = Next;
+    }
+}
+
+static NDIS_STATUS MiniportOidRequest(NDIS_HANDLE Ctx, PNDIS_OID_REQUEST Req)
+{
+    PSANTONI_WIFI_ADAPTER A = (PSANTONI_WIFI_ADAPTER)Ctx;
+    NDIS_STATUS St = NDIS_STATUS_SUCCESS;
+
+    if (Req->RequestType == NdisRequestQueryInformation || Req->RequestType == NdisRequestQueryStatistics) {
+        NDIS_OID Oid   = Req->DATA.QUERY_INFORMATION.Oid;
+        PVOID    Buf   = Req->DATA.QUERY_INFORMATION.InformationBuffer;
+        ULONG    BufL  = Req->DATA.QUERY_INFORMATION.InformationBufferLength;
+        ULONG    Val32 = 0;
+        const VOID *Src = &Val32;
+        ULONG       Len = sizeof(ULONG);
+        NDIS_STATISTICS_INFO Stats;
+        NDIS_LINK_STATE      Link;
+        static const CHAR    VendorDesc[] = "Qualcomm WCN3620 Wi-Fi (Santoni)";
+
+        switch (Oid) {
+            case OID_GEN_SUPPORTED_LIST:     Src = gSupportedOids; Len = sizeof(gSupportedOids); break;
+            case OID_GEN_HARDWARE_STATUS:    Val32 = NdisHardwareStatusReady; break;
+            case OID_GEN_MEDIA_SUPPORTED:
+            case OID_GEN_MEDIA_IN_USE:       Val32 = NdisMedium802_3; break;
+            case OID_GEN_MAXIMUM_LOOKAHEAD:
+            case OID_GEN_CURRENT_LOOKAHEAD:
+            case OID_GEN_MAXIMUM_FRAME_SIZE:
+            case OID_GEN_TRANSMIT_BLOCK_SIZE:
+            case OID_GEN_RECEIVE_BLOCK_SIZE: Val32 = SANTONI_MTU; break;
+            case OID_GEN_MAXIMUM_TOTAL_SIZE: Val32 = SANTONI_MAX_ETH_FRAME; break;
+            case OID_GEN_TRANSMIT_BUFFER_SPACE:
+            case OID_GEN_RECEIVE_BUFFER_SPACE: Val32 = SANTONI_MAX_ETH_FRAME * 32UL; break;
+            case OID_GEN_LINK_SPEED:         Val32 = (ULONG)(SANTONI_LINK_SPEED / 100ULL); break;
+            case OID_GEN_VENDOR_ID:          Val32 = 0x00005143UL; break;
+            case OID_GEN_VENDOR_DESCRIPTION: Src = VendorDesc; Len = sizeof(VendorDesc); break;
+            case OID_GEN_VENDOR_DRIVER_VERSION: Val32 = 0x00020000UL; break;
+            case OID_GEN_DRIVER_VERSION:     Val32 = 0x0614UL; Len = sizeof(USHORT); break;
+            case OID_GEN_CURRENT_PACKET_FILTER: Val32 = A->PacketFilter; break;
+            case OID_GEN_MAC_OPTIONS:        Val32 = NDIS_MAC_OPTION_COPY_LOOKAHEAD_DATA | NDIS_MAC_OPTION_TRANSFERS_NOT_PEND | NDIS_MAC_OPTION_NO_LOOPBACK; break;
+            case OID_GEN_MEDIA_CONNECT_STATUS:
+                Val32 = (A->Status.LinkState == SANTONI_LINK_CONNECTED) ? NdisMediaStateConnected : NdisMediaStateDisconnected;
+                break;
+            case OID_GEN_MAXIMUM_SEND_PACKETS: Val32 = 16; break;
+            case OID_GEN_XMIT_OK:            Val32 = A->Status.TxDataFrames; break;
+            case OID_GEN_RCV_OK:             Val32 = A->Status.RxDataFrames; break;
+            case OID_GEN_XMIT_ERROR:
+            case OID_GEN_RCV_ERROR:
+            case OID_GEN_RCV_NO_BUFFER:
+            case OID_802_3_RCV_ERROR_ALIGNMENT:
+            case OID_802_3_XMIT_ONE_COLLISION:
+            case OID_802_3_XMIT_MORE_COLLISIONS: Val32 = 0; break;
+            case OID_802_3_PERMANENT_ADDRESS:
+            case OID_802_3_CURRENT_ADDRESS:  Src = A->SelfMac; Len = 6; break;
+            case OID_802_3_MAXIMUM_LIST_SIZE: Val32 = 32; break;
+            case OID_GEN_STATISTICS:
+                NdisZeroMemory(&Stats, sizeof(Stats));
+                Stats.Header.Type     = NDIS_OBJECT_TYPE_DEFAULT;
+                Stats.Header.Revision = NDIS_STATISTICS_INFO_REVISION_1;
+                Stats.Header.Size     = NDIS_SIZEOF_STATISTICS_INFO_REVISION_1;
+                Stats.SupportedStatistics = NDIS_STATISTICS_XMIT_OK_SUPPORTED | NDIS_STATISTICS_RCV_OK_SUPPORTED;
+                Stats.ifHCInUcastPkts  = A->Status.RxDataFrames;
+                Stats.ifHCOutUcastPkts = A->Status.TxDataFrames;
+                Src = &Stats; Len = sizeof(Stats);
+                break;
+            case OID_GEN_LINK_STATE:
+                NdisZeroMemory(&Link, sizeof(Link));
+                Link.Header.Type     = NDIS_OBJECT_TYPE_DEFAULT;
+                Link.Header.Revision = NDIS_LINK_STATE_REVISION_1;
+                Link.Header.Size     = NDIS_SIZEOF_LINK_STATE_REVISION_1;
+                Link.MediaConnectState = (A->Status.LinkState == SANTONI_LINK_CONNECTED) ? MediaConnectStateConnected : MediaConnectStateDisconnected;
+                Link.MediaDuplexState  = MediaDuplexStateFull;
+                Link.XmitLinkSpeed     = (A->Status.LinkState == SANTONI_LINK_CONNECTED) ? SANTONI_LINK_SPEED : NDIS_LINK_SPEED_UNKNOWN;
+                Link.RcvLinkSpeed      = Link.XmitLinkSpeed;
+                Src = &Link; Len = sizeof(Link);
+                break;
+            default:
+                return NDIS_STATUS_NOT_SUPPORTED;
         }
 
-        default:
-            IoSkipCurrentIrpStackLocation(Irp);
-            return IoCallDriver(Ext->LowerDevice, Irp);
+        if (BufL < Len) {
+            Req->DATA.QUERY_INFORMATION.BytesNeeded = Len;
+            return NDIS_STATUS_BUFFER_TOO_SHORT;
+        }
+        RtlCopyMemory(Buf, Src, Len);
+        Req->DATA.QUERY_INFORMATION.BytesWritten = Len;
+    } else if (Req->RequestType == NdisRequestSetInformation) {
+        NDIS_OID Oid  = Req->DATA.SET_INFORMATION.Oid;
+        PVOID    Buf  = Req->DATA.SET_INFORMATION.InformationBuffer;
+        ULONG    BufL = Req->DATA.SET_INFORMATION.InformationBufferLength;
+        if (Oid == OID_GEN_CURRENT_PACKET_FILTER && BufL >= sizeof(ULONG)) {
+            A->PacketFilter = *(PULONG)Buf;
+            Req->DATA.SET_INFORMATION.BytesRead = sizeof(ULONG);
+        } else if (Oid == OID_GEN_CURRENT_LOOKAHEAD || Oid == OID_802_3_MULTICAST_LIST) {
+            Req->DATA.SET_INFORMATION.BytesRead = BufL;
+        } else {
+            St = NDIS_STATUS_NOT_SUPPORTED;
+        }
+    } else {
+        St = NDIS_STATUS_NOT_SUPPORTED;
+    }
+    return St;
+}
+
+static VOID MiniportCancelSend(NDIS_HANDLE Ctx, PVOID CancelId) { UNREFERENCED_PARAMETER(Ctx); UNREFERENCED_PARAMETER(CancelId); }
+static VOID MiniportCancelOid(NDIS_HANDLE Ctx, PVOID RequestId) { UNREFERENCED_PARAMETER(Ctx); UNREFERENCED_PARAMETER(RequestId); }
+static BOOLEAN MiniportCheckForHang(NDIS_HANDLE Ctx) { UNREFERENCED_PARAMETER(Ctx); return FALSE; }
+static NDIS_STATUS MiniportResetEx(NDIS_HANDLE Ctx, PBOOLEAN AddressingReset) { UNREFERENCED_PARAMETER(Ctx); *AddressingReset = FALSE; return NDIS_STATUS_SUCCESS; }
+static VOID MiniportDevicePnPEvent(NDIS_HANDLE Ctx, PNET_DEVICE_PNP_EVENT Ev) { UNREFERENCED_PARAMETER(Ctx); UNREFERENCED_PARAMETER(Ev); }
+static VOID MiniportShutdownEx(NDIS_HANDLE Ctx, NDIS_SHUTDOWN_ACTION Action) { UNREFERENCED_PARAMETER(Ctx); UNREFERENCED_PARAMETER(Action); }
+static VOID MiniportUnload(PDRIVER_OBJECT Drv)
+{
+    UNREFERENCED_PARAMETER(Drv);
+    if (gMiniportDriverHandle) {
+        NdisMDeregisterMiniportDriver(gMiniportDriverHandle);
+        gMiniportDriverHandle = NULL;
     }
 }
-
-static NTSTATUS DispatchPower(PDEVICE_OBJECT Dev, PIRP Irp)
-{
-    PSANTONI_WIFI_EXT Ext = (PSANTONI_WIFI_EXT)Dev->DeviceExtension;
-    PoStartNextPowerIrp(Irp);
-    IoSkipCurrentIrpStackLocation(Irp);
-    return PoCallDriver(Ext->LowerDevice, Irp);
-}
-
-static NTSTATUS DispatchPassThrough(PDEVICE_OBJECT Dev, PIRP Irp)
-{
-    PSANTONI_WIFI_EXT Ext = (PSANTONI_WIFI_EXT)Dev->DeviceExtension;
-    IoSkipCurrentIrpStackLocation(Irp);
-    return IoCallDriver(Ext->LowerDevice, Irp);
-}
-
-static NTSTATUS AddDevice(PDRIVER_OBJECT Drv, PDEVICE_OBJECT Pdo)
-{
-    UNICODE_STRING DevName, SymLink;
-    PDEVICE_OBJECT Fdo = NULL;
-    RtlInitUnicodeString(&DevName, L"\\Device\\SantoniWifi");
-    RtlInitUnicodeString(&SymLink, SANTONI_WIFI_DOS_NAME);
-
-    NTSTATUS St = IoCreateDevice(Drv, sizeof(SANTONI_WIFI_EXT), &DevName, FILE_DEVICE_NETWORK, 0, FALSE, &Fdo);
-    if (!NT_SUCCESS(St)) return St;
-
-    PSANTONI_WIFI_EXT Ext = (PSANTONI_WIFI_EXT)Fdo->DeviceExtension;
-    RtlZeroMemory(Ext, sizeof(*Ext));
-    Ext->Pdo = Pdo;
-    ExInitializeFastMutex(&Ext->OpMutex);
-
-    Ext->LowerDevice = IoAttachDeviceToDeviceStack(Fdo, Pdo);
-    if (!Ext->LowerDevice) {
-        IoDeleteDevice(Fdo);
-        return STATUS_NO_SUCH_DEVICE;
-    }
-
-    IoCreateSymbolicLink(&SymLink, &DevName);
-    Fdo->Flags |= DO_BUFFERED_IO | (Ext->LowerDevice->Flags & (DO_POWER_PAGABLE | DO_POWER_INRUSH));
-    Fdo->Flags &= ~DO_DEVICE_INITIALIZING;
-    return STATUS_SUCCESS;
-}
-
-static VOID Unload(PDRIVER_OBJECT Drv) { UNREFERENCED_PARAMETER(Drv); }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT Drv, PUNICODE_STRING RegPath)
 {
-    UNREFERENCED_PARAMETER(RegPath);
-    for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) {
-        Drv->MajorFunction[i] = DispatchPassThrough;
-    }
-    Drv->MajorFunction[IRP_MJ_CREATE]         = DispatchCreateClose;
-    Drv->MajorFunction[IRP_MJ_CLOSE]          = DispatchCreateClose;
-    Drv->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DispatchIoctl;
-    Drv->MajorFunction[IRP_MJ_PNP]            = DispatchPnp;
-    Drv->MajorFunction[IRP_MJ_POWER]          = DispatchPower;
-    Drv->DriverExtension->AddDevice           = AddDevice;
-    Drv->DriverUnload                         = Unload;
-    return STATUS_SUCCESS;
+    NDIS_MINIPORT_DRIVER_CHARACTERISTICS Chars;
+    NdisZeroMemory(&Chars, sizeof(Chars));
+    Chars.Header.Type     = NDIS_OBJECT_TYPE_MINIPORT_DRIVER_CHARACTERISTICS;
+    Chars.Header.Revision = NDIS_MINIPORT_DRIVER_CHARACTERISTICS_REVISION_2;
+    Chars.Header.Size     = NDIS_SIZEOF_MINIPORT_DRIVER_CHARACTERISTICS_REVISION_2;
+    Chars.MajorNdisVersion    = 6;
+    Chars.MinorNdisVersion    = 20;
+    Chars.MajorDriverVersion  = 2;
+    Chars.MinorDriverVersion  = 0;
+    Chars.InitializeHandlerEx = MiniportInitializeEx;
+    Chars.HaltHandlerEx       = MiniportHaltEx;
+    Chars.UnloadHandler       = MiniportUnload;
+    Chars.PauseHandler        = MiniportPause;
+    Chars.RestartHandler      = MiniportRestart;
+    Chars.OidRequestHandler   = MiniportOidRequest;
+    Chars.SendNetBufferListsHandler   = MiniportSendNetBufferLists;
+    Chars.ReturnNetBufferListsHandler = MiniportReturnNetBufferLists;
+    Chars.CancelSendHandler           = MiniportCancelSend;
+    Chars.CheckForHangHandlerEx       = MiniportCheckForHang;
+    Chars.ResetHandlerEx              = MiniportResetEx;
+    Chars.DevicePnPEventNotifyHandler = MiniportDevicePnPEvent;
+    Chars.ShutdownHandlerEx           = MiniportShutdownEx;
+    Chars.CancelOidRequestHandler     = MiniportCancelOid;
+
+    return NdisMRegisterMiniportDriver(Drv, RegPath, NULL, &Chars, &gMiniportDriverHandle);
 }

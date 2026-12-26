@@ -1,41 +1,67 @@
 //
 // SantoniWifi.h
-// Shared IOCTL definitions between SantoniWifi.sys and 4X Wi-Fi.exe
+// Shared IOCTL definitions between SantoniWifi.sys (NDIS 6.20 Miniport) and 4X Wi-Fi.exe
 //
 
 #pragma once
 
-#define SANTONI_WIFI_DOS_NAME       L"\\DosDevices\\SantoniWifi"
-#define SANTONI_WIFI_WIN32_NAME     L"\\\\.\\SantoniWifi"
+#define SANTONI_WIFI_DOS_NAME           L"\\DosDevices\\SantoniWifi"
+#define SANTONI_WIFI_WIN32_NAME         L"\\\\.\\SantoniWifi"
 
-#define IOCTL_SANTONI_WIFI_STATUS   CTL_CODE(FILE_DEVICE_NETWORK, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_SANTONI_WIFI_SCAN     CTL_CODE(FILE_DEVICE_NETWORK, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_SANTONI_WIFI_STATUS       CTL_CODE(FILE_DEVICE_NETWORK, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_SANTONI_WIFI_SCAN         CTL_CODE(FILE_DEVICE_NETWORK, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_SANTONI_WIFI_CONNECT      CTL_CODE(FILE_DEVICE_NETWORK, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_SANTONI_WIFI_DISCONNECT   CTL_CODE(FILE_DEVICE_NETWORK, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_SANTONI_WIFI_RECV_EAPOL   CTL_CODE(FILE_DEVICE_NETWORK, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_SANTONI_WIFI_SEND_EAPOL   CTL_CODE(FILE_DEVICE_NETWORK, 0x806, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_SANTONI_WIFI_SET_KEYS     CTL_CODE(FILE_DEVICE_NETWORK, 0x807, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
-#define SANTONI_WIFI_MAX_APS        32
+#define SANTONI_WIFI_MAX_APS            32
+#define SANTONI_WIFI_MAX_EAPOL          512
+
+// LinkState values
+#define SANTONI_LINK_DISCONNECTED       0
+#define SANTONI_LINK_AUTH               1
+#define SANTONI_LINK_ASSOC              2
+#define SANTONI_LINK_HANDSHAKE          3
+#define SANTONI_LINK_CONNECTED          4
 
 #pragma pack(push, 1)
 typedef struct _SANTONI_WIFI_STATUS {
-    ULONG Stage;            // 0=init, 1=smd_ok, 2=nv_ok, 3=hal_start_ok, 4=dxe_ok (READY!)
-    ULONG DxeCsrRaw;        // Initial read of DXE + 0x00 (check != 0xBAADBAAD)
-    ULONG CcuIntRaw;        // Initial read of CCU + 0x10DC
+    ULONG Stage;            // 0=init, 1=smd, 2=nv, 3=hal_start, 4=dxe_ready
+    ULONG LinkState;        // SANTONI_LINK_*
+    ULONG DxeCsrRaw;
+    ULONG CcuIntRaw;
     ULONG HalStartStatus;
     ULONG NvChunks;
     ULONG RxPacketsTotal;
     ULONG RxBeaconsTotal;
+    ULONG RxDataFrames;
+    ULONG TxDataFrames;
+    ULONG EapolRxCount;
+    ULONG EapolTxCount;
     ULONG LastError;
     UCHAR FwMajor;
     UCHAR FwMinor;
     UCHAR FwVersion;
     UCHAR FwRevision;
-    CHAR  WlanVersion[65];
-    CHAR  CrmVersion[65];
+    UCHAR SelfMac[6];
+    UCHAR CurBssid[6];
+    UCHAR CurChannel;
+    UCHAR CurSecurity;      // 0=Open, 1=WPA2
+    CHAR  CurRssi;
+    UCHAR CurSsidLen;
+    CHAR  CurSsid[33];
+    USHORT AssocId;
+    UCHAR BssIndex;
+    UCHAR BssStaIndex;
 } SANTONI_WIFI_STATUS;
 
 typedef struct _SANTONI_WIFI_AP {
     UCHAR Bssid[6];
     UCHAR Channel;
-    UCHAR Security;         // 0 = Open, 1 = WPA/WPA2
-    CHAR  Rssi;             // dBm (negative, e.g. -52)
+    UCHAR Security;         // 0=Open, 1=WPA2
+    CHAR  Rssi;
     UCHAR SsidLen;
     CHAR  Ssid[33];
     UCHAR Reserved;
@@ -46,4 +72,25 @@ typedef struct _SANTONI_WIFI_SCAN_RESULT {
     ULONG           RxDuringScan;
     SANTONI_WIFI_AP Aps[SANTONI_WIFI_MAX_APS];
 } SANTONI_WIFI_SCAN_RESULT;
+
+typedef struct _SANTONI_WIFI_CONNECT_REQ {
+    UCHAR Bssid[6];
+    UCHAR Channel;
+    UCHAR Security;         // 0=Open, 1=WPA2-PSK (AES-CCMP)
+    UCHAR SsidLen;
+    CHAR  Ssid[33];
+} SANTONI_WIFI_CONNECT_REQ;
+
+typedef struct _SANTONI_WIFI_EAPOL_FRAME {
+    ULONG Length;
+    UCHAR Data[SANTONI_WIFI_MAX_EAPOL];
+} SANTONI_WIFI_EAPOL_FRAME;
+
+typedef struct _SANTONI_WIFI_KEYS {
+    UCHAR PtkTk[16];        // 16-byte CCMP Temporal Key
+    UCHAR Gtk[16];          // 16-byte CCMP Group Temporal Key
+    UCHAR GtkKeyId;         // Usually 1 or 2
+    UCHAR HasGtk;           // 1 if GTK is present
+    UCHAR Reserved[2];
+} SANTONI_WIFI_KEYS;
 #pragma pack(pop)

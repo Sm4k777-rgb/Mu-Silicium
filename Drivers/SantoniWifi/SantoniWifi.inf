@@ -1,16 +1,16 @@
 ;
 ; SantoniWifi.inf
-; Qualcomm WCN3620 / Pronto v3 Wi-Fi Driver (Stage 1: HAL + DXE DMA + 2.4GHz Scanner)
+; Qualcomm WCN3620 Wi-Fi NDIS 6.20 Network Adapter Driver (v2.0.0)
 ; for Xiaomi Redmi 4X (santoni / MSM8940) - Windows 11 ARM64
 ;
 
 [Version]
 Signature   = "$WINDOWS NT$"
-Class       = System
-ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Class       = Net
+ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = SantoniWifi.cat
-DriverVer   = 12/26/2026,1.0.0.0
+DriverVer   = 12/26/2026,2.0.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -30,7 +30,17 @@ SantoniWifi.sys = 1,,
 %DeviceDesc% = SantoniWifi_Device, ACPI\SANT3621
 
 [SantoniWifi_Device.NTARM64]
-CopyFiles = SantoniWifi_CopyFiles
+Characteristics    = 0x84 ; NCF_PHYSICAL | NCF_HAS_UI
+*IfType            = 6    ; IF_TYPE_ETHERNET_CSMACD
+*MediaType         = 0    ; NdisMedium802_3
+*PhysicalMediaType = 14   ; NdisPhysicalMedium802_3
+AddReg             = SantoniWifi_Reg
+CopyFiles          = SantoniWifi_CopyFiles
+
+[SantoniWifi_Reg]
+HKR, Ndi,            Service,    0, "SantoniWifi"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "ethernet"
 
 [SantoniWifi_Device.NTARM64.Services]
 AddService = SantoniWifi, 0x00000002, SantoniWifi_Service_Inst
@@ -44,9 +54,10 @@ ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
 StartType      = 3 ; SERVICE_DEMAND_START
 ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
 ServiceBinary  = %12%\SantoniWifi.sys
+LoadOrderGroup = NDIS
 
 [Strings]
 ManufacturerName = "Santoni WoA Project"
 DiskName         = "Santoni WCN3620 Wi-Fi Driver Disk"
-DeviceDesc       = "Qualcomm WCN3620 Wi-Fi Controller (Santoni Stage 1)"
-ServiceDesc      = "Santoni WCN3620 Wi-Fi HAL/DXE Driver"
+DeviceDesc       = "Qualcomm WCN3620 Wi-Fi Adapter (Santoni)"
+ServiceDesc      = "Santoni WCN3620 Wi-Fi NDIS 6.20 Driver"

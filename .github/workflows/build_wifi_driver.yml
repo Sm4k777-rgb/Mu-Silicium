@@ -71,14 +71,14 @@ jobs:
           link.exe /nologo /MACHINE:ARM64 /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:DriverEntry ^
             /OPT:REF /OPT:ICF /INTEGRITYCHECK /MERGE:_TEXT=.text ^
             /LIBPATH:"$kmLib" ^
-            ntoskrnl.lib hal.lib ^
+            ndis.lib ntoskrnl.lib hal.lib ^
             /OUT:"$outDir\SantoniWifi.sys" "$outDir\SantoniWifi.obj"
           if errorlevel 1 exit /b 1
           cl.exe /nologo /utf-8 /O2 /W3 /D_ARM64_ /DARM64 ^
             /I"$sdkUm" /I"$sdkShr" ^
             "Drivers\SantoniWifi\SantoniWifiApp.c" ^
             /Fe:"$outDir\4X Wi-Fi.exe" ^
-            /link /MACHINE:ARM64 /SUBSYSTEM:WINDOWS /LIBPATH:"$sdkUmLib" user32.lib gdi32.lib kernel32.lib
+            /link /MACHINE:ARM64 /SUBSYSTEM:WINDOWS /LIBPATH:"$sdkUmLib" user32.lib gdi32.lib kernel32.lib bcrypt.lib
           if errorlevel 1 exit /b 1
           "@ | Set-Content -Path $buildBat -Encoding ASCII
 
