@@ -48,6 +48,8 @@ jobs:
           # Locate unpacked WDK/SDK headers & ARM64 kernel libs (prefer WDK headers first so versions match!)
           $wdkPkg  = (Get-ChildItem packages -Directory -Filter "Microsoft.Windows.WDK.ARM64.*" | Select-Object -First 1).FullName
           $sdkPkg  = (Get-ChildItem packages -Directory -Filter "Microsoft.Windows.SDK.CPP.*" | Where-Object { $_.Name -notlike "*arm64*" } | Select-Object -First 1).FullName
+          $sdkArm  = (Get-ChildItem packages -Directory -Filter "Microsoft.Windows.SDK.CPP.arm64.*" | Select-Object -First 1).FullName
+          $sdkUmLib = (Get-ChildItem $sdkArm -Recurse -Directory -Filter "arm64" | Where-Object { Test-Path (Join-Path $_.FullName "user32.lib") } | Select-Object -First 1).FullName
           $kmInc   = (Get-ChildItem $wdkPkg -Recurse -Directory -Filter "km"     | Where-Object { Test-Path (Join-Path $_.FullName "dispmprt.h") } | Select-Object -First 1).FullName
           $crtInc  = Join-Path $kmInc "crt"
           $wdkShr  = (Get-ChildItem $wdkPkg -Recurse -Directory -Filter "shared" | Select-Object -First 1).FullName
@@ -87,12 +89,19 @@ jobs:
             ntoskrnl.lib hal.lib displib.lib ^
             /OUT:"$outDir\SantoniDisplay.sys" "$outDir\SantoniDisplay.obj"
           if errorlevel 1 exit /b 1
+          cl.exe /nologo /utf-8 /O2 /W3 /D_ARM64_ /DARM64 ^
+            /I"$sdkUm" /I"$sdkShr" ^
+            "Drivers\SantoniDisplay\SantoniFlashlight.c" ^
+            /Fe:"$outDir\SantoniFlashlight.exe" ^
+            /link /MACHINE:ARM64 /SUBSYSTEM:WINDOWS /LIBPATH:"$sdkUmLib" user32.lib gdi32.lib kernel32.lib
+          if errorlevel 1 exit /b 1
           "@ | Set-Content -Path $buildBat -Encoding ASCII
 
           cmd.exe /c $buildBat
           if ($LASTEXITCODE -ne 0) { throw "Driver build failed!" }
 
           Remove-Item "$outDir\SantoniDisplay.obj" -Force
+          Remove-Item "SantoniFlashlight.obj" -Force -ErrorAction SilentlyContinue
           Copy-Item "Drivers\SantoniDisplay\SantoniDisplay.inf" $outDir
           Copy-Item "Drivers\SantoniDisplay\install_display.bat" $outDir
 

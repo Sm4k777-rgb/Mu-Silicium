@@ -31,8 +31,28 @@
 #define SPMI_CMD_EXT_READL          (0x01U << 27)
 
 // PMI8950 WLED4 (SID=3, CTRL=0xD800 -> PPID 0x3D8, SINK=0xD900 -> PPID 0x3D9)
+// PMI8950 FLASH_LED (SID=3, Periph=0xD300 -> PPID 0x3D3)
 #define PMI8950_WLED_CTRL_PPID      0x3D8U
 #define PMI8950_WLED_SINK_PPID      0x3D9U
+#define PMI8950_FLASH_LED_PPID      0x3D3U
+#define FLASH_REG_MAX_CURR          0x41U
+#define FLASH_REG_LED0_CURR         0x42U
+#define FLASH_REG_LED1_CURR         0x43U
+#define FLASH_REG_EN_MODULE_CTRL    0x46U
+#define FLASH_REG_LED_STROBE_CTRL   0x47U
+#define FLASH_REG_LED_TMR_CTRL      0x48U
+#define FLASH_REG_TORCH             0xE4U
+
+#define SANTONI_ESCAPE_MAGIC        0x544E4153UL  // "SANT"
+#define SANTONI_ESCAPE_FLASH_GET    1UL
+#define SANTONI_ESCAPE_FLASH_SET    2UL
+
+typedef struct _SANTONI_FLASH_ESCAPE {
+    ULONG Magic;
+    ULONG Command;
+    ULONG Enabled;
+    ULONG Ready;
+} SANTONI_FLASH_ESCAPE, *PSANTONI_FLASH_ESCAPE;
 #define WLED_CTRL_REG_MOD_EN        0x46U
 #define WLED_SINK_REG_CURR_SINK     0x46U
 #define WLED_SINK_REG_SYNC          0x47U
@@ -62,14 +82,17 @@ typedef struct _SANTONI_DEVICE_CONTEXT {
     BOOLEAN                     FullscreenPresent;
     BOOLEAN                     Started;
 
-    // PMI8950 WLED4 SPMI state
+    // PMI8950 WLED4 & FLASH_LED SPMI state
     KSPIN_LOCK                  WledLock;
     PUCHAR                      WledCtrlVa;
     PUCHAR                      WledSinkVa;
+    PUCHAR                      FlashVa;
     UCHAR                       ActiveStringMask;   // bits [3:0] for strings 0..3
     UCHAR                       CurrentBrightness;  // 0..100
     BOOLEAN                     BacklightOn;
     BOOLEAN                     WledReady;
+    BOOLEAN                     FlashReady;
+    BOOLEAN                     FlashOn;
 } SANTONI_DEVICE_CONTEXT, *PSANTONI_DEVICE_CONTEXT;
 
 // (No synthetic EDID: monitor.sys uses RecommendMonitorModes directly, avoiding EDID/TargetMode timing mismatch)
@@ -127,10 +150,13 @@ static VOID WledInit(PSANTONI_DEVICE_CONTEXT Ctx)
     PULONG tblVa;
     LONG ctrlCh = -1;
     LONG sinkCh = -1;
+    LONG flashCh = -1;
     ULONG ch;
 
     KeInitializeSpinLock(&Ctx->WledLock);
     Ctx->WledReady = FALSE;
+    Ctx->FlashReady = FALSE;
+    Ctx->FlashOn = FALSE;
     Ctx->BacklightOn = TRUE;
     Ctx->CurrentBrightness = 80;
     Ctx->ActiveStringMask = 0x07;
@@ -148,9 +174,20 @@ static VOID WledInit(PSANTONI_DEVICE_CONTEXT Ctx)
             ctrlCh = (LONG)ch;
         } else if (ppid == PMI8950_WLED_SINK_PPID && sinkCh < 0) {
             sinkCh = (LONG)ch;
+        } else if (ppid == PMI8950_FLASH_LED_PPID && flashCh < 0) {
+            flashCh = (LONG)ch;
         }
     }
     MmUnmapIoSpace(tblVa, SPMI_CHNL_TABLE_SIZE);
+
+    if (flashCh >= 0) {
+        PHYSICAL_ADDRESS flashPhys;
+        flashPhys.QuadPart = SPMI_CHNLS_BASE_PHYS + ((ULONGLONG)flashCh * SPMI_V2_CHNL_STRIDE);
+        Ctx->FlashVa = (PUCHAR)MmMapIoSpace(flashPhys, 0x1000, MmNonCached);
+        if (Ctx->FlashVa) {
+            Ctx->FlashReady = TRUE;
+        }
+    }
 
     if (ctrlCh < 0 || sinkCh < 0) {
         return;
@@ -203,8 +240,41 @@ static VOID WledInit(PSANTONI_DEVICE_CONTEXT Ctx)
     Ctx->WledReady = TRUE;
 }
 
+static VOID FlashSetPower(PSANTONI_DEVICE_CONTEXT Ctx, BOOLEAN On)
+{
+    KIRQL oldIrql;
+    if (!Ctx->FlashReady || !Ctx->FlashVa) {
+        return;
+    }
+    KeAcquireSpinLock(&Ctx->WledLock, &oldIrql);
+    if (On) {
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_MAX_CURR,        0x3F); // Max 1000 mA
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED0_CURR,       0x0F); // ~187 mA torch
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED1_CURR,       0x0F); // ~187 mA torch
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED_TMR_CTRL,    0x00); // Continuous torch
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_TORCH,           0x80); // TORCH_ENABLE
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_EN_MODULE_CTRL,  0x80); // MODULE_ENABLE
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED_STROBE_CTRL, 0xC0); // SW strobe LED0+LED1
+        Ctx->FlashOn = TRUE;
+    } else {
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_LED_STROBE_CTRL, 0x00);
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_TORCH,           0x00);
+        SpmiWriteByte(Ctx->FlashVa, FLASH_REG_EN_MODULE_CTRL,  0x00);
+        Ctx->FlashOn = FALSE;
+    }
+    KeReleaseSpinLock(&Ctx->WledLock, oldIrql);
+}
+
 static VOID WledCleanup(PSANTONI_DEVICE_CONTEXT Ctx)
 {
+    if (Ctx->FlashOn) {
+        FlashSetPower(Ctx, FALSE);
+    }
+    Ctx->FlashReady = FALSE;
+    if (Ctx->FlashVa) {
+        MmUnmapIoSpace(Ctx->FlashVa, 0x1000);
+        Ctx->FlashVa = NULL;
+    }
     Ctx->WledReady = FALSE;
     if (Ctx->WledCtrlVa) {
         MmUnmapIoSpace(Ctx->WledCtrlVa, 0x1000);
@@ -1469,6 +1539,30 @@ static VOID APIENTRY SantoniSystemDisplayWrite(
     }
 }
 
+static NTSTATUS APIENTRY SantoniEscape(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_ESCAPE *pEscape)
+{
+    PSANTONI_DEVICE_CONTEXT ctx = (PSANTONI_DEVICE_CONTEXT)hAdapter;
+    if (!ctx || !pEscape || !pEscape->pPrivateDriverData ||
+        pEscape->PrivateDriverDataSize < sizeof(SANTONI_FLASH_ESCAPE)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    PSANTONI_FLASH_ESCAPE esc = (PSANTONI_FLASH_ESCAPE)pEscape->pPrivateDriverData;
+    if (esc->Magic != SANTONI_ESCAPE_MAGIC) {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    if (esc->Command == SANTONI_ESCAPE_FLASH_SET) {
+        FlashSetPower(ctx, esc->Enabled != 0);
+    }
+
+    esc->Enabled = ctx->FlashOn ? 1UL : 0UL;
+    esc->Ready   = ctx->FlashReady ? 1UL : 0UL;
+    return STATUS_SUCCESS;
+}
+
 static VOID APIENTRY SantoniUnload(VOID)
 {
 }
@@ -1510,6 +1604,7 @@ NTSTATUS DriverEntry(
     initData.DxgkDdiStopDeviceAndReleasePostDisplayOwnership = SantoniStopDeviceAndReleasePostDisplayOwnership;
     initData.DxgkDdiSystemDisplayEnable                  = SantoniSystemDisplayEnable;
     initData.DxgkDdiSystemDisplayWrite                   = SantoniSystemDisplayWrite;
+    initData.DxgkDdiEscape                               = SantoniEscape;
 
     return DxgkInitializeDisplayOnlyDriver(DriverObject, RegistryPath, &initData);
 }
