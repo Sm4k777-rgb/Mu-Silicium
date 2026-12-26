@@ -648,6 +648,12 @@ static const NDIS_OID gSupportedOids[] = {
 // Low-level MMIO, SMD & HAL Helpers
 // ============================================================================
 
+static VOID WriteRegDword(PCWSTR Name, ULONG Val)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"SantoniWifi", Name, REG_DWORD, &Val, sizeof(Val));
+}
+
 static __inline ULONG Rd32(volatile VOID *Base, ULONG Off)
 {
     return READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Base + Off));
@@ -2069,6 +2075,8 @@ static NDIS_STATUS MiniportInitializeEx(
     KeInitializeEvent(&A->AuthEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&A->AssocEvent, NotificationEvent, FALSE);
 
+    WriteRegDword(L"DbgInitStep", 1);
+
     // 1. NDIS Registration Attributes
     NDIS_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES RegAttr;
     NdisZeroMemory(&RegAttr, sizeof(RegAttr));
@@ -2076,14 +2084,21 @@ static NDIS_STATUS MiniportInitializeEx(
     RegAttr.Header.Revision = NDIS_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES_REVISION_1;
     RegAttr.Header.Size     = NDIS_SIZEOF_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES_REVISION_1;
     RegAttr.MiniportAdapterContext = (NDIS_HANDLE)A;
-    RegAttr.AttributeFlags         = 0;
+    RegAttr.AttributeFlags         = NDIS_MINIPORT_ATTRIBUTES_NDIS_WDM;
     RegAttr.CheckForHangTimeInSeconds = 0;
     RegAttr.InterfaceType          = NdisInterfaceInternal;
 
     NDIS_STATUS Status = NdisMSetMiniportAttributes(MiniportAdapterHandle, (PNDIS_MINIPORT_ADAPTER_ATTRIBUTES)&RegAttr);
+    WriteRegDword(L"DbgRegAttrSt", (ULONG)Status);
     if (Status != NDIS_STATUS_SUCCESS) { ExFreePoolWithTag(A, SANTONI_WIFI_TAG); return Status; }
 
     // 2. NDIS General Attributes (Standard 802.3 Ethernet so DHCP works out of the box!)
+    NDIS_PM_CAPABILITIES PmCaps;
+    NdisZeroMemory(&PmCaps, sizeof(PmCaps));
+    PmCaps.Header.Type     = NDIS_OBJECT_TYPE_DEFAULT;
+    PmCaps.Header.Revision = NDIS_PM_CAPABILITIES_REVISION_1;
+    PmCaps.Header.Size     = NDIS_SIZEOF_NDIS_PM_CAPABILITIES_REVISION_1;
+
     NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES GenAttr;
     NdisZeroMemory(&GenAttr, sizeof(GenAttr));
     GenAttr.Header.Type     = NDIS_OBJECT_TYPE_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES;
@@ -2099,6 +2114,7 @@ static NDIS_STATUS MiniportInitializeEx(
     GenAttr.MediaConnectState  = MediaConnectStateDisconnected;
     GenAttr.MediaDuplexState   = MediaDuplexStateFull;
     GenAttr.LookaheadSize      = SANTONI_MTU;
+    GenAttr.PowerManagementCapabilitiesEx = &PmCaps;
     GenAttr.MacOptions         = NDIS_MAC_OPTION_COPY_LOOKAHEAD_DATA | NDIS_MAC_OPTION_TRANSFERS_NOT_PEND | NDIS_MAC_OPTION_NO_LOOPBACK;
     GenAttr.SupportedPacketFilters = NDIS_PACKET_TYPE_DIRECTED | NDIS_PACKET_TYPE_MULTICAST |
                                      NDIS_PACKET_TYPE_ALL_MULTICAST | NDIS_PACKET_TYPE_BROADCAST | NDIS_PACKET_TYPE_PROMISCUOUS;
@@ -2116,6 +2132,7 @@ static NDIS_STATUS MiniportInitializeEx(
     GenAttr.SupportedOidListLength = sizeof(gSupportedOids);
 
     Status = NdisMSetMiniportAttributes(MiniportAdapterHandle, (PNDIS_MINIPORT_ADAPTER_ATTRIBUTES)&GenAttr);
+    WriteRegDword(L"DbgGenAttrSt", (ULONG)Status);
     if (Status != NDIS_STATUS_SUCCESS) { ExFreePoolWithTag(A, SANTONI_WIFI_TAG); return Status; }
 
     // 3. Allocate NBL Pool
@@ -2159,11 +2176,12 @@ static NDIS_STATUS MiniportInitializeEx(
 
     gAdapter = A;
 
-    // 5. Register \\.\SantoniWifi control device
+    // 5. Register \\.\SantoniWifi control device (world-accessible so 4X Wi-Fi.exe needs no elevation)
     if (!gControlDeviceHandle) {
-        UNICODE_STRING DevName, SymName;
+        UNICODE_STRING DevName, SymName, Sddl;
         RtlInitUnicodeString(&DevName, L"\\Device\\SantoniWifi");
         RtlInitUnicodeString(&SymName, SANTONI_WIFI_DOS_NAME);
+        RtlInitUnicodeString(&Sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;BU)(A;;GA;;;WD)");
         PDRIVER_DISPATCH MajorFn[IRP_MJ_MAXIMUM_FUNCTION + 1];
         RtlZeroMemory(MajorFn, sizeof(MajorFn));
         MajorFn[IRP_MJ_CREATE]         = ControlCreateClose;
@@ -2172,14 +2190,18 @@ static NDIS_STATUS MiniportInitializeEx(
 
         NDIS_DEVICE_OBJECT_ATTRIBUTES DevAttr;
         NdisZeroMemory(&DevAttr, sizeof(DevAttr));
-        DevAttr.Header.Type     = NDIS_OBJECT_TYPE_DEVICE_OBJECT_ATTRIBUTES;
-        DevAttr.Header.Revision = NDIS_DEVICE_OBJECT_ATTRIBUTES_REVISION_1;
-        DevAttr.Header.Size     = NDIS_SIZEOF_DEVICE_OBJECT_ATTRIBUTES_REVISION_1;
-        DevAttr.DeviceName      = &DevName;
-        DevAttr.SymbolicName    = &SymName;
-        DevAttr.MajorFunctions  = MajorFn;
-        NdisRegisterDeviceEx(gMiniportDriverHandle, &DevAttr, &gControlDeviceObject, &gControlDeviceHandle);
+        DevAttr.Header.Type       = NDIS_OBJECT_TYPE_DEVICE_OBJECT_ATTRIBUTES;
+        DevAttr.Header.Revision   = NDIS_DEVICE_OBJECT_ATTRIBUTES_REVISION_1;
+        DevAttr.Header.Size       = NDIS_SIZEOF_DEVICE_OBJECT_ATTRIBUTES_REVISION_1;
+        DevAttr.DeviceName        = &DevName;
+        DevAttr.SymbolicName      = &SymName;
+        DevAttr.MajorFunctions    = MajorFn;
+        DevAttr.DefaultSDDLString = &Sddl;
+        NDIS_STATUS DevSt = NdisRegisterDeviceEx(gMiniportDriverHandle, &DevAttr, &gControlDeviceObject, &gControlDeviceHandle);
+        WriteRegDword(L"DbgRegDevSt", (ULONG)DevSt);
     }
+    WriteRegDword(L"DbgInitStep", 99);
+    WriteRegDword(L"DbgStage", A->Status.Stage);
 
     // 6. Launch background DXE RX/TX poll thread
     HANDLE ThreadHandle = NULL;
