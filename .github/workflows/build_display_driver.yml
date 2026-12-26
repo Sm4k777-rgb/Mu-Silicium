@@ -92,7 +92,7 @@ jobs:
           cl.exe /nologo /utf-8 /O2 /W3 /D_ARM64_ /DARM64 ^
             /I"$sdkUm" /I"$sdkShr" ^
             "Drivers\SantoniDisplay\SantoniFlashlight.c" ^
-            /Fe:"$outDir\SantoniFlashlight.exe" ^
+            /Fe:"$outDir\4X Flashlight.exe" ^
             /link /MACHINE:ARM64 /SUBSYSTEM:WINDOWS /LIBPATH:"$sdkUmLib" user32.lib gdi32.lib kernel32.lib
           if errorlevel 1 exit /b 1
           "@ | Set-Content -Path $buildBat -Encoding ASCII
