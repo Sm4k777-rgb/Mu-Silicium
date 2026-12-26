@@ -986,6 +986,7 @@ static NTSTATUS APIENTRY SantoniSetPowerState(
 
     if (HardwareUid == SANTONI_CHILD_UID || HardwareUid == DISPLAY_ADAPTER_HW_ID) {
         if (DevicePowerState == PowerDeviceD0) {
+            ctx->FullscreenPresent = TRUE;
             WledSetPower(ctx, TRUE);
         } else {
             WledSetPower(ctx, FALSE);
@@ -1418,9 +1419,9 @@ static NTSTATUS APIENTRY SantoniSetVidPnSourceVisibility(
         return STATUS_INVALID_PARAMETER;
     }
     ctx->SourceVisible = pArg->Visible;
-    if (!pArg->Visible && ctx->FbVa) {
-        RtlZeroMemory(ctx->FbVa, ctx->FbSize);
-    } else if (pArg->Visible) {
+    if (pArg->Visible) {
+        // Do not wipe FbVa on Visible=FALSE (hardware WLED backlight already turns off cleanly);
+        // keeping FbVa intact + forcing FullscreenPresent prevents black dirty-rect holes on wake!
         ctx->FullscreenPresent = TRUE;
     }
     return STATUS_SUCCESS;
