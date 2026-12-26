@@ -351,6 +351,11 @@ GetMemorySize ()
     // Get new Memory Descriptor
     EFI_MEMORY_DESCRIPTOR *Descriptor = GET_MEMORY_DESCRIPTOR (EfiMemoryMap, i, DescriptorSize);
 
+    // Skip MMIO register regions so they don't push 3 GB RAM over the 3 GB boundary into 4 GB
+    if (Descriptor->Type == EfiMemoryMappedIO || Descriptor->Type == EfiMemoryMappedIOPortSpace) {
+      continue;
+    }
+
     // Add Memory Size
     MemorySize += EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages);
   }
