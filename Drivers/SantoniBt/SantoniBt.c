@@ -60,7 +60,16 @@
 #define SMD_PKT_HDR_SIZE            20U
 
 #define MAX_HCI_PACKET_SIZE         1040U
+#define MAX_SMD_PACKET_SIZE         4096U
 #define RX_QUEUE_CAPACITY           32U
+
+// WCNSS_CTRL protocol (RF Cold Boot Calibration via WCNSS_qcom_wlan_nv.bin)
+#define WCNSS_VERSION_REQ           0x01000000UL
+#define WCNSS_VERSION_RESP          0x01000001UL
+#define WCNSS_DOWNLOAD_NV_REQ       0x01000002UL
+#define WCNSS_DOWNLOAD_NV_RESP      0x01000003UL
+#define WCNSS_CBC_COMPLETE_IND      0x01000006UL
+#define WCNSS_NV_FRAGMENT_SIZE      3072UL
 
 #pragma pack(push, 1)
 typedef struct _SMEM_PTABLE_ENTRY {
@@ -106,6 +115,18 @@ typedef struct _SMD_ALLOC_ENTRY {
     ULONG Flags;
     ULONG RefCount;
 } SMD_ALLOC_ENTRY;
+
+typedef struct _WCNSS_MSG_HDR {
+    ULONG Type;
+    ULONG Len;
+} WCNSS_MSG_HDR;
+
+typedef struct _WCNSS_DOWNLOAD_NV_REQ_HDR {
+    WCNSS_MSG_HDR Hdr;
+    USHORT        Seq;
+    USHORT        Last;
+    ULONG         FragSize;
+} WCNSS_DOWNLOAD_NV_REQ_HDR;
 #pragma pack(pop)
 
 typedef struct _SMD_CHANNEL {
@@ -163,6 +184,8 @@ typedef struct _SANTONI_BT_EXT {
     ULONG          DbgRxCount;
     ULONG          DbgLastTx;
     ULONG          DbgLastRx;
+    ULONG          DbgNvStatus;
+    ULONG          DbgNvChunks;
 } SANTONI_BT_EXT, *PSANTONI_BT_EXT;
 
 static VOID WriteRegDword(PCWSTR Name, ULONG Value)
@@ -193,6 +216,8 @@ static VOID FlushTelemetry(PSANTONI_BT_EXT Ext)
     WriteRegDword(L"DbgRxCount",   Ext->DbgRxCount);
     WriteRegDword(L"DbgLastTx",    Ext->DbgLastTx);
     WriteRegDword(L"DbgLastRx",    Ext->DbgLastRx);
+    WriteRegDword(L"DbgNvStatus",  Ext->DbgNvStatus);
+    WriteRegDword(L"DbgNvChunks",  Ext->DbgNvChunks);
     if (Ext->SmemBase != NULL && Ext->CmdCh.Valid) {
         ULONG CurSt = (SmdGetState(&Ext->CmdCh, Ext->CmdCh.TxInfo) << 16) |
                       (SmdGetState(&Ext->CmdCh, Ext->CmdCh.RxInfo) & 0xFFFFUL);
@@ -470,7 +495,7 @@ static BOOLEAN SmdWritePacket(
     ULONG           PayloadLen
 )
 {
-    if (!Ch->Valid || PayloadLen == 0 || PayloadLen > MAX_HCI_PACKET_SIZE) {
+    if (!Ch->Valid || PayloadLen == 0 || PayloadLen > MAX_SMD_PACKET_SIZE) {
         return FALSE;
     }
 
@@ -903,6 +928,153 @@ static NTSTATUS HandleBthxIoctl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 }
 
 // ============================================================================
+// WCNSS_CTRL NV Download & Cold Boot Calibration (WCNSS_qcom_wlan_nv.bin)
+// ============================================================================
+
+static VOID SantoniBtDownloadWcnssNv(PSANTONI_BT_EXT Ext)
+{
+    SMD_CHANNEL CtrlCh;
+    UNICODE_STRING Path;
+    OBJECT_ATTRIBUTES ObjAttr;
+    IO_STATUS_BLOCK IoStatus;
+    HANDLE FileHandle = NULL;
+    FILE_STANDARD_INFORMATION FileInfo;
+    PUCHAR NvBuf = NULL;
+    PUCHAR PktBuf = NULL;
+    NTSTATUS Status;
+
+    Ext->DbgNvStatus = 0;
+    Ext->DbgNvChunks = 0;
+
+    if (!SmdLocateChannel(Ext, "WCNSS_CTRL", &CtrlCh)) {
+        Ext->DbgNvStatus = 1; // WCNSS_CTRL not found
+        return;
+    }
+
+    RtlInitUnicodeString(&Path, L"\\SystemRoot\\System32\\drivers\\WCNSS_qcom_wlan_nv.bin");
+    InitializeObjectAttributes(&ObjAttr, &Path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    Status = ZwCreateFile(
+        &FileHandle,
+        GENERIC_READ | SYNCHRONIZE,
+        &ObjAttr,
+        &IoStatus,
+        NULL,
+        FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ,
+        FILE_OPEN,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+        NULL,
+        0
+    );
+    if (!NT_SUCCESS(Status)) {
+        Ext->DbgNvStatus = 2; // NV file not found
+        return;
+    }
+
+    Status = ZwQueryInformationFile(FileHandle, &IoStatus, &FileInfo, sizeof(FileInfo), FileStandardInformation);
+    ULONG FileSize = (NT_SUCCESS(Status) && FileInfo.EndOfFile.QuadPart > 4 && FileInfo.EndOfFile.QuadPart <= 131072)
+                       ? FileInfo.EndOfFile.LowPart
+                       : 0;
+    if (FileSize == 0) {
+        ZwClose(FileHandle);
+        Ext->DbgNvStatus = 3; // Invalid NV file size
+        return;
+    }
+
+    NvBuf  = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolNx, FileSize, SANTONI_BT_TAG);
+    PktBuf = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(WCNSS_DOWNLOAD_NV_REQ_HDR) + WCNSS_NV_FRAGMENT_SIZE, SANTONI_BT_TAG);
+    if (NvBuf == NULL || PktBuf == NULL) {
+        if (NvBuf) ExFreePoolWithTag(NvBuf, SANTONI_BT_TAG);
+        if (PktBuf) ExFreePoolWithTag(PktBuf, SANTONI_BT_TAG);
+        ZwClose(FileHandle);
+        Ext->DbgNvStatus = 4; // OOM
+        return;
+    }
+
+    Status = ZwReadFile(FileHandle, NULL, NULL, NULL, &IoStatus, NvBuf, FileSize, NULL, NULL);
+    ZwClose(FileHandle);
+    if (!NT_SUCCESS(Status) || IoStatus.Information < 8) {
+        ExFreePoolWithTag(NvBuf, SANTONI_BT_TAG);
+        ExFreePoolWithTag(PktBuf, SANTONI_BT_TAG);
+        Ext->DbgNvStatus = 5; // Read failed
+        return;
+    }
+
+    SmdOpenChannel(Ext, &CtrlCh);
+
+    // 1. Send WCNSS_VERSION_REQ
+    WCNSS_MSG_HDR VerReq;
+    VerReq.Type = WCNSS_VERSION_REQ;
+    VerReq.Len  = sizeof(WCNSS_MSG_HDR);
+    SmdWritePacket(Ext, &CtrlCh, (const UCHAR *)&VerReq, sizeof(VerReq));
+
+    UCHAR Resp[64];
+    ULONG RespLen = 0;
+    for (ULONG w = 0; w < 500; w++) {
+        if (SmdReadPacket(Ext, &CtrlCh, Resp, sizeof(Resp), &RespLen)) {
+            Ext->DbgNvStatus = 10; // Got version resp
+            break;
+        }
+        KeStallExecutionProcessor(1000);
+    }
+
+    // 2. Stream WCNSS_qcom_wlan_nv.bin (skip 4-byte header) in 3072-byte fragments
+    PUCHAR Data = NvBuf + 4;
+    ULONG  Left = (ULONG)IoStatus.Information - 4;
+    USHORT Seq  = 0;
+
+    while (Left > 0) {
+        ULONG Frag = (Left > WCNSS_NV_FRAGMENT_SIZE) ? WCNSS_NV_FRAGMENT_SIZE : Left;
+        WCNSS_DOWNLOAD_NV_REQ_HDR *Req = (WCNSS_DOWNLOAD_NV_REQ_HDR *)PktBuf;
+        Req->Hdr.Type = WCNSS_DOWNLOAD_NV_REQ;
+        Req->Hdr.Len  = (ULONG)sizeof(WCNSS_DOWNLOAD_NV_REQ_HDR) + Frag;
+        Req->Seq      = Seq;
+        Req->Last     = (Left <= WCNSS_NV_FRAGMENT_SIZE) ? 1 : 0;
+        Req->FragSize = Frag;
+        RtlCopyMemory(PktBuf + sizeof(WCNSS_DOWNLOAD_NV_REQ_HDR), Data, Frag);
+
+        // Wait for TX FIFO space if needed
+        BOOLEAN Sent = FALSE;
+        for (ULONG retry = 0; retry < 500; retry++) {
+            if (SmdWritePacket(Ext, &CtrlCh, PktBuf, Req->Hdr.Len)) {
+                Sent = TRUE;
+                break;
+            }
+            KeStallExecutionProcessor(1000);
+        }
+        if (!Sent) {
+            Ext->DbgNvStatus = 11; // TX full
+            break;
+        }
+
+        Ext->DbgNvChunks++;
+        Data += Frag;
+        Left -= Frag;
+        Seq++;
+    }
+
+    // 3. Wait up to 1.5s for WCNSS_DOWNLOAD_NV_RESP / WCNSS_CBC_COMPLETE_IND
+    if (Left == 0) {
+        Ext->DbgNvStatus = 20; // All chunks sent
+        for (ULONG w = 0; w < 1500; w++) {
+            if (SmdReadPacket(Ext, &CtrlCh, Resp, sizeof(Resp), &RespLen) && RespLen >= 8) {
+                ULONG MsgType = *(ULONG *)Resp;
+                if (MsgType == WCNSS_DOWNLOAD_NV_RESP) {
+                    Ext->DbgNvStatus = 21; // NV_RESP received
+                } else if (MsgType == WCNSS_CBC_COMPLETE_IND) {
+                    Ext->DbgNvStatus = 22; // CBC COMPLETE!
+                    break;
+                }
+            }
+            KeStallExecutionProcessor(1000);
+        }
+    }
+
+    ExFreePoolWithTag(NvBuf, SANTONI_BT_TAG);
+    ExFreePoolWithTag(PktBuf, SANTONI_BT_TAG);
+}
+
+// ============================================================================
 // Hardware Start / Stop
 // ============================================================================
 
@@ -948,6 +1120,9 @@ static NTSTATUS SantoniBtStartHardware(PSANTONI_BT_EXT Ext, PCM_RESOURCE_LIST Tr
     {
         return STATUS_DEVICE_NOT_READY;
     }
+
+    // Download factory RF calibration (WCNSS_qcom_wlan_nv.bin) over WCNSS_CTRL for Cold Boot Calibration
+    SantoniBtDownloadWcnssNv(Ext);
 
     SmdOpenChannel(Ext, &Ext->CmdCh);
     SmdOpenChannel(Ext, &Ext->AclCh);
