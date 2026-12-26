@@ -171,15 +171,18 @@ static BOOL AesKeyUnwrap(const UCHAR Kek[16], const UCHAR *Cipher, ULONG CipherL
     return TRUE;
 }
 
-static BOOL ParseGtkFromKeyData(const UCHAR *Data, ULONG Len, UCHAR Gtk[16], UCHAR *OutKeyId)
+static BOOL ParseGtkFromKeyData(const UCHAR *Data, ULONG Len, UCHAR Gtk[32], UCHAR *OutGtkLen, UCHAR *OutKeyId)
 {
     ULONG Pos = 0;
     while (Pos + 2 <= Len) {
         UCHAR Tag = Data[Pos], TLen = Data[Pos + 1];
         if (Tag == 0xDD && TLen >= 22 && Pos + 2 + TLen <= Len) {
             if (Data[Pos + 2] == 0x00 && Data[Pos + 3] == 0x0F && Data[Pos + 4] == 0xAC && Data[Pos + 5] == 0x01) {
-                *OutKeyId = Data[Pos + 6] & 0x03;
-                memcpy(Gtk, Data + Pos + 8, 16);
+                UCHAR gLen = (UCHAR)(TLen - 6);
+                if (gLen > 32) gLen = 32;
+                *OutKeyId  = Data[Pos + 6] & 0x03;
+                *OutGtkLen = gLen;
+                memcpy(Gtk, Data + Pos + 8, gLen);
                 return TRUE;
             }
         }
@@ -247,13 +250,17 @@ static BOOL RunWpa2Handshake(HANDLE h, const SANTONI_WIFI_STATUS *St, const CHAR
     const UCHAR *Kek = Ptk + 16;
     const UCHAR *Tk  = Ptk + 32;
 
+    UCHAR RsnIe[22];
+    memcpy(RsnIe, gRsnIe, sizeof(RsnIe));
+    RsnIe[7] = (St->CurGroupCipher == 2) ? 2 : 4;
+
     SetLog(L"WPA2: Sending EAPOL M2...");
     SANTONI_WIFI_EAPOL_FRAME M2;
     ZeroMemory(&M2, sizeof(M2));
-    M2.Length   = 99 + sizeof(gRsnIe);
+    M2.Length   = 99 + sizeof(RsnIe);
     M2.Data[0]  = M1.Data[0];
     M2.Data[1]  = 3;
-    USHORT BodyLen = (USHORT)(95 + sizeof(gRsnIe));
+    USHORT BodyLen = (USHORT)(95 + sizeof(RsnIe));
     M2.Data[2]  = (UCHAR)(BodyLen >> 8);
     M2.Data[3]  = (UCHAR)(BodyLen & 0xFF);
     M2.Data[4]  = 2;
@@ -262,8 +269,8 @@ static BOOL RunWpa2Handshake(HANDLE h, const SANTONI_WIFI_STATUS *St, const CHAR
     memcpy(M2.Data + 9,  ReplayM1, 8);
     memcpy(M2.Data + 17, SNonce, 32);
     M2.Data[97] = 0;
-    M2.Data[98] = sizeof(gRsnIe);
-    memcpy(M2.Data + 99, gRsnIe, sizeof(gRsnIe));
+    M2.Data[98] = sizeof(RsnIe);
+    memcpy(M2.Data + 99, RsnIe, sizeof(RsnIe));
 
     UCHAR Mic[20];
     HmacSha1(Kck, 16, M2.Data, M2.Length, Mic);
@@ -298,13 +305,14 @@ static BOOL RunWpa2Handshake(HANDLE h, const SANTONI_WIFI_STATUS *St, const CHAR
     SANTONI_WIFI_KEYS Keys;
     ZeroMemory(&Keys, sizeof(Keys));
     memcpy(Keys.PtkTk, Tk, 16);
+    Keys.GroupCipher = (St->CurGroupCipher == 2) ? 2 : 4;
 
     USHORT KdLen = ((USHORT)M3.Data[97] << 8) | M3.Data[98];
     if (KdLen >= 24 && (99UL + KdLen) <= M3.Length) {
         UCHAR Plain[256];
         ULONG PlainLen = 0;
         if (AesKeyUnwrap(Kek, M3.Data + 99, KdLen, Plain, &PlainLen)) {
-            if (ParseGtkFromKeyData(Plain, PlainLen, Keys.Gtk, &Keys.GtkKeyId)) {
+            if (ParseGtkFromKeyData(Plain, PlainLen, Keys.Gtk, &Keys.GtkLen, &Keys.GtkKeyId)) {
                 Keys.HasGtk = 1;
             }
         }
@@ -482,20 +490,20 @@ static void DoConnect(void)
     SANTONI_WIFI_CONNECT_REQ req;
     ZeroMemory(&req, sizeof(req));
     memcpy(req.Bssid, ap->Bssid, 6);
-    req.Channel  = ap->Channel;
-    req.Security = ap->Security;
-    req.SsidLen  = ap->SsidLen;
+    req.Channel     = ap->Channel;
+    req.Security    = ap->Security;
+    req.SsidLen     = ap->SsidLen;
     memcpy(req.Ssid, ap->Ssid, 33);
+    req.GroupCipher = ap->GroupCipher;
 
     DWORD ret = 0;
     if (!DeviceIoControl(h, IOCTL_SANTONI_WIFI_CONNECT, &req, sizeof(req), NULL, 0, &ret, NULL)) {
         SANTONI_WIFI_STATUS st; ZeroMemory(&st, sizeof(st));
         DeviceIoControl(h, IOCTL_SANTONI_WIFI_STATUS, NULL, 0, &st, sizeof(st), &ret, NULL);
         WCHAR msg[240];
-        swprintf(msg, 240, L"Err=%lu Hal=0x%lX SelfSt=0x%lX Self=%u/%u Ota=%lu Skb=0x%lX RxD=%lu",
-                 st.LastError, st.DbgHalMask, st.DbgSelfSt,
-                 (unsigned)st.SelfStaIndex, (unsigned)st.SelfDpuDescIdx,
-                 st.DbgOtaInd, st.DbgTxSkbCtrl, st.DbgAuthRxDelta);
+        swprintf(msg, 240, L"Err=%lu AssocSt=0x%lX Grp=%u Hal=0x%lX Self=%u/%u RxD=%lu",
+                 st.LastError, st.DbgAssocStatus, (unsigned)st.CurGroupCipher,
+                 st.DbgHalMask, (unsigned)st.SelfStaIndex, (unsigned)st.SelfDpuDescIdx, st.DbgAuthRxDelta);
         SetLog(msg);
         CloseHandle(h);
         RefreshStatus();
@@ -594,9 +602,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             RefreshStatus();
             return 0;
         }
-        case WM_SIZE:
-            if (gStatusBar) SendMessageW(gStatusBar, WM_SIZE, 0, 0);
+        case WM_SIZE: {
+            int w = LOWORD(lp), h = HIWORD(lp);
+            int sbH = 22;
+            if (gStatusBar) {
+                SendMessageW(gStatusBar, WM_SIZE, 0, 0);
+                RECT rSb; GetWindowRect(gStatusBar, &rSb);
+                sbH = rSb.bottom - rSb.top;
+            }
+            if (gStat) MoveWindow(gStat, 12, 78, (w > 24) ? (w - 24) : 100, 20, TRUE);
+            if (gList) MoveWindow(gList, 12, 104, (w > 24) ? (w - 24) : 100, (h > 114 + sbH) ? (h - 114 - sbH) : 100, TRUE);
             return 0;
+        }
         case WM_TIMER:
             if (wp == IDT_REFRESH) RefreshStatus();
             return 0;
@@ -662,8 +679,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int showCm
 
     HWND hwnd = CreateWindowExW(
         0, L"Santoni4XWifiWnd", L"4X Wi-Fi",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 616, 442,
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT, 640, 460,
         NULL, NULL, hInst, NULL
     );
 

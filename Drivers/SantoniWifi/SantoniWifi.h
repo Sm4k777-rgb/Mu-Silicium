@@ -67,6 +67,9 @@ typedef struct _SANTONI_WIFI_STATUS {
     ULONG DbgLastMgmtSub;   // Last non-beacon mgmt subtype seen during auth
     ULONG DbgSelfSt;        // (RspLen << 16) | RspStatus from ADD_STA_SELF (0xDEAD = timeout)
     ULONG DbgTxSkbCtrl;     // DescSkb->Ctrl after TX
+    ULONG DbgAssocStatus;   // IEEE 802.11 Assoc Response status code (0xFFFF = timeout)
+    UCHAR CurGroupCipher;   // 4=CCMP, 2=TKIP (from AP Beacon RSN IE)
+    UCHAR Reserved2[3];
 } SANTONI_WIFI_STATUS;
 
 typedef struct _SANTONI_WIFI_AP {
@@ -76,7 +79,7 @@ typedef struct _SANTONI_WIFI_AP {
     CHAR  Rssi;
     UCHAR SsidLen;
     CHAR  Ssid[33];
-    UCHAR Reserved;
+    UCHAR GroupCipher;      // 4=CCMP, 2=TKIP
 } SANTONI_WIFI_AP;
 
 typedef struct _SANTONI_WIFI_SCAN_RESULT {
@@ -88,9 +91,10 @@ typedef struct _SANTONI_WIFI_SCAN_RESULT {
 typedef struct _SANTONI_WIFI_CONNECT_REQ {
     UCHAR Bssid[6];
     UCHAR Channel;
-    UCHAR Security;         // 0=Open, 1=WPA2-PSK (AES-CCMP)
+    UCHAR Security;         // 0=Open, 1=WPA2-PSK (AES-CCMP pairwise)
     UCHAR SsidLen;
     CHAR  Ssid[33];
+    UCHAR GroupCipher;      // 4=CCMP, 2=TKIP
 } SANTONI_WIFI_CONNECT_REQ;
 
 typedef struct _SANTONI_WIFI_EAPOL_FRAME {
@@ -100,9 +104,10 @@ typedef struct _SANTONI_WIFI_EAPOL_FRAME {
 
 typedef struct _SANTONI_WIFI_KEYS {
     UCHAR PtkTk[16];        // 16-byte CCMP Temporal Key
-    UCHAR Gtk[16];          // 16-byte CCMP Group Temporal Key
+    UCHAR Gtk[32];          // 16-byte CCMP or 32-byte TKIP Group Temporal Key
+    UCHAR GtkLen;           // 16 (CCMP) or 32 (TKIP)
     UCHAR GtkKeyId;         // Usually 1 or 2
     UCHAR HasGtk;           // 1 if GTK is present
-    UCHAR Reserved[2];
+    UCHAR GroupCipher;      // 4=CCMP, 2=TKIP
 } SANTONI_WIFI_KEYS;
 #pragma pack(pop)

@@ -83,6 +83,7 @@
 #define WCN36XX_HAL_LINK_PREASSOC_STATE 1UL
 #define WCN36XX_HAL_LINK_POSTASSOC_STATE 2UL
 #define WCN36XX_HAL_ED_NONE             0UL
+#define WCN36XX_HAL_ED_TKIP             3UL
 #define WCN36XX_HAL_ED_CCMP             4UL
 #define WCN36XX_HAL_RX_ONLY             1UL
 #define WCN36XX_HAL_TX_RX               2UL
@@ -1301,21 +1302,28 @@ static BOOLEAN WcnHalSetStaKey(PSANTONI_WIFI_ADAPTER A, const UCHAR *Key16)
     return (*(ULONG *)(A->HalBuf + sizeof(HAL_MSG_HDR)) == 0);
 }
 
-static BOOLEAN WcnHalSetBssKey(PSANTONI_WIFI_ADAPTER A, UCHAR KeyId, const UCHAR *Key16)
+static BOOLEAN WcnHalSetBssKey(PSANTONI_WIFI_ADAPTER A, UCHAR KeyId, UCHAR GroupCipher, const UCHAR *Key, UCHAR KeyLen)
 {
     HAL_SET_BSS_KEY_REQ *Req = (HAL_SET_BSS_KEY_REQ *)A->HalBuf;
     RtlZeroMemory(Req, sizeof(*Req));
     Req->Hdr.MsgType        = WCN36XX_HAL_SET_BSSKEY_REQ;
     Req->Hdr.Len            = sizeof(*Req);
     Req->BssIdx             = A->BssIndex;
-    Req->EncType            = WCN36XX_HAL_ED_CCMP;
+    Req->EncType            = (GroupCipher == 2) ? WCN36XX_HAL_ED_TKIP : WCN36XX_HAL_ED_CCMP;
     Req->NumKeys            = 1;
     Req->Keys[0].Id         = KeyId;
     Req->Keys[0].Unicast    = 0;
     Req->Keys[0].Direction  = WCN36XX_HAL_RX_ONLY;
     Req->Keys[0].PaeRole    = 0;
-    Req->Keys[0].Length     = 16;
-    RtlCopyMemory(Req->Keys[0].Key, Key16, 16);
+    Req->Keys[0].Length     = (KeyLen > 32) ? 32 : KeyLen;
+    if (GroupCipher == 2 && Req->Keys[0].Length == 32) {
+        // WCN3620 expects TKIP key as: TK(16) + RX_MIC(8) + TX_MIC(8) (swap last two 8B halves)
+        RtlCopyMemory(Req->Keys[0].Key, Key, 16);
+        RtlCopyMemory(Req->Keys[0].Key + 16, Key + 24, 8);
+        RtlCopyMemory(Req->Keys[0].Key + 24, Key + 16, 8);
+    } else {
+        RtlCopyMemory(Req->Keys[0].Key, Key, Req->Keys[0].Length);
+    }
     Req->SingleTidRc        = 1;
 
     ULONG RspLen = 0;
@@ -1550,7 +1558,7 @@ static VOID RecordBeacon(SANTONI_WIFI_SCAN_RESULT *Res, const UCHAR *Frame, ULON
     if (!Res || Len < 38) return;
     const UCHAR *Bssid = Frame + 16;
     CHAR  Ssid[33];
-    UCHAR SsidLen = 0, Chan = DefChan, Sec = 0;
+    UCHAR SsidLen = 0, Chan = DefChan, Sec = 0, GrpCipher = 4; // default CCMP
     RtlZeroMemory(Ssid, sizeof(Ssid));
 
     USHORT Cap = (USHORT)Frame[34] | ((USHORT)Frame[35] << 8);
@@ -1569,6 +1577,10 @@ static VOID RecordBeacon(SANTONI_WIFI_SCAN_RESULT *Res, const UCHAR *Frame, ULON
             Chan = Frame[Pos];
         } else if (Tag == 48) {
             Sec = 1;
+            // RSN IE: Version(2), GroupCipher OUI(3) + SuiteType(1) at offset 5
+            if (TLen >= 6 && Frame[Pos + 2] == 0x00 && Frame[Pos + 3] == 0x0F && Frame[Pos + 4] == 0xAC) {
+                GrpCipher = Frame[Pos + 5];
+            }
         }
         Pos += TLen;
     }
@@ -1580,6 +1592,7 @@ static VOID RecordBeacon(SANTONI_WIFI_SCAN_RESULT *Res, const UCHAR *Frame, ULON
                 Res->Aps[i].SsidLen = SsidLen;
                 RtlCopyMemory(Res->Aps[i].Ssid, Ssid, 33);
             }
+            if (Sec) Res->Aps[i].GroupCipher = GrpCipher;
             return;
         }
     }
@@ -1588,6 +1601,7 @@ static VOID RecordBeacon(SANTONI_WIFI_SCAN_RESULT *Res, const UCHAR *Frame, ULON
         RtlCopyMemory(Ap->Bssid, Bssid, 6);
         Ap->Channel = Chan; Ap->Security = Sec; Ap->Rssi = Rssi;
         Ap->SsidLen = SsidLen; RtlCopyMemory(Ap->Ssid, Ssid, 33);
+        Ap->GroupCipher = GrpCipher;
     }
 }
 
@@ -1894,12 +1908,14 @@ static NTSTATUS WifiConnect(PSANTONI_WIFI_ADAPTER A, const SANTONI_WIFI_CONNECT_
     }
 
     RtlCopyMemory(A->Status.CurBssid, Req->Bssid, 6);
-    A->Status.CurChannel  = Req->Channel;
-    A->Status.CurSecurity = Req->Security;
-    A->Status.CurSsidLen  = (Req->SsidLen > 32) ? 32 : Req->SsidLen;
+    A->Status.CurChannel     = Req->Channel;
+    A->Status.CurSecurity    = Req->Security;
+    A->Status.CurGroupCipher = (Req->GroupCipher == 2) ? 2 : 4;
+    A->Status.CurSsidLen     = (Req->SsidLen > 32) ? 32 : Req->SsidLen;
     RtlCopyMemory(A->Status.CurSsid, Req->Ssid, A->Status.CurSsidLen);
     A->Status.CurSsid[A->Status.CurSsidLen] = '\0';
-    A->Status.LastError   = 0;
+    A->Status.LastError      = 0;
+    A->Status.DbgAssocStatus = 0xFFFF;
 
     // 1. Pre-association HAL setup
     if ((A->Status.DbgHalMask & (1UL << 2)) == 0) {
@@ -2011,15 +2027,16 @@ static NTSTATUS WifiConnect(PSANTONI_WIFI_ADAPTER A, const SANTONI_WIFI_CONNECT_
         // Extended Rates (24,36,48,54 Mbps)
         static const UCHAR ExtRates[]  = { 50, 4, 0x30, 0x48, 0x60, 0x6C };
         RtlCopyMemory(Assoc + p, ExtRates, sizeof(ExtRates)); p += sizeof(ExtRates);
-        // RSN IE for WPA2-PSK (AES-CCMP)
+        // RSN IE for WPA2-PSK (matches AP's Group Cipher: CCMP=4 or TKIP=2)
         if (Req->Security) {
-            static const UCHAR RsnIe[] = {
+            UCHAR RsnIe[22] = {
                 0x30, 0x14, 0x01, 0x00,
-                0x00, 0x0F, 0xAC, 0x04, // Group: CCMP
+                0x00, 0x0F, 0xAC, 0x04, // Group Cipher (patched below)
                 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, // Pairwise: CCMP
                 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x02, // AKM: PSK
                 0x00, 0x00
             };
+            RsnIe[7] = A->Status.CurGroupCipher;
             RtlCopyMemory(Assoc + p, RsnIe, sizeof(RsnIe)); p += sizeof(RsnIe);
         }
 
@@ -2030,9 +2047,9 @@ static NTSTATUS WifiConnect(PSANTONI_WIFI_ADAPTER A, const SANTONI_WIFI_CONNECT_
         WcnDxeTx80211(A, Assoc, p, FALSE, FALSE, FALSE, FALSE);
 
         LARGE_INTEGER To; To.QuadPart = -500LL * 10000LL; // 500 ms
-        if (KeWaitForSingleObject(&A->AssocEvent, Executive, KernelMode, FALSE, &To) == STATUS_SUCCESS &&
-            A->AssocStatus == 0) {
-            AssocOk = TRUE;
+        if (KeWaitForSingleObject(&A->AssocEvent, Executive, KernelMode, FALSE, &To) == STATUS_SUCCESS) {
+            A->Status.DbgAssocStatus = A->AssocStatus;
+            if (A->AssocStatus == 0) AssocOk = TRUE;
         }
         A->WaitingAssoc = FALSE;
     }
@@ -2108,7 +2125,8 @@ static NTSTATUS WifiSetKeys(PSANTONI_WIFI_ADAPTER A, const SANTONI_WIFI_KEYS *Ke
         return STATUS_UNSUCCESSFUL;
     }
     if (Keys->HasGtk) {
-        WcnHalSetBssKey(A, Keys->GtkKeyId, Keys->Gtk);
+        UCHAR GtkLen = (Keys->GtkLen > 0 && Keys->GtkLen <= 32) ? Keys->GtkLen : 16;
+        WcnHalSetBssKey(A, Keys->GtkKeyId, Keys->GroupCipher, Keys->Gtk, GtkLen);
     }
 
     A->DataEncrypted    = TRUE;
