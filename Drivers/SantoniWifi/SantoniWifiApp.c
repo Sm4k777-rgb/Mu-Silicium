@@ -7,6 +7,7 @@
 #define _UNICODE
 #include <windows.h>
 #include <commctrl.h>
+#include <shellapi.h>
 #include <winioctl.h>
 #include <bcrypt.h>
 #include <stdio.h>
@@ -26,6 +27,15 @@
 #define IDC_CHK_AUTO    109
 #define IDT_REFRESH     201
 
+#define WM_TRAYICON     (WM_APP + 1)
+#define WM_RESTORE_APP  (WM_APP + 2)
+#define ID_TRAY_ICON    1
+#define IDM_TRAY_OPEN   301
+#define IDM_TRAY_RECONN 302
+#define IDM_TRAY_DISC   303
+#define IDM_TRAY_EXIT   304
+
+static HWND  gMainWnd   = NULL;
 static HWND  gList      = NULL;
 static HWND  gStat      = NULL;
 static HWND  gStatusBar = NULL;
@@ -35,6 +45,9 @@ static HWND  gChkAuto   = NULL;
 static HFONT gUiFont    = NULL;
 static HFONT gBoldFont  = NULL;
 static HFONT gMonoFont  = NULL;
+static HICON gAppIcon   = NULL;
+static BOOL  gTrayAdded = FALSE;
+static BOOL  gReallyExit = FALSE;
 
 static SANTONI_WIFI_SCAN_RESULT gScanRes;
 static WCHAR gIniPath[MAX_PATH];
@@ -46,6 +59,7 @@ static UCHAR gActiveKek[16];
 static UCHAR gActiveGroupCipher = 4;
 static BOOL  gWantConnected = FALSE;
 static BOOL  gReconnecting  = FALSE;
+static DWORD gLastReconnectTick = 0;
 static SANTONI_WIFI_AP gLastAp;
 static CHAR  gLastPass[68];
 
@@ -56,6 +70,157 @@ static const UCHAR gRsnIe[22] = {
     0x01, 0x00, 0x00, 0x0F, 0xAC, 0x02,
     0x00, 0x00
 };
+
+static HICON CreateWifiIcon(void)
+{
+    // Draw a crisp 32x32 blue Wi-Fi signal icon for the window & system tray
+    const int sz = 32;
+    HDC hScreen = GetDC(NULL);
+    HDC hMem = CreateCompatibleDC(hScreen);
+    HDC hMaskDc = CreateCompatibleDC(hScreen);
+
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = sz;
+    bi.bmiHeader.biHeight      = -sz;
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    DWORD *px = NULL;
+    HBITMAP hColor = CreateDIBSection(hScreen, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+    HBITMAP hMask  = CreateBitmap(sz, sz, 1, 1, NULL);
+
+    if (px) {
+        for (int y = 0; y < sz; y++) {
+            for (int x = 0; x < sz; x++) {
+                int dx = x - 16;
+                int dy = y - 24;
+                int d2 = dx * dx + dy * dy;
+                BOOL hit = FALSE;
+                if (d2 <= 9) {
+                    hit = TRUE; // Center dot
+                } else if (dy <= 0 && (dx * dx <= dy * dy * 2)) {
+                    // 3 clean Wi-Fi arcs above the dot
+                    if ((d2 >= 42 && d2 <= 74) ||
+                        (d2 >= 125 && d2 <= 178) ||
+                        (d2 >= 255 && d2 <= 330)) {
+                        hit = TRUE;
+                    }
+                }
+                px[y * sz + x] = hit ? 0xFF0078D7UL : 0x00000000UL;
+            }
+        }
+    }
+
+    HGDIOBJ oldM = SelectObject(hMaskDc, hMask);
+    PatBlt(hMaskDc, 0, 0, sz, sz, WHITENESS);
+    for (int y = 0; y < sz; y++) {
+        for (int x = 0; x < sz; x++) {
+            if (px && (px[y * sz + x] & 0xFF000000UL)) {
+                SetPixel(hMaskDc, x, y, RGB(0, 0, 0));
+            }
+        }
+    }
+    SelectObject(hMaskDc, oldM);
+
+    ICONINFO ii;
+    ZeroMemory(&ii, sizeof(ii));
+    ii.fIcon    = TRUE;
+    ii.hbmColor = hColor;
+    ii.hbmMask  = hMask;
+    HICON hIcon = CreateIconIndirect(&ii);
+
+    DeleteObject(hColor);
+    DeleteObject(hMask);
+    DeleteDC(hMem);
+    DeleteDC(hMaskDc);
+    ReleaseDC(NULL, hScreen);
+    return hIcon ? hIcon : LoadIconW(NULL, IDI_APPLICATION);
+}
+
+static void TrayAddOrUpdate(HWND hwnd, const WCHAR *Tip)
+{
+    NOTIFYICONDATAW nid;
+    ZeroMemory(&nid, sizeof(nid));
+    nid.cbSize           = sizeof(nid);
+    nid.hWnd             = hwnd;
+    nid.uID              = ID_TRAY_ICON;
+    nid.uFlags           = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon            = gAppIcon;
+    lstrcpynW(nid.szTip, Tip ? Tip : L"4X Wi-Fi", 128);
+    if (!gTrayAdded) {
+        if (Shell_NotifyIconW(NIM_ADD, &nid)) gTrayAdded = TRUE;
+    } else {
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+static void TrayRemove(HWND hwnd)
+{
+    if (!gTrayAdded) return;
+    NOTIFYICONDATAW nid;
+    ZeroMemory(&nid, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd   = hwnd;
+    nid.uID    = ID_TRAY_ICON;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    gTrayAdded = FALSE;
+}
+
+static void RestoreFromTray(HWND hwnd)
+{
+    ShowWindow(hwnd, SW_SHOW);
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    SetForegroundWindow(hwnd);
+}
+
+static void SaveLastNetwork(const SANTONI_WIFI_AP *ap)
+{
+    WCHAR ssidW[36] = { 0 }, bssidW[24] = { 0 }, num[16];
+    if (ap->SsidLen > 0) MultiByteToWideChar(CP_UTF8, 0, ap->Ssid, -1, ssidW, 36);
+    swprintf(bssidW, 24, L"%02X:%02X:%02X:%02X:%02X:%02X",
+             ap->Bssid[0], ap->Bssid[1], ap->Bssid[2],
+             ap->Bssid[3], ap->Bssid[4], ap->Bssid[5]);
+    WritePrivateProfileStringW(L"LastNetwork", L"SSID", ssidW, gIniPath);
+    WritePrivateProfileStringW(L"LastNetwork", L"BSSID", bssidW, gIniPath);
+    swprintf(num, 16, L"%u", (unsigned)ap->Channel);
+    WritePrivateProfileStringW(L"LastNetwork", L"Channel", num, gIniPath);
+    swprintf(num, 16, L"%u", (unsigned)ap->Security);
+    WritePrivateProfileStringW(L"LastNetwork", L"Security", num, gIniPath);
+    swprintf(num, 16, L"%u", (unsigned)ap->GroupCipher);
+    WritePrivateProfileStringW(L"LastNetwork", L"GroupCipher", num, gIniPath);
+}
+
+static BOOL LoadLastNetwork(void)
+{
+    WCHAR ssidW[36] = { 0 }, bssidW[24] = { 0 }, passW[68] = { 0 };
+    GetPrivateProfileStringW(L"LastNetwork", L"SSID", L"", ssidW, 36, gIniPath);
+    GetPrivateProfileStringW(L"LastNetwork", L"BSSID", L"", bssidW, 24, gIniPath);
+    if (ssidW[0] == 0 || bssidW[0] == 0) return FALSE;
+
+    unsigned int b[6] = { 0 };
+    if (swscanf(bssidW, L"%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) return FALSE;
+
+    ZeroMemory(&gLastAp, sizeof(gLastAp));
+    for (int i = 0; i < 6; i++) gLastAp.Bssid[i] = (UCHAR)b[i];
+    WideCharToMultiByte(CP_UTF8, 0, ssidW, -1, gLastAp.Ssid, 33, NULL, NULL);
+    gLastAp.SsidLen     = (UCHAR)strlen(gLastAp.Ssid);
+    gLastAp.Channel     = (UCHAR)GetPrivateProfileIntW(L"LastNetwork", L"Channel", 1, gIniPath);
+    gLastAp.Security    = (UCHAR)GetPrivateProfileIntW(L"LastNetwork", L"Security", 1, gIniPath);
+    gLastAp.GroupCipher = (UCHAR)GetPrivateProfileIntW(L"LastNetwork", L"GroupCipher", 4, gIniPath);
+
+    if (gLastAp.Security) {
+        GetPrivateProfileStringW(L"Passwords", ssidW, L"", passW, 66, gIniPath);
+        if (passW[0] == 0) return FALSE;
+        WideCharToMultiByte(CP_UTF8, 0, passW, -1, gLastPass, 66, NULL, NULL);
+    } else {
+        gLastPass[0] = '\0';
+    }
+    return TRUE;
+}
 
 static void SetLog(const WCHAR *Text)
 {
@@ -462,9 +627,22 @@ static void RefreshStatus(void)
              st.Stage, st.FwMajor, st.FwMinor, st.FwVersion, st.FwRevision);
     SetWindowTextW(gStat, buf);
 
-    // Auto-reconnect if router dropped us while Auto-reconnect is enabled
+    if (gMainWnd) {
+        WCHAR tip[128];
+        if (st.LinkState == SANTONI_LINK_CONNECTED) {
+            swprintf(tip, 128, L"4X Wi-Fi: Connected (%ls)", ssidW);
+        } else {
+            swprintf(tip, 128, L"4X Wi-Fi: %ls", stateStr);
+        }
+        TrayAddOrUpdate(gMainWnd, tip);
+    }
+
+    // Auto-reconnect with 5-second cooldown if router dropped us (e.g. after screen-off/idle)
+    DWORD now = GetTickCount();
     if (gWantConnected && !gReconnecting && st.Stage >= 4 && st.LinkState == SANTONI_LINK_DISCONNECTED &&
+        (now - gLastReconnectTick >= 5000) &&
         gChkAuto && SendMessageW(gChkAuto, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+        gLastReconnectTick = now;
         gReconnecting = TRUE;
         SetLog(L"Connection lost — auto-reconnecting...");
         WCHAR passW[68] = { 0 };
@@ -593,6 +771,7 @@ static void ConnectToAp(const SANTONI_WIFI_AP *ap, const CHAR *passA, const WCHA
         gLastAp = *ap;
         lstrcpynA(gLastPass, passA, 67);
         gWantConnected = TRUE;
+        SaveLastNetwork(ap);
         if (ap->Security && ap->SsidLen > 0) {
             WCHAR ssidW[36];
             MultiByteToWideChar(CP_UTF8, 0, ap->Ssid, -1, ssidW, 36);
@@ -698,11 +877,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SendMessageW(gStat,    WM_SETFONT, (WPARAM)gBoldFont, TRUE);
             SendMessageW(gList,    WM_SETFONT, (WPARAM)gUiFont, TRUE);
 
+            gMainWnd = hwnd;
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)gAppIcon);
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG,   (LPARAM)gAppIcon);
+            TrayAddOrUpdate(hwnd, L"4X Wi-Fi: Initializing...");
+
+            if (LoadLastNetwork()) {
+                gWantConnected = TRUE;
+                gLastReconnectTick = GetTickCount() - 5000;
+            }
+
             SetTimer(hwnd, IDT_REFRESH, 600, NULL);
             RefreshStatus();
             return 0;
         }
         case WM_SIZE: {
+            if (wp == SIZE_MINIMIZED) {
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
             int w = LOWORD(lp), h = HIWORD(lp);
             int sbH = 22;
             if (gStatusBar) {
@@ -712,6 +905,43 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             if (gStat) MoveWindow(gStat, 12, 78, (w > 24) ? (w - 24) : 100, 20, TRUE);
             if (gList) MoveWindow(gList, 12, 104, (w > 24) ? (w - 24) : 100, (h > 114 + sbH) ? (h - 114 - sbH) : 100, TRUE);
+            return 0;
+        }
+        case WM_CLOSE: {
+            if (!gReallyExit && (gWantConnected || (gChkAuto && SendMessageW(gChkAuto, BM_GETCHECK, 0, 0) == BST_CHECKED))) {
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        case WM_POWERBROADCAST: {
+            if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
+                gLastReconnectTick = 0;
+                RefreshStatus();
+            }
+            return TRUE;
+        }
+        case WM_RESTORE_APP:
+            RestoreFromTray(hwnd);
+            return 0;
+        case WM_TRAYICON: {
+            if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
+                RestoreFromTray(hwnd);
+            } else if (lp == WM_RBUTTONUP) {
+                POINT pt;
+                GetCursorPos(&pt);
+                HMENU hMenu = CreatePopupMenu();
+                AppendMenuW(hMenu, MF_STRING, IDM_TRAY_OPEN,   L"Open 4X Wi-Fi");
+                SetMenuDefaultItem(hMenu, IDM_TRAY_OPEN, FALSE);
+                AppendMenuW(hMenu, MF_STRING, IDM_TRAY_RECONN, L"Reconnect");
+                AppendMenuW(hMenu, MF_STRING, IDM_TRAY_DISC,   L"Disconnect");
+                AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+                AppendMenuW(hMenu, MF_STRING, IDM_TRAY_EXIT,   L"Exit");
+                SetForegroundWindow(hwnd);
+                TrackPopupMenu(hMenu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, NULL);
+                DestroyMenu(hMenu);
+            }
             return 0;
         }
         case WM_TIMER:
@@ -728,9 +958,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             break;
         }
         case WM_COMMAND:
-            if (LOWORD(wp) == IDC_BTN_SCAN)      { DoScan(); return 0; }
-            else if (LOWORD(wp) == IDC_BTN_CONN) { DoConnect(); return 0; }
-            else if (LOWORD(wp) == IDC_BTN_DISC) { DoDisconnect(); return 0; }
+            if (LOWORD(wp) == IDC_BTN_SCAN)         { DoScan(); return 0; }
+            else if (LOWORD(wp) == IDC_BTN_CONN)    { DoConnect(); return 0; }
+            else if (LOWORD(wp) == IDC_BTN_DISC)    { DoDisconnect(); return 0; }
+            else if (LOWORD(wp) == IDM_TRAY_OPEN)   { RestoreFromTray(hwnd); return 0; }
+            else if (LOWORD(wp) == IDM_TRAY_RECONN) {
+                if (gLastAp.SsidLen > 0) {
+                    gWantConnected = TRUE;
+                    gLastReconnectTick = 0;
+                    WCHAR passW[68] = { 0 };
+                    MultiByteToWideChar(CP_UTF8, 0, gLastPass, -1, passW, 66);
+                    ConnectToAp(&gLastAp, gLastPass, passW);
+                    RefreshStatus();
+                }
+                return 0;
+            }
+            else if (LOWORD(wp) == IDM_TRAY_DISC)   { DoDisconnect(); return 0; }
+            else if (LOWORD(wp) == IDM_TRAY_EXIT)   { gReallyExit = TRUE; DestroyWindow(hwnd); return 0; }
             else if (LOWORD(wp) == IDC_CHK_SHOW) {
                 BOOL show = (SendMessageW(gChkShow, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 SendMessageW(gPass, EM_SETPASSWORDCHAR, show ? 0 : L'*', 0);
@@ -746,6 +990,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         case WM_DESTROY:
             KillTimer(hwnd, IDT_REFRESH);
+            TrayRemove(hwnd);
             PostQuitMessage(0);
             return 0;
     }
@@ -755,6 +1000,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int showCmd)
 {
     (void)hPrev; (void)cmdLine;
+
+    // Single-instance guard: if already running in tray, restore existing window!
+    HANDLE hMutex = CreateMutexW(NULL, FALSE, L"Local\\Santoni4XWifiSingleInstance");
+    if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND existing = FindWindowW(L"Santoni4XWifiWnd", NULL);
+        if (existing) PostMessageW(existing, WM_RESTORE_APP, 0, 0);
+        CloseHandle(hMutex);
+        return 0;
+    }
 
     INITCOMMONCONTROLSEX icc;
     icc.dwSize = sizeof(icc);
@@ -767,11 +1021,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int showCm
     gUiFont   = CreateFontW(-14, 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     gBoldFont = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     gMonoFont = CreateFontW(-13, 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH,   L"Consolas");
+    gAppIcon  = CreateWifiIcon();
 
     WNDCLASSW wc;
     ZeroMemory(&wc, sizeof(wc));
     wc.lpfnWndProc   = WndProc;
     wc.hInstance     = hInst;
+    wc.hIcon         = gAppIcon;
     wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
     wc.hCursor       = LoadCursorW(NULL, IDC_ARROW);
     wc.lpszClassName = L"Santoni4XWifiWnd";
@@ -793,8 +1049,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int showCm
         DispatchMessageW(&msg);
     }
 
+    if (gAppIcon) DestroyIcon(gAppIcon);
     DeleteObject(gUiFont);
     DeleteObject(gBoldFont);
     DeleteObject(gMonoFont);
+    if (hMutex) CloseHandle(hMutex);
     return 0;
 }

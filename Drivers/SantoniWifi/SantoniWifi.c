@@ -626,7 +626,9 @@ typedef struct _SANTONI_WIFI_ADAPTER {
     // Background polling thread
     BOOLEAN        StopThread;
     PETHREAD       PollThreadObj;
-    ULONG          KeepAliveTicks;
+    ULONGLONG      LastKeepAliveTime;
+    ULONGLONG      LastApRxTime;
+    ULONGLONG      LastDxeKickTime;
 
     SANTONI_WIFI_STATUS Status;
 } SANTONI_WIFI_ADAPTER, *PSANTONI_WIFI_ADAPTER;
@@ -1279,6 +1281,20 @@ static BOOLEAN WcnHalConfigSta(PSANTONI_WIFI_ADAPTER A, const UCHAR *Bssid, USHO
     return TRUE;
 }
 
+static BOOLEAN WcnHalDeleteSta(PSANTONI_WIFI_ADAPTER A)
+{
+    if (A->StaIndex == WCN36XX_HAL_STA_INVALID_IDX) return TRUE;
+    HAL_DELETE_STA_REQ *Req = (HAL_DELETE_STA_REQ *)A->HalBuf;
+    RtlZeroMemory(Req, sizeof(*Req));
+    Req->Hdr.MsgType = WCN36XX_HAL_DELETE_STA_REQ;
+    Req->Hdr.Len     = sizeof(*Req);
+    Req->StaIndex    = A->StaIndex;
+    ULONG RspLen = 0;
+    HalSendAndWait(A, sizeof(*Req), &RspLen);
+    A->StaIndex = WCN36XX_HAL_STA_INVALID_IDX;
+    return TRUE;
+}
+
 static BOOLEAN WcnHalDeleteBss(PSANTONI_WIFI_ADAPTER A)
 {
     if (A->BssIndex == WCN36XX_HAL_BSS_INVALID_IDX) return TRUE;
@@ -1664,6 +1680,7 @@ static VOID HandleRx80211Frame(PSANTONI_WIFI_ADAPTER A, const UCHAR *Buf, ULONG 
             if (A->Status.LinkState >= SANTONI_LINK_HANDSHAKE &&
                 RtlCompareMemory(Frame + 16, A->Status.CurBssid, 6) == 6) {
                 A->Status.CurRssi = Rssi;
+                A->LastApRxTime   = KeQueryInterruptTime();
             }
         } else if ((Subtype == 10 || Subtype == 12) && A->Status.LinkState == SANTONI_LINK_CONNECTED) {
             // Disassociation (10) or Deauthentication (12) from our AP -> mark disconnected cleanly
@@ -1700,6 +1717,7 @@ static VOID HandleRx80211Frame(PSANTONI_WIFI_ADAPTER A, const UCHAR *Buf, ULONG 
         if ((Subtype & 0x04U) != 0) return; // Ignore Null / QoS-Null
         if ((Fc & 0x0300U) != 0x0200U) return; // Must be FromDS=1, ToDS=0
         if (RtlCompareMemory(Frame + 10, A->Status.CurBssid, 6) != 6) return; // Addr2 == BSSID
+        A->LastApRxTime = KeQueryInterruptTime();
 
         ULONG HdrLen = (Subtype & 0x08U) ? 26UL : 24UL;
         ULONG PayOff = (DataOff >= HdrOff + HdrLen && DataOff < HdrOff + MpduLen) ? DataOff : (HdrOff + HdrLen);
@@ -1807,8 +1825,9 @@ static VOID DrainWlanCtrlIndications(PSANTONI_WIFI_ADAPTER A)
         }
         if (IndLen >= sizeof(HAL_MSG_HDR)) {
             USHORT MsgType = ((HAL_MSG_HDR *)IndBuf)->MsgType;
-            if (MsgType == WCN36XX_HAL_DEL_STA_CTX_IND && A->Status.LinkState == SANTONI_LINK_CONNECTED) {
-                A->Status.LastError = 667;
+            if ((MsgType == WCN36XX_HAL_DEL_STA_CTX_IND || MsgType == WCN36XX_HAL_MISSED_BEACON_IND) &&
+                A->Status.LinkState == SANTONI_LINK_CONNECTED) {
+                A->Status.LastError = (MsgType == WCN36XX_HAL_MISSED_BEACON_IND) ? 650 : 667;
                 A->Status.LinkState = SANTONI_LINK_DISCONNECTED;
                 A->DataEncrypted    = FALSE;
                 IndicateNdisLinkState(A, FALSE);
@@ -1824,11 +1843,14 @@ static VOID SendKeepAliveNullFrame(PSANTONI_WIFI_ADAPTER A)
     UCHAR NullFrm[24];
     RtlZeroMemory(NullFrm, sizeof(NullFrm));
     NullFrm[0] = 0x48; // Data + Null Function (subtype 4)
-    NullFrm[1] = 0x01; // ToDS=1, PM=0 (awake!)
+    NullFrm[1] = 0x01; // ToDS=1, PM=0 (stay awake!)
     NullFrm[2] = 0x3A; NullFrm[3] = 0x01;
     RtlCopyMemory(NullFrm + 4,  A->Status.CurBssid, 6);
     RtlCopyMemory(NullFrm + 10, A->SelfMac, 6);
     RtlCopyMemory(NullFrm + 16, A->Status.CurBssid, 6);
+    USHORT Seq = (USHORT)((++A->TxSeqNum) << 4);
+    NullFrm[22] = (UCHAR)(Seq & 0xFF);
+    NullFrm[23] = (UCHAR)(Seq >> 8);
     WcnDxeTx80211(A, NullFrm, sizeof(NullFrm), TRUE, FALSE, FALSE, FALSE);
 }
 
@@ -1837,6 +1859,8 @@ static VOID DxePollThread(PVOID Context)
     PSANTONI_WIFI_ADAPTER A = (PSANTONI_WIFI_ADAPTER)Context;
     while (!A->StopThread) {
         if (A->Status.Stage >= 4) {
+            ULONGLONG Now = KeQueryInterruptTime();
+
             PollDxeRxRing(A, &A->RxHigh, WCN36XX_DXE_CTRL_RX_H, WCN36XX_INT_MASK_CHAN_RX_H,
                           WCN36XX_DXE_RX_HIGH_OFFSET + WCN36XX_DXE_CH_STATUS_OFF);
             PollDxeRxRing(A, &A->RxLow,  WCN36XX_DXE_CTRL_RX_L, WCN36XX_INT_MASK_CHAN_RX_L,
@@ -1846,14 +1870,28 @@ static VOID DxePollThread(PVOID Context)
 
             DrainWlanCtrlIndications(A);
 
+            // Periodically re-arm RX channels every 2 seconds (prevents silent RX stall after screen-off/idle)
+            if (Now - A->LastDxeKickTime >= 20000000ULL) {
+                A->LastDxeKickTime = Now;
+                Wr32(A->DxeBase, WCN36XX_DXE_ENCH_ADDR, WCN36XX_INT_MASK_CHAN_RX_H | WCN36XX_INT_MASK_CHAN_RX_L);
+            }
+
             if (A->Status.LinkState == SANTONI_LINK_CONNECTED) {
-                A->KeepAliveTicks++;
-                if (A->KeepAliveTicks >= 12000) { // ~12 seconds
-                    A->KeepAliveTicks = 0;
+                // Real-clock 8-second Null-Data keepalive (immune to Windows timer coalescing!)
+                if (Now - A->LastKeepAliveTime >= 80000000ULL) {
+                    A->LastKeepAliveTime = Now;
                     SendKeepAliveNullFrame(A);
                 }
+                // Dead-link watchdog: if no Beacon or Data from our AP for > 18 seconds, declare disconnected
+                // so 4X Wi-Fi.exe immediately performs a clean auto-reconnect instead of staying zombie!
+                if (!A->Scanning && A->LastApRxTime != 0 && (Now - A->LastApRxTime) >= 180000000ULL) {
+                    A->Status.LastError = 699;
+                    A->Status.LinkState = SANTONI_LINK_DISCONNECTED;
+                    A->DataEncrypted    = FALSE;
+                    IndicateNdisLinkState(A, FALSE);
+                }
             } else {
-                A->KeepAliveTicks = 0;
+                A->LastKeepAliveTime = Now;
             }
         }
         SleepMs((A->Status.LinkState >= SANTONI_LINK_AUTH || A->Scanning) ? 1 : 10);
@@ -1900,6 +1938,7 @@ static VOID WifiDisconnectInternal(PSANTONI_WIFI_ADAPTER A)
     A->WaitingAssoc     = FALSE;
 
     if (A->Status.Stage >= 4) {
+        WcnHalDeleteSta(A);
         WcnHalDeleteBss(A);
         UCHAR ZeroMac[6] = { 0 };
         WcnHalSetLinkSt(A, ZeroMac, WCN36XX_HAL_LINK_IDLE_STATE);
@@ -2150,7 +2189,10 @@ static NTSTATUS WifiConnect(PSANTONI_WIFI_ADAPTER A, const SANTONI_WIFI_CONNECT_
     }
 
     if (Req->Security == 0) {
-        A->Status.LinkState = SANTONI_LINK_CONNECTED;
+        ULONGLONG Now = KeQueryInterruptTime();
+        A->LastApRxTime      = Now;
+        A->LastKeepAliveTime = Now;
+        A->Status.LinkState  = SANTONI_LINK_CONNECTED;
         IndicateNdisLinkState(A, TRUE);
     } else {
         A->Status.LinkState = SANTONI_LINK_HANDSHAKE;
@@ -2217,6 +2259,11 @@ static NTSTATUS WifiSetKeys(PSANTONI_WIFI_ADAPTER A, const SANTONI_WIFI_KEYS *Ke
         WcnHalSetBssKey(A, Keys->GtkKeyId, Keys->GroupCipher, Keys->Gtk, GtkLen);
     }
 
+    {
+        ULONGLONG Now = KeQueryInterruptTime();
+        A->LastApRxTime      = Now;
+        A->LastKeepAliveTime = Now;
+    }
     A->DataEncrypted    = TRUE;
     A->Status.LinkState = SANTONI_LINK_CONNECTED;
     IndicateNdisLinkState(A, TRUE);
@@ -2319,6 +2366,7 @@ static NDIS_STATUS MiniportInitializeEx(
     A->MiniportHandle = MiniportAdapterHandle;
     A->BssIndex       = WCN36XX_HAL_BSS_INVALID_IDX;
     A->BssStaIndex    = WCN36XX_HAL_STA_INVALID_IDX;
+    A->StaIndex       = WCN36XX_HAL_STA_INVALID_IDX;
     A->SelfMac[0] = 0x64; A->SelfMac[1] = 0xCC; A->SelfMac[2] = 0x2E;
     A->SelfMac[3] = 0x89; A->SelfMac[4] = 0x40; A->SelfMac[5] = 0x02;
     RtlCopyMemory(A->Status.SelfMac, A->SelfMac, 6);
@@ -2702,7 +2750,9 @@ static NDIS_STATUS MiniportOidRequest(NDIS_HANDLE Ctx, PNDIS_OID_REQUEST Req)
         if (Oid == OID_GEN_CURRENT_PACKET_FILTER && BufL >= sizeof(ULONG)) {
             A->PacketFilter = *(PULONG)Buf;
             Req->DATA.SET_INFORMATION.BytesRead = sizeof(ULONG);
-        } else if (Oid == OID_GEN_CURRENT_LOOKAHEAD || Oid == OID_802_3_MULTICAST_LIST) {
+        } else if (Oid == OID_GEN_CURRENT_LOOKAHEAD || Oid == OID_802_3_MULTICAST_LIST ||
+                   Oid == OID_PNP_SET_POWER) {
+            // Keep WCN3620 radio active on screen-off / idle power transitions
             Req->DATA.SET_INFORMATION.BytesRead = BufL;
         } else {
             St = NDIS_STATUS_NOT_SUPPORTED;
