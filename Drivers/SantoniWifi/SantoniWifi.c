@@ -5,7 +5,7 @@
 //
 
 #define NDIS_MINIPORT_DRIVER 1
-#define NDIS620_MINIPORT     1
+#define NDIS630_MINIPORT     1
 
 #include <ndis.h>
 #include "SantoniWifi.h"
@@ -2352,7 +2352,7 @@ static NDIS_STATUS MiniportOidRequest(NDIS_HANDLE Ctx, PNDIS_OID_REQUEST Req)
             case OID_GEN_VENDOR_ID:          Val32 = 0x00005143UL; break;
             case OID_GEN_VENDOR_DESCRIPTION: Src = VendorDesc; Len = sizeof(VendorDesc); break;
             case OID_GEN_VENDOR_DRIVER_VERSION: Val32 = 0x00020000UL; break;
-            case OID_GEN_DRIVER_VERSION:     Val32 = 0x0614UL; Len = sizeof(USHORT); break;
+            case OID_GEN_DRIVER_VERSION:     Val32 = 0x061EUL; Len = sizeof(USHORT); break;
             case OID_GEN_CURRENT_PACKET_FILTER: Val32 = A->PacketFilter; break;
             case OID_GEN_MAC_OPTIONS:        Val32 = NDIS_MAC_OPTION_COPY_LOOKAHEAD_DATA | NDIS_MAC_OPTION_TRANSFERS_NOT_PEND | NDIS_MAC_OPTION_NO_LOOPBACK; break;
             case OID_GEN_MEDIA_CONNECT_STATUS:
@@ -2442,7 +2442,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Drv, PUNICODE_STRING RegPath)
     Chars.Header.Revision = NDIS_MINIPORT_DRIVER_CHARACTERISTICS_REVISION_2;
     Chars.Header.Size     = NDIS_SIZEOF_MINIPORT_DRIVER_CHARACTERISTICS_REVISION_2;
     Chars.MajorNdisVersion    = 6;
-    Chars.MinorNdisVersion    = 20;
+    Chars.MinorNdisVersion    = 30;
     Chars.MajorDriverVersion  = 2;
     Chars.MinorDriverVersion  = 0;
     Chars.InitializeHandlerEx = MiniportInitializeEx;
