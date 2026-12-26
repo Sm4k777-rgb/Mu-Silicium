@@ -74,7 +74,9 @@
 #define WCN36XX_HAL_DOWNLOAD_NV_REQ     55U
 #define WCN36XX_HAL_ADD_STA_SELF_REQ    125U
 #define WCN36XX_HAL_DEL_STA_SELF_REQ    127U
+#define WCN36XX_HAL_OTA_TX_COMPL_IND    130U
 #define WCN36XX_HAL_FEATURE_CAPS_EXCHANGE_REQ 175U
+#define WCN36XX_HAL_UPDATE_CHANNEL_LIST_REQ   208U
 
 #define HAL_SYS_MODE_SCAN               2UL
 #define WCN36XX_HAL_LINK_IDLE_STATE     0UL
@@ -285,6 +287,21 @@ typedef struct _HAL_FEAT_CAPS_MSG {
     HAL_MSG_HDR Hdr;
     ULONG FeatCaps[4];
 } HAL_FEAT_CAPS_MSG;
+
+typedef struct _HAL_CHANNEL_PARAM {
+    ULONG Mhz;
+    ULONG BandCenterFreq1;
+    ULONG BandCenterFreq2;
+    ULONG ChannelInfo;
+    ULONG RegInfo1;
+    ULONG RegInfo2;
+} HAL_CHANNEL_PARAM;
+
+typedef struct _HAL_UPDATE_CHANNEL_LIST_REQ {
+    HAL_MSG_HDR       Hdr;
+    UCHAR             NumChannel;
+    HAL_CHANNEL_PARAM Channels[80];
+} HAL_UPDATE_CHANNEL_LIST_REQ;
 
 typedef struct _HAL_INIT_SCAN_REQ {
     HAL_MSG_HDR Hdr;
@@ -1026,7 +1043,32 @@ static BOOLEAN WcnHalFeatureCapsExchange(PSANTONI_WIFI_ADAPTER A)
     Req->Hdr.Len     = sizeof(*Req);
     Req->FeatCaps[0] = (1UL << 1); // STA_POWERSAVE
     ULONG RspLen = 0;
-    return HalSendAndWait(A, sizeof(*Req), &RspLen);
+    BOOLEAN Ok = HalSendAndWait(A, sizeof(*Req), &RspLen);
+    if (Ok) A->Status.DbgHalMask |= (1UL << 0);
+    return Ok;
+}
+
+static BOOLEAN WcnHalUpdateChannelList(PSANTONI_WIFI_ADAPTER A)
+{
+    HAL_UPDATE_CHANNEL_LIST_REQ *Req = (HAL_UPDATE_CHANNEL_LIST_REQ *)A->HalBuf;
+    RtlZeroMemory(Req, sizeof(*Req));
+    Req->Hdr.MsgType = WCN36XX_HAL_UPDATE_CHANNEL_LIST_REQ;
+    Req->Hdr.Len     = sizeof(*Req);
+    Req->NumChannel  = 13;
+    for (ULONG i = 0; i < 13; i++) {
+        ULONG Mhz = 2412UL + i * 5UL;
+        Req->Channels[i].Mhz             = Mhz;
+        Req->Channels[i].BandCenterFreq1 = Mhz;
+        Req->Channels[i].BandCenterFreq2 = 0;
+        Req->Channels[i].ChannelInfo     = 1UL; // PHY_11BG, ACTIVE (no PASSIVE bit!)
+        Req->Channels[i].RegInfo1        = (6UL) | (20UL << 8) | (20UL << 16); // min=6, max=20, reg=20 dBm
+        Req->Channels[i].RegInfo2        = 6UL; // ant_gain=6
+    }
+    ULONG RspLen = 0;
+    BOOLEAN Ok = (HalSendAndWait(A, sizeof(*Req), &RspLen) && RspLen >= sizeof(HAL_MSG_HDR) + 4 &&
+                  *(ULONG *)(A->HalBuf + sizeof(HAL_MSG_HDR)) == 0);
+    if (Ok) A->Status.DbgHalMask |= (1UL << 1);
+    return Ok;
 }
 
 static BOOLEAN WcnHalAddStaSelf(PSANTONI_WIFI_ADAPTER A)
@@ -1045,6 +1087,7 @@ static BOOLEAN WcnHalAddStaSelf(PSANTONI_WIFI_ADAPTER A)
     A->SelfDpuSign    = Rsp->DpuSignature;
     A->Status.SelfStaIndex   = A->SelfStaIndex;
     A->Status.SelfDpuDescIdx = A->SelfDpuDescIdx;
+    A->Status.DbgHalMask    |= (1UL << 2);
     return TRUE;
 }
 
@@ -1362,7 +1405,8 @@ static BOOLEAN WcnDxeTx80211(
     ULONG                 FrameLen,
     BOOLEAN               IsData,
     BOOLEAN               Encrypt,
-    BOOLEAN               IsBcast
+    BOOLEAN               IsBcast,
+    BOOLEAN               ReqTxComp
 )
 {
     if (A->Status.Stage < 4 || FrameLen < 24 || FrameLen > TX_BUF_STRIDE) return FALSE;
@@ -1375,14 +1419,15 @@ static BOOLEAN WcnDxeTx80211(
     UCHAR DpuIdx = IsData ? A->BssDpuDescIdx : A->SelfDpuDescIdx;
     UCHAR DpuSig = IsData ? A->BssUcastSign : A->SelfDpuSign;
     ULONG DpuNe  = Encrypt ? 0UL : 1UL;
+    ULONG TxComp = ReqTxComp ? 1UL : 0UL;
     ULONG Ub     = IsBcast ? 1UL : 0UL;
     ULONG AckPol = IsBcast ? 1UL : 0UL;
     ULONG Qid    = IsData ? 0UL : (IsBcast ? WCN36XX_TX_B_WQ_ID : WCN36XX_TX_U_WQ_ID);
     ULONG BdRate = IsData ? WCN36XX_BD_RATE_DATA : WCN36XX_BD_RATE_MGMT;
     ULONG Tid    = IsData ? 0UL : 7UL;
 
-    // Word 0: dpu_ne[3], ub[7], dpu_sign[23:21], dpu_rf[31:24]
-    Bd[0] = (DpuNe << 3) | (Ub << 7) | (((ULONG)DpuSig & 7UL) << 21) | (WCN36XX_BMU_WQ_TX << 24);
+    // Word 0: dpu_ne[3], tx_comp[5], ub[7], dpu_sign[23:21], dpu_rf[31:24]
+    Bd[0] = (DpuNe << 3) | (TxComp << 5) | (Ub << 7) | (((ULONG)DpuSig & 7UL) << 21) | (WCN36XX_BMU_WQ_TX << 24);
     // Word 3 (pdu + 0x08): mpdu_data_off[15:7] = 40+24=64, mpdu_header_off[23:16] = 40, mpdu_header_len[31:24] = 24
     Bd[3] = ((40UL + 24UL) << 7) | (40UL << 16) | (24UL << 24);
     // Word 4 (pdu + 0x0C): tid[11:8], bd_ssn[13:12]=1, mpdu_len[31:16]=FrameLen
@@ -1539,6 +1584,9 @@ static VOID HandleRx80211Frame(PSANTONI_WIFI_ADAPTER A, const UCHAR *Buf, ULONG 
 
     if (Type == 0) { // Management
         A->Status.DbgRxMgmtCnt++;
+        if (Subtype != 8 && Subtype != 5 && A->WaitingAuth) {
+            A->Status.DbgLastMgmtSub = Subtype;
+        }
         if (Subtype == 8 || Subtype == 5) { // Beacon or ProbeResp
             A->Status.RxBeaconsTotal++;
             if (A->Scanning && A->ScanTarget) {
@@ -1814,19 +1862,24 @@ static NTSTATUS WifiConnect(PSANTONI_WIFI_ADAPTER A, const SANTONI_WIFI_CONNECT_
     A->Status.LastError   = 0;
 
     // 1. Pre-association HAL setup
-    WcnHalSwitchChannel(A, Req->Channel, Req->Bssid);
-    WcnHalSetLinkSt(A, Req->Bssid, WCN36XX_HAL_LINK_PREASSOC_STATE);
-    WcnHalJoin(A, Req->Bssid, Req->Channel);
+    A->Status.DbgHalMask &= 0x07UL;
+    A->Status.DbgOtaInd = 0;
+    A->Status.DbgLastMgmtSub = 0;
+    if (WcnHalSwitchChannel(A, Req->Channel, Req->Bssid)) A->Status.DbgHalMask |= (1UL << 3);
+    if (WcnHalSetLinkSt(A, Req->Bssid, WCN36XX_HAL_LINK_PREASSOC_STATE)) A->Status.DbgHalMask |= (1UL << 4);
+    if (WcnHalJoin(A, Req->Bssid, Req->Channel)) A->Status.DbgHalMask |= (1UL << 5);
     if (!WcnHalConfigBss(A, Req->Bssid, (const UCHAR *)A->Status.CurSsid, A->Status.CurSsidLen, Req->Channel, 0, FALSE)) {
         A->Status.LastError = 401;
         WifiDisconnectInternal(A);
         ExReleaseFastMutex(&A->OpMutex);
         return STATUS_UNSUCCESSFUL;
     }
+    A->Status.DbgHalMask |= (1UL << 6);
 
     // 2. 802.11 Open Authentication (auto-tries WQ_TX=0x17 [Pronto v2] then 0x6 [Pronto v3])
     A->Status.LinkState = SANTONI_LINK_AUTH;
     BOOLEAN AuthOk = FALSE;
+    ULONG RxBeforeAuth = A->Status.RxPacketsTotal;
     for (ULONG attempt = 0; attempt < 4 && !AuthOk; attempt++) {
         ULONG TryWq = (attempt < 2) ? WCN36XX_DXE_WQ_TX_PRONTO_V2 : WCN36XX_DXE_WQ_TX_PRONTO_V3;
         if (A->TxWq != TryWq) {
@@ -1853,17 +1906,30 @@ static NTSTATUS WifiConnect(PSANTONI_WIFI_ADAPTER A, const SANTONI_WIFI_CONNECT_
         A->AuthStatus  = 0xFFFF;
         A->WaitingAuth = TRUE;
         ULONG PrevHead = A->TxHigh.Head;
-        WcnDxeTx80211(A, Auth, sizeof(Auth), FALSE, FALSE, FALSE);
+        WcnDxeTx80211(A, Auth, sizeof(Auth), FALSE, FALSE, FALSE, TRUE);
 
-        LARGE_INTEGER To; To.QuadPart = -450LL * 10000LL; // 450 ms
-        if (KeWaitForSingleObject(&A->AuthEvent, Executive, KernelMode, FALSE, &To) == STATUS_SUCCESS &&
-            A->AuthStatus == 0) {
-            AuthOk = TRUE;
+        // Wait up to 450 ms, also polling WLAN_CTRL for OTA_TX_COMPL_IND (130)
+        for (ULONG w = 0; w < 45; w++) {
+            LARGE_INTEGER To; To.QuadPart = -10LL * 10000LL; // 10 ms
+            if (KeWaitForSingleObject(&A->AuthEvent, Executive, KernelMode, FALSE, &To) == STATUS_SUCCESS) {
+                if (A->AuthStatus == 0) AuthOk = TRUE;
+                break;
+            }
+            ULONG IndLen = 0;
+            UCHAR IndBuf[64];
+            if (SmdReadPacket(A, &A->WlanCtrl, IndBuf, sizeof(IndBuf), &IndLen) && IndLen >= sizeof(HAL_MSG_HDR) + 4) {
+                USHORT MsgT = ((HAL_MSG_HDR *)IndBuf)->MsgType;
+                if (MsgT == WCN36XX_HAL_OTA_TX_COMPL_IND) {
+                    ULONG OtaSt = *(ULONG *)(IndBuf + sizeof(HAL_MSG_HDR));
+                    A->Status.DbgOtaInd = (OtaSt == 0) ? 1UL : ((OtaSt == 1) ? 2UL : (0x100UL | OtaSt));
+                }
+            }
         }
         A->Status.DbgTxHCtrl = READ_REGISTER_ULONG((volatile ULONG *)&A->TxHigh.Descs[PrevHead].Ctrl);
         A->Status.DbgTxHStat = Rd32(A->DxeBase, WCN36XX_DXE_TX_HIGH_OFFSET + WCN36XX_DXE_CH_STATUS_OFF);
         A->WaitingAuth = FALSE;
     }
+    A->Status.DbgAuthRxDelta = A->Status.RxPacketsTotal - RxBeforeAuth;
     if (!AuthOk) {
         A->Status.LastError = 402; // Auth timeout / rejected
         WifiDisconnectInternal(A);
@@ -1916,7 +1982,7 @@ static NTSTATUS WifiConnect(PSANTONI_WIFI_ADAPTER A, const SANTONI_WIFI_CONNECT_
         A->AssocStatus  = 0xFFFF;
         A->AssocAid     = 0;
         A->WaitingAssoc = TRUE;
-        WcnDxeTx80211(A, Assoc, p, FALSE, FALSE, FALSE);
+        WcnDxeTx80211(A, Assoc, p, FALSE, FALSE, FALSE, FALSE);
 
         LARGE_INTEGER To; To.QuadPart = -500LL * 10000LL; // 500 ms
         if (KeWaitForSingleObject(&A->AssocEvent, Executive, KernelMode, FALSE, &To) == STATUS_SUCCESS &&
@@ -1972,7 +2038,7 @@ static NTSTATUS WifiSendEapol(PSANTONI_WIFI_ADAPTER A, const SANTONI_WIFI_EAPOL_
     Dot11[30] = 0x88; Dot11[31] = 0x8E;
     RtlCopyMemory(Dot11 + 32, Frm->Data, Frm->Length);
 
-    if (!WcnDxeTx80211(A, Dot11, 32 + Frm->Length, TRUE, FALSE, FALSE)) {
+    if (!WcnDxeTx80211(A, Dot11, 32 + Frm->Length, TRUE, FALSE, FALSE, FALSE)) {
         return STATUS_DEVICE_BUSY;
     }
     A->Status.EapolTxCount++;
@@ -2201,6 +2267,7 @@ static NDIS_STATUS MiniportInitializeEx(
                 if (WcnHalStart(A)) {
                     A->Status.Stage = 3;
                     WcnHalFeatureCapsExchange(A);
+                    WcnHalUpdateChannelList(A);
                     if (WcnDxeInit(A)) {
                         WcnHalAddStaSelf(A);
                         A->Status.Stage = 4;
@@ -2351,7 +2418,7 @@ static VOID MiniportSendNetBufferLists(NDIS_HANDLE Ctx, PNET_BUFFER_LIST NblList
                 if (PayLen > 0) RtlCopyMemory(Dot11 + 32, EthPtr + 14, PayLen);
 
                 // In STA mode (ToDS=1), Addr1 is always the AP's unicast BSSID
-                if (WcnDxeTx80211(A, Dot11, 32 + PayLen, TRUE, A->DataEncrypted, FALSE)) {
+                if (WcnDxeTx80211(A, Dot11, 32 + PayLen, TRUE, A->DataEncrypted, FALSE, FALSE)) {
                     A->Status.TxDataFrames++;
                 }
             }

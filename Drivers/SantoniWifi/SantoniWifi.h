@@ -61,6 +61,10 @@ typedef struct _SANTONI_WIFI_STATUS {
     ULONG DbgTxHCtrl;
     ULONG DbgTxHStat;
     ULONG DbgRxMgmtCnt;
+    ULONG DbgHalMask;       // b0=Feat b1=UpdCh b2=AddSelf b3=SwCh b4=LinkSt b5=Join b6=CfgBss
+    ULONG DbgOtaInd;        // 0=none, 1=TX_NO_ACK, 2=TX_ACKED, else 0x100|status
+    ULONG DbgAuthRxDelta;   // RX packets during auth wait
+    ULONG DbgLastMgmtSub;   // Last non-beacon mgmt subtype seen during auth
 } SANTONI_WIFI_STATUS;
 
 typedef struct _SANTONI_WIFI_AP {

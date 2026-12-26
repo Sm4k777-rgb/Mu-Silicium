@@ -491,10 +491,10 @@ static void DoConnect(void)
     if (!DeviceIoControl(h, IOCTL_SANTONI_WIFI_CONNECT, &req, sizeof(req), NULL, 0, &ret, NULL)) {
         SANTONI_WIFI_STATUS st; ZeroMemory(&st, sizeof(st));
         DeviceIoControl(h, IOCTL_SANTONI_WIFI_STATUS, NULL, 0, &st, sizeof(st), &ret, NULL);
-        WCHAR msg[200];
-        swprintf(msg, 200, L"Connection failed (Err=%lu Wq=0x%lX Self=%u/%u Bss=%u TxC=0x%lX TxS=0x%lX)",
-                 st.LastError, st.DbgTxWq, (unsigned)st.SelfStaIndex, (unsigned)st.SelfDpuDescIdx,
-                 (unsigned)st.BssIndex, st.DbgTxHCtrl, st.DbgTxHStat);
+        WCHAR msg[220];
+        swprintf(msg, 220, L"Err=%lu Hal=0x%lX Ota=%lu RxD=%lu Sub=%lu Wq=0x%lX Self=%u/%u",
+                 st.LastError, st.DbgHalMask, st.DbgOtaInd, st.DbgAuthRxDelta, st.DbgLastMgmtSub,
+                 st.DbgTxWq, (unsigned)st.SelfStaIndex, (unsigned)st.SelfDpuDescIdx);
         SetLog(msg);
         CloseHandle(h);
         RefreshStatus();
