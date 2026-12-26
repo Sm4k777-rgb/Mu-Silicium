@@ -16,6 +16,7 @@
 #if defined(_ARM64_) || defined(_M_ARM64)
 #include <arm64_neon.h>
 #define SANTONI_USE_NEON 1
+int _fltused = 0;
 #else
 #define SANTONI_USE_NEON 0
 #endif
