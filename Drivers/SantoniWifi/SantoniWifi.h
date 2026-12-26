@@ -55,6 +55,12 @@ typedef struct _SANTONI_WIFI_STATUS {
     USHORT AssocId;
     UCHAR BssIndex;
     UCHAR BssStaIndex;
+    UCHAR SelfStaIndex;
+    UCHAR SelfDpuDescIdx;
+    ULONG DbgTxWq;
+    ULONG DbgTxHCtrl;
+    ULONG DbgTxHStat;
+    ULONG DbgRxMgmtCnt;
 } SANTONI_WIFI_STATUS;
 
 typedef struct _SANTONI_WIFI_AP {
