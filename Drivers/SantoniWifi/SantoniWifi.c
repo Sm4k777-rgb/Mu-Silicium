@@ -3560,8 +3560,6 @@ static NDIS_STATUS MiniportOidRequest(NDIS_HANDLE Ctx, PNDIS_OID_REQUEST Req)
                 Ail->dot11AssocInfo[0].dot11AssociationState = dot11_assoc_state_auth_assoc;
                 Ail->dot11AssocInfo[0].usAssociationID       = A->AssocId;
                 Ail->dot11AssocInfo[0].usListenInterval      = 10;
-                Ail->dot11AssocInfo[0].ucPowerCapabilityMax  = 20;
-                Ail->dot11AssocInfo[0].ucPowerCapabilityMin  = 6;
             }
             Out = Need; break;
         }
@@ -3642,9 +3640,9 @@ static NDIS_STATUS MiniportOidRequest(NDIS_HANDLE Ctx, PNDIS_OID_REQUEST Req)
             }
             break;
         case OID_DOT11_DESIRED_BSSID_LIST:
-            if (BufL >= FIELD_OFFSET(DOT11_BSSID_LIST, BSSIDs)) {
+            if (BufL >= (ULONG)FIELD_OFFSET(DOT11_BSSID_LIST, BSSIDs)) {
                 PDOT11_BSSID_LIST Bl = (PDOT11_BSSID_LIST)Buf;
-                ULONG MaxFit = (BufL - FIELD_OFFSET(DOT11_BSSID_LIST, BSSIDs)) / sizeof(DOT11_MAC_ADDRESS);
+                ULONG MaxFit = (BufL - (ULONG)FIELD_OFFSET(DOT11_BSSID_LIST, BSSIDs)) / sizeof(DOT11_MAC_ADDRESS);
                 ULONG Cnt = Bl->uNumOfEntries;
                 if (Cnt > MaxFit) Cnt = MaxFit;
                 if (Cnt > 8) Cnt = 8;
@@ -3653,9 +3651,9 @@ static NDIS_STATUS MiniportOidRequest(NDIS_HANDLE Ctx, PNDIS_OID_REQUEST Req)
             }
             break;
         case OID_DOT11_EXCLUDED_MAC_ADDRESS_LIST:
-            if (BufL >= FIELD_OFFSET(DOT11_MAC_ADDRESS_LIST, MacAddrs)) {
+            if (BufL >= (ULONG)FIELD_OFFSET(DOT11_MAC_ADDRESS_LIST, MacAddrs)) {
                 PDOT11_MAC_ADDRESS_LIST Ml = (PDOT11_MAC_ADDRESS_LIST)Buf;
-                ULONG MaxFit = (BufL - FIELD_OFFSET(DOT11_MAC_ADDRESS_LIST, MacAddrs)) / sizeof(DOT11_MAC_ADDRESS);
+                ULONG MaxFit = (BufL - (ULONG)FIELD_OFFSET(DOT11_MAC_ADDRESS_LIST, MacAddrs)) / sizeof(DOT11_MAC_ADDRESS);
                 ULONG Cnt = Ml->uNumOfEntries;
                 if (Cnt > MaxFit) Cnt = MaxFit;
                 if (Cnt > 4) Cnt = 4;
@@ -3676,9 +3674,9 @@ static NDIS_STATUS MiniportOidRequest(NDIS_HANDLE Ctx, PNDIS_OID_REQUEST Req)
             }
             break;
         case OID_DOT11_ENABLED_MULTICAST_CIPHER_ALGORITHM:
-            if (BufL >= FIELD_OFFSET(DOT11_CIPHER_ALGORITHM_LIST, AlgorithmIds)) {
+            if (BufL >= (ULONG)FIELD_OFFSET(DOT11_CIPHER_ALGORITHM_LIST, AlgorithmIds)) {
                 PDOT11_CIPHER_ALGORITHM_LIST Cl = (PDOT11_CIPHER_ALGORITHM_LIST)Buf;
-                ULONG MaxFit = (BufL - FIELD_OFFSET(DOT11_CIPHER_ALGORITHM_LIST, AlgorithmIds)) / sizeof(DOT11_CIPHER_ALGORITHM);
+                ULONG MaxFit = (BufL - (ULONG)FIELD_OFFSET(DOT11_CIPHER_ALGORITHM_LIST, AlgorithmIds)) / sizeof(DOT11_CIPHER_ALGORITHM);
                 ULONG Cnt = Cl->uNumOfEntries;
                 if (Cnt > MaxFit) Cnt = MaxFit;
                 if (Cnt > 8) Cnt = 8;
