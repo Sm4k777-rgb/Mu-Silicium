@@ -1,6 +1,6 @@
 ;
 ; SantoniWifi.inf
-; Qualcomm WCN3620 Wi-Fi NDIS 6.20 Network Adapter Driver (v2.0.0)
+; Qualcomm WCN3620 Native 802.11 Wi-Fi NDIS 6.30 Driver (v3.0.0)
 ; for Xiaomi Redmi 4X (santoni / MSM8940) - Windows 11 ARM64
 ;
 
@@ -10,7 +10,7 @@ Class       = Net
 ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = SantoniWifi.cat
-DriverVer   = 12/26/2026,2.2.1.0
+DriverVer   = 12/28/2026,3.0.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -30,17 +30,22 @@ SantoniWifi.sys = 1,,
 %DeviceDesc% = SantoniWifi_Device, ACPI\SANT3621
 
 [SantoniWifi_Device.NTARM64]
-Characteristics    = 0x84 ; NCF_PHYSICAL | NCF_HAS_UI
-*IfType            = 6    ; IF_TYPE_ETHERNET_CSMACD
-*MediaType         = 0    ; NdisMedium802_3
-*PhysicalMediaType = 14   ; NdisPhysicalMedium802_3
-AddReg             = SantoniWifi_Reg
-CopyFiles          = SantoniWifi_CopyFiles
+Characteristics     = 0x84 ; NCF_PHYSICAL | NCF_HAS_UI
+*IfType             = 71   ; IF_TYPE_IEEE80211
+*MediaType          = 16   ; NdisMediumNative802_11
+*PhysicalMediaType  = 9    ; NdisPhysicalMediumNative802_11
+*IfConnectorPresent = 1
+*ConnectionType     = 1
+*DirectionType      = 0
+*AccessType         = 2
+*HardwareLoopback   = 0
+AddReg              = SantoniWifi_Reg
+CopyFiles           = SantoniWifi_CopyFiles
 
 [SantoniWifi_Reg]
 HKR, Ndi,            Service,    0, "SantoniWifi"
 HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
-HKR, Ndi\Interfaces, LowerRange, 0, "ethernet"
+HKR, Ndi\Interfaces, LowerRange, 0, "wlan,ethernet"
 
 [SantoniWifi_Device.NTARM64.Services]
 AddService = SantoniWifi, 0x00000002, SantoniWifi_Service_Inst
@@ -58,6 +63,6 @@ LoadOrderGroup = NDIS
 
 [Strings]
 ManufacturerName = "Santoni WoA Project"
-DiskName         = "Santoni WCN3620 Wi-Fi Driver Disk"
+DiskName         = "Santoni WCN3620 Native Wi-Fi Driver Disk"
 DeviceDesc       = "Qualcomm WCN3620 Wi-Fi Adapter (Santoni)"
-ServiceDesc      = "Santoni WCN3620 Wi-Fi NDIS 6.20 Driver"
+ServiceDesc      = "Santoni WCN3620 Native 802.11 Wi-Fi Driver"
