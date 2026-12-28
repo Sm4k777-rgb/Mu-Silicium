@@ -118,6 +118,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
         {
             Name (_HID, "PNP0D20")
             Name (_UID, 0)
+            Name (_HRV, 1) // IntegratedTTSpeedInPortSc (enables Low/Full-Speed mice, keyboards, USB mics!)
             Name (_CCA, 0)
 
             OperationRegion (UCSR, SystemMemory, 0x078DB000, 0x400)
