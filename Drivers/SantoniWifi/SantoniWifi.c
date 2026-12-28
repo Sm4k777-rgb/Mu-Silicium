@@ -11,7 +11,7 @@
 #include <windot11.h>
 
 #define SANTONI_WIFI_TAG            'fWnS'
-#define SANTONI_WIFI_VERSION        0x00030000UL
+#define SANTONI_WIFI_VERSION        0x00030001UL
 #define SANTONI_MTU                 1500UL
 #define SANTONI_LINK_SPEED          54000000ULL // 54 Mbps (802.11g)
 
@@ -664,6 +664,9 @@ typedef struct _SANTONI_WIFI_ADAPTER {
     BOOLEAN                StopThread;
     PETHREAD               PollThreadObj;
     ULONGLONG              LastTxActivityTime;
+    ULONGLONG              LastActiveTime;
+    ULONGLONG              LastMissedBeaconTime;
+    ULONG                  MissedBeaconStreak;
 } SANTONI_WIFI_ADAPTER, *PSANTONI_WIFI_ADAPTER;
 
 static NDIS_HANDLE gMiniportDriverHandle = NULL;
@@ -1974,7 +1977,7 @@ static VOID HandleRx80211Frame(PSANTONI_WIFI_ADAPTER A, const UCHAR *Buf, ULONG 
     }
 }
 
-static VOID PollDxeRxRing(PSANTONI_WIFI_ADAPTER A, DXE_RING *Ring, ULONG RearmCtrl, ULONG ChMask, ULONG StatusReg)
+static BOOLEAN PollDxeRxRing(PSANTONI_WIFI_ADAPTER A, DXE_RING *Ring, ULONG RearmCtrl, ULONG ChMask, ULONG StatusReg)
 {
     ULONG IntReason = Rd32(A->DxeBase, StatusReg);
     if (IntReason & (WCN36XX_CH_STAT_INT_DONE_MASK | WCN36XX_CH_STAT_INT_ED_MASK | WCN36XX_CH_STAT_INT_ERR_MASK)) {
@@ -2016,7 +2019,10 @@ static VOID PollDxeRxRing(PSANTONI_WIFI_ADAPTER A, DXE_RING *Ring, ULONG RearmCt
     if (Reaped > 0 || (IntReason & (WCN36XX_CH_STAT_INT_DONE_MASK | WCN36XX_CH_STAT_INT_ED_MASK | WCN36XX_CH_STAT_INT_ERR_MASK))) {
         Wr32(A->DxeBase, WCN36XX_DXE_ENCH_ADDR, ChMask);
     }
+    return (Reaped > 0);
 }
+
+static VOID SendKeepAliveNullFrame(PSANTONI_WIFI_ADAPTER A);
 
 static VOID DrainWlanCtrlIndications(PSANTONI_WIFI_ADAPTER A)
 {
@@ -2027,14 +2033,34 @@ static VOID DrainWlanCtrlIndications(PSANTONI_WIFI_ADAPTER A)
         if (!SmdReadPacket(A, &A->WlanCtrl, IndBuf, sizeof(IndBuf), &IndLen)) break;
         if (IndLen >= sizeof(HAL_MSG_HDR)) {
             USHORT MsgType = ((HAL_MSG_HDR *)IndBuf)->MsgType;
-            if ((MsgType == WCN36XX_HAL_DEL_STA_CTX_IND || MsgType == WCN36XX_HAL_MISSED_BEACON_IND) &&
-                A->Connected) {
+            if (MsgType == WCN36XX_HAL_DEL_STA_CTX_IND && A->Connected) {
                 UCHAR OldBssid[6];
                 RtlCopyMemory(OldBssid, A->CurBssid, 6);
                 A->Connected     = FALSE;
                 A->DataEncrypted = FALSE;
                 A->PtkInstalled  = FALSE;
                 IndicateDisassociation(A, OldBssid, DOT11_DISASSOC_REASON_PEER_UNREACHABLE);
+            } else if (MsgType == WCN36XX_HAL_MISSED_BEACON_IND && A->Connected && !A->Scanning) {
+                // Single MISSED_BEACON_IND can happen during BT+Wi-Fi coex or right after background scan.
+                // Probe AP with a Null frame first; only disconnect if a 2nd warning fires within 15 s.
+                ULONGLONG Now = KeQueryInterruptTime();
+                if (A->LastMissedBeaconTime != 0 && (Now - A->LastMissedBeaconTime) < 150000000ULL) {
+                    A->MissedBeaconStreak++;
+                } else {
+                    A->MissedBeaconStreak = 1;
+                }
+                A->LastMissedBeaconTime = Now;
+                if (A->MissedBeaconStreak >= 2) {
+                    UCHAR OldBssid[6];
+                    RtlCopyMemory(OldBssid, A->CurBssid, 6);
+                    A->Connected          = FALSE;
+                    A->DataEncrypted      = FALSE;
+                    A->PtkInstalled       = FALSE;
+                    A->MissedBeaconStreak = 0;
+                    IndicateDisassociation(A, OldBssid, DOT11_DISASSOC_REASON_PEER_UNREACHABLE);
+                } else {
+                    SendKeepAliveNullFrame(A);
+                }
             }
         }
     }
@@ -2058,30 +2084,45 @@ static VOID SendKeepAliveNullFrame(PSANTONI_WIFI_ADAPTER A)
 static VOID DxePollThread(PVOID Context)
 {
     PSANTONI_WIFI_ADAPTER A = (PSANTONI_WIFI_ADAPTER)Context;
+    ULONGLONG LastIndCheck = 0;
     while (!A->StopThread) {
+        ULONG SleepInterval = 10;
         if (A->Stage >= 4) {
-            PollDxeRxRing(A, &A->RxHigh, WCN36XX_DXE_CTRL_RX_H, WCN36XX_INT_MASK_CHAN_RX_H,
-                          WCN36XX_DXE_RX_HIGH_OFFSET + WCN36XX_DXE_CH_STATUS_OFF);
-            PollDxeRxRing(A, &A->RxLow,  WCN36XX_DXE_CTRL_RX_L, WCN36XX_INT_MASK_CHAN_RX_L,
-                          WCN36XX_DXE_RX_LOW_OFFSET  + WCN36XX_DXE_CH_STATUS_OFF);
+            BOOLEAN GotH = PollDxeRxRing(A, &A->RxHigh, WCN36XX_DXE_CTRL_RX_H, WCN36XX_INT_MASK_CHAN_RX_H,
+                                         WCN36XX_DXE_RX_HIGH_OFFSET + WCN36XX_DXE_CH_STATUS_OFF);
+            BOOLEAN GotL = PollDxeRxRing(A, &A->RxLow,  WCN36XX_DXE_CTRL_RX_L, WCN36XX_INT_MASK_CHAN_RX_L,
+                                         WCN36XX_DXE_RX_LOW_OFFSET  + WCN36XX_DXE_CH_STATUS_OFF);
             ClearTxInt(A, WCN36XX_DXE_TX_HIGH_OFFSET + WCN36XX_DXE_CH_STATUS_OFF, WCN36XX_INT_MASK_CHAN_TX_H);
             ClearTxInt(A, WCN36XX_DXE_TX_LOW_OFFSET  + WCN36XX_DXE_CH_STATUS_OFF, WCN36XX_INT_MASK_CHAN_TX_L);
 
-            DrainWlanCtrlIndications(A);
+            ULONGLONG Now = KeQueryInterruptTime();
+            if (GotH || GotL) {
+                A->LastActiveTime = Now;
+            }
+
+            // Drain WLAN_CTRL indications every ~25 ms (keeps BT+Wi-Fi coex FIFO clear with minimal CPU load)
+            if ((Now - LastIndCheck) >= 250000ULL) {
+                LastIndCheck = Now;
+                DrainWlanCtrlIndications(A);
+            }
 
             if (A->Connected) {
-                ULONGLONG Now = KeQueryInterruptTime();
                 if (A->LastTxActivityTime == 0) {
                     A->LastTxActivityTime = Now;
                 } else if ((Now - A->LastTxActivityTime) >= 550000000ULL) {
                     A->LastTxActivityTime = Now;
                     SendKeepAliveNullFrame(A);
                 }
+                // Adaptive polling: 1 ms during active TX/RX burst, 6 ms when idle (saves CPU & heat!)
+                BOOLEAN Active = ((Now - A->LastActiveTime) < 2000000ULL) ||
+                                 ((Now - A->LastTxActivityTime) < 2000000ULL);
+                SleepInterval = (Active || A->Scanning) ? 1 : 6;
             } else {
                 A->LastTxActivityTime = 0;
+                SleepInterval = (A->Scanning || A->WaitingAuth || A->WaitingAssoc) ? 1 : 10;
             }
         }
-        SleepMs((A->Connected || A->Scanning || A->WaitingAuth || A->WaitingAssoc) ? 1 : 10);
+        SleepMs(SleepInterval);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -2096,10 +2137,11 @@ static VOID WifiDisconnectInternal(PSANTONI_WIFI_ADAPTER A, BOOLEAN Indicate, UL
     UCHAR OldBssid[6];
     RtlCopyMemory(OldBssid, A->CurBssid, 6);
 
-    A->Connected     = FALSE;
-    A->DataEncrypted = FALSE;
-    A->PtkInstalled  = FALSE;
-    A->GtkSaved      = FALSE;
+    A->Connected          = FALSE;
+    A->DataEncrypted      = FALSE;
+    A->PtkInstalled       = FALSE;
+    A->GtkSaved           = FALSE;
+    A->MissedBeaconStreak = 0;
     A->EncryptType   = WCN36XX_HAL_ED_NONE;
     A->WaitingAuth   = FALSE;
     A->WaitingAssoc  = FALSE;
