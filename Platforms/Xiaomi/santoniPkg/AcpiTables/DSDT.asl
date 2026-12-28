@@ -113,24 +113,30 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
             }
         }
 
-        // USB HS (0x078DB100 — Qualcomm ChipIdea CI13xxx EHCI Host + OTG)
+        // USB HS (0x078DB100 — Qualcomm ChipIdea CI13xxx EHCI Host + OTG + ULPI Femto PHY)
         Device (USB0)
         {
             Name (_HID, "PNP0D20")
             Name (_UID, 0)
             Name (_CCA, 0)
 
-            OperationRegion (UCSR, SystemMemory, 0x078DB000, 0x200)
+            OperationRegion (UCSR, SystemMemory, 0x078DB000, 0x400)
             Field (UCSR, DWordAcc, NoLock, Preserve)
             {
                 Offset (0x90),
                 AHBB, 32,   // USB_AHBBURST
                 Offset (0x98),
                 AHBM, 32,   // USB_AHBMODE
+                Offset (0xA0),
+                GCF2, 32,   // USB_GENCONFIG2
+                Offset (0x170),
+                ULPI, 32,   // USB_ULPI_VIEWPORT
                 Offset (0x184),
                 PTSC, 32,   // USB_PORTSC
                 Offset (0x1A8),
-                UMOD, 32    // USB_USBMODE
+                UMOD, 32,   // USB_USBMODE
+                Offset (0x380),
+                APFC, 32    // USB_HS_APF_CTRL
             }
 
             Name (_CRS, ResourceTemplate ()
@@ -141,7 +147,25 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
 
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
 
-            // Microsoft EHCI/ChipIdea Post-Reset _DSM: forces Host Mode + Stream Disable (0x13) after every HCRESET
+            // Configure ChipIdea CI13xxx + SNPS Femto ULPI PHY for EHCI Host Mode
+            Method (UINI, 0, Serialized)
+            {
+                Store (0x00000000, AHBB)
+                Store (0x00000008, AHBM)
+                Store (And (GCF2, 0xFFF7FFFF), GCF2)
+                Store (And (APFC, 0xFFFFFFFE), APFC)
+                Store (0x80000000, PTSC) // PORTSC_PTS_ULPI (required after HCRESET!)
+                Store (0x00000013, UMOD) // Host Mode (CM=3) + Stream Disable (SDIS=1)
+                Store (0x600B0006, ULPI) // ULPI OTG_CTRL_SET (0x0B): DP_PULLDOWN | DM_PULLDOWN
+                \_SB.OTGC ()
+            }
+
+            Method (_INI, 0, Serialized)
+            {
+                UINI ()
+            }
+
+            // Microsoft EHCI/ChipIdea Post-Reset _DSM: restores ULPI PHY + Host Mode after every HCRESET
             Method (_DSM, 4, Serialized)
             {
                 If (LEqual (Arg0, ToUUID ("ce2ee385-00e6-48cb-9f05-2edb927c4899")))
@@ -152,14 +176,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
                     }
                     If (LEqual (Arg2, 1))
                     {
-                        Store (0x00000000, AHBB)
-                        Store (0x00000008, AHBM)
-                        Store (0x00000013, UMOD)
-                        If (And (PTSC, 0x00800000))
-                        {
-                            Store (And (PTSC, 0xFF7FFFD5), PTSC)
-                        }
-                        \_SB.OTGC ()
+                        UINI ()
                         Return (0)
                     }
                 }
