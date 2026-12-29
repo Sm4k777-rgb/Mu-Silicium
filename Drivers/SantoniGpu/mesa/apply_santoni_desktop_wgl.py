@@ -204,5 +204,19 @@ fd_d3dkmt_wgl_present(struct pipe_screen *screen,
         u_math_c.write_text(u_math_text, encoding="utf-8")
         print(f"Patched {u_math_c} (AArch64 clang-cl mrs/msr fpcr)")
 
+    # 8. src/util/half_float.h: preload <arm_neon.h> before mesa::float16_t is declared
+    #    so later STL headers (<vector> -> <intrin.h> -> <arm_neon.h>) don't clash with
+    #    mesa::float16_t on ARM64 clang-cl + MSVC 14.52.
+    half_h = mesa / "src/util/half_float.h"
+    replace_exact(
+        half_h,
+        "#if DETECT_ARCH_X86_64\n#include <xmmintrin.h>\n#endif",
+        "#if DETECT_ARCH_X86_64\n#include <xmmintrin.h>\n#endif\n"
+        "#if defined(__cplusplus) && defined(__clang__) && (defined(__aarch64__) || defined(_M_ARM64))\n"
+        "#include <arm_neon.h>\n"
+        "#endif",
+        "half_float.h preload arm_neon.h",
+    )
+
 if __name__ == "__main__":
     main()
