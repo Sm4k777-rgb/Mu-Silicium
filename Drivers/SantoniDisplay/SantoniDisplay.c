@@ -1800,14 +1800,7 @@ static NTSTATUS APIENTRY SantoniQueryChildStatus(
         case StatusRotation:
             ChildStatus->Rotation.Angle = 0;
             return STATUS_SUCCESS;
-        case DXGKQAITYPE_NUMPOWERCOMPONENTS:
-        {
-            if (pArg->OutputDataSize < sizeof(UINT)) return STATUS_BUFFER_TOO_SMALL;
-            *(UINT *)pArg->pOutputData = 0;
-            return STATUS_SUCCESS;
-        }
         default:
-            SantoniDiagWriteDword(L"DiagQaiUnsup", (ULONG)pArg->Type);
             return STATUS_NOT_SUPPORTED;
     }
 }
@@ -2174,14 +2167,7 @@ static NTSTATUS APIENTRY SantoniGetStandardAllocationDriverData(
             h   = pArg->pCreateGdiSurfaceData->Height;
             fmt = pArg->pCreateGdiSurfaceData->Format;
             break;
-        case DXGKQAITYPE_NUMPOWERCOMPONENTS:
-        {
-            if (pArg->OutputDataSize < sizeof(UINT)) return STATUS_BUFFER_TOO_SMALL;
-            *(UINT *)pArg->pOutputData = 0;
-            return STATUS_SUCCESS;
-        }
         default:
-            SantoniDiagWriteDword(L"DiagQaiUnsup", (ULONG)pArg->Type);
             return STATUS_NOT_SUPPORTED;
     }
 
@@ -2625,14 +2611,7 @@ static NTSTATUS APIENTRY SantoniBuildPagingBuffer(
         case DXGK_OPERATION_VIRTUAL_FILL:
         case DXGK_OPERATION_INIT_CONTEXT_RESOURCE:
             return STATUS_SUCCESS;
-        case DXGKQAITYPE_NUMPOWERCOMPONENTS:
-        {
-            if (pArg->OutputDataSize < sizeof(UINT)) return STATUS_BUFFER_TOO_SMALL;
-            *(UINT *)pArg->pOutputData = 0;
-            return STATUS_SUCCESS;
-        }
         default:
-            SantoniDiagWriteDword(L"DiagQaiUnsup", (ULONG)pArg->Type);
             return STATUS_NOT_SUPPORTED;
     }
 }
@@ -2940,7 +2919,7 @@ static NTSTATUS APIENTRY SantoniControlInterrupt2(
 {
     PSANTONI_DEVICE_CONTEXT ctx = (PSANTONI_DEVICE_CONTEXT)hAdapter;
     if (ctx && InterruptControl.InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
-        BOOLEAN en = (InterruptControl.CrtcVsyncState == DXGK_CRTC_VSYNC_STATE_ENABLE);
+        BOOLEAN en = (InterruptControl.CrtcVsyncState == DXGK_VSYNC_ENABLE);
         InterlockedExchange(&ctx->VSyncEnabled, en ? 1L : 0L);
         if (en) SantoniDiagMark(ctx, 0x0400UL);
     }
