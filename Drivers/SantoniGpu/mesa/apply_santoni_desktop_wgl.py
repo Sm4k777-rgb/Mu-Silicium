@@ -17,6 +17,7 @@ patches on top of Mesa 26.2.7 + megler-w10m patches:
 """
 
 import pathlib
+import re
 import sys
 
 def replace_exact(path: pathlib.Path, old: str, new: str, label: str) -> None:
@@ -204,19 +205,34 @@ fd_d3dkmt_wgl_present(struct pipe_screen *screen,
         u_math_c.write_text(u_math_text, encoding="utf-8")
         print(f"Patched {u_math_c} (AArch64 clang-cl mrs/msr fpcr)")
 
-    # 8. src/util/half_float.h: preload <arm_neon.h> before mesa::float16_t is declared
-    #    so later STL headers (<vector> -> <intrin.h> -> <arm_neon.h>) don't clash with
-    #    mesa::float16_t on ARM64 clang-cl + MSVC 14.52.
-    half_h = mesa / "src/util/half_float.h"
+    # 8. src/compiler/glsl: remove global `using float16_t = mesa::float16_t;` from ir.h
+    #    (which collides with ARM64 clang's <arm_vector_types.h> `typedef __fp16 float16_t;`
+    #    pulled in by MSVC 14.52 STL headers) and qualify C++ uses with `mesa::float16_t`.
+    ir_h = mesa / "src/compiler/glsl/ir.h"
     replace_exact(
-        half_h,
-        "#if DETECT_ARCH_X86_64\n#include <xmmintrin.h>\n#endif",
-        "#if DETECT_ARCH_X86_64\n#include <xmmintrin.h>\n#endif\n"
-        "#if defined(__cplusplus) && defined(__clang__) && (defined(__aarch64__) || defined(_M_ARM64))\n"
-        "#include <arm_neon.h>\n"
-        "#endif",
-        "half_float.h preload arm_neon.h",
+        ir_h,
+        "using float16_t = mesa::float16_t;\n",
+        "/* Santoni ARM64: avoid colliding with <arm_vector_types.h> float16_t */\n",
+        "glsl/ir.h remove global float16_t alias",
     )
+    f16_re = re.compile(r'(?<![A-Za-z0-9_:"])float16_t(?![A-Za-z0-9_"])')
+    glsl_dir = mesa / "src/compiler/glsl"
+    for p in sorted(list(glsl_dir.rglob("*.h")) + list(glsl_dir.rglob("*.cpp"))):
+        txt = p.read_text(encoding="utf-8")
+        if "float16_t" not in txt:
+            continue
+        new_lines = []
+        changed = 0
+        for line in txt.splitlines(keepends=True):
+            if "float16_t" in line and '"' not in line and not line.lstrip().startswith(("//", "/*", "*")):
+                nline = f16_re.sub("mesa::float16_t", line)
+                if nline != line:
+                    changed += 1
+                    line = nline
+            new_lines.append(line)
+        if changed:
+            p.write_text("".join(new_lines), encoding="utf-8")
+            print(f"Patched {p} ({changed} mesa::float16_t qualifications)")
 
 if __name__ == "__main__":
     main()
