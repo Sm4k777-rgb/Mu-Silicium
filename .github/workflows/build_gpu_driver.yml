@@ -1,0 +1,108 @@
+name: Build Santoni Adreno 505 GPU Driver (ARM64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'Drivers/SantoniGpu/**'
+      - '.github/workflows/build_gpu_driver.yml'
+
+jobs:
+  build-gpu-driver:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup NuGet
+        uses: NuGet/setup-nuget@v2
+
+      - name: Download WDK & SDK ARM64 NuGet packages
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path packages | Out-Null
+          nuget install Microsoft.Windows.WDK.ARM64 -Version 10.0.26100.3323 -OutputDirectory packages -NonInteractive
+          nuget install Microsoft.Windows.SDK.CPP.arm64 -Version 10.0.26100.3323 -OutputDirectory packages -NonInteractive
+          nuget install Microsoft.Windows.SDK.CPP -Version 10.0.26100.3323 -OutputDirectory packages -NonInteractive
+
+      - name: Compile SantoniGpu.sys + gpu_test.exe (ARM64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if (-not $vsPath) {
+            $vsPath = & $vswhere -latest -products * -property installationPath
+          }
+          $vcVars = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsamd64_arm64.bat"
+
+          $wdkPkg   = (Get-ChildItem packages -Directory -Filter "Microsoft.Windows.WDK.ARM64.*" | Select-Object -First 1).FullName
+          $sdkPkg   = (Get-ChildItem packages -Directory -Filter "Microsoft.Windows.SDK.CPP.*" | Where-Object { $_.Name -notlike "*arm64*" } | Select-Object -First 1).FullName
+          $sdkArm   = (Get-ChildItem packages -Directory -Filter "Microsoft.Windows.SDK.CPP.arm64.*" | Select-Object -First 1).FullName
+          $kmInc    = (Get-ChildItem $wdkPkg -Recurse -Directory -Filter "km"     | Where-Object { Test-Path (Join-Path $_.FullName "ntddk.h") } | Select-Object -First 1).FullName
+          $crtInc   = Join-Path $kmInc "crt"
+          $wdkShr   = (Get-ChildItem $wdkPkg -Recurse -Directory -Filter "shared" | Select-Object -First 1).FullName
+          $sdkShr   = (Get-ChildItem $sdkPkg -Recurse -Directory -Filter "shared" | Select-Object -First 1).FullName
+          $sdkUm    = (Get-ChildItem $sdkPkg -Recurse -Directory -Filter "um"     | Select-Object -First 1).FullName
+          $kmLib    = (Get-ChildItem $wdkPkg -Recurse -Directory -Filter "arm64"  | Where-Object { Test-Path (Join-Path $_.FullName "ntoskrnl.lib") } | Select-Object -First 1).FullName
+          $sdkUmLib = (Get-ChildItem $sdkArm -Recurse -Directory -Filter "arm64"  | Where-Object { Test-Path (Join-Path $_.FullName "kernel32.lib") } | Select-Object -First 1).FullName
+          $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*\x64\*" } | Select-Object -First 1).FullName
+          if (-not $signtool) {
+            $signtool = (Get-ChildItem packages -Recurse -Filter "signtool.exe" | Select-Object -First 1).FullName
+          }
+
+          $outDir = Join-Path $PWD "out\SantoniGpu"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $buildBat = Join-Path $PWD "build_gpu.bat"
+          @"
+          @echo off
+          call "$vcVars"
+          if errorlevel 1 exit /b 1
+          cl.exe /nologo /TC /kernel /GS- /W3 /O2 /Oi /Gy /GF ^
+            /D_ARM64_ /DARM64 /DNTDDI_VERSION=0x0A00000C /D_WIN32_WINNT=0x0A00 ^
+            /I"$kmInc" /I"$crtInc" /I"$wdkShr" /I"$sdkShr" ^
+            /c /Fo"$outDir\SantoniGpu.obj" "Drivers\SantoniGpu\SantoniGpu.c"
+          if errorlevel 1 exit /b 1
+          link.exe /nologo /MACHINE:ARM64 /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:DriverEntry ^
+            /OPT:REF /OPT:ICF /INTEGRITYCHECK /MERGE:_TEXT=.text ^
+            /LIBPATH:"$kmLib" ^
+            ntoskrnl.lib hal.lib ^
+            /OUT:"$outDir\SantoniGpu.sys" "$outDir\SantoniGpu.obj"
+          if errorlevel 1 exit /b 1
+          cl.exe /nologo /O2 /W3 /MT /D_ARM64_ /DARM64 ^
+            /I"$sdkUm" /I"$sdkShr" ^
+            "Drivers\SantoniGpu\gpu_test.c" ^
+            /Fe:"$outDir\gpu_test.exe" ^
+            /link /MACHINE:ARM64 /SUBSYSTEM:CONSOLE /LIBPATH:"$sdkUmLib" kernel32.lib
+          if errorlevel 1 exit /b 1
+          "@ | Set-Content -Path $buildBat -Encoding ASCII
+
+          cmd.exe /c $buildBat
+          if ($LASTEXITCODE -ne 0) { throw "SantoniGpu build failed!" }
+
+          Remove-Item "$outDir\SantoniGpu.obj" -Force
+          Remove-Item "gpu_test.obj" -Force -ErrorAction SilentlyContinue
+          Copy-Item "Drivers\SantoniGpu\install_gpu.bat" $outDir
+          Copy-Item "Drivers\SantoniGpu\firmware\a530_pm4.fw" $outDir
+          Copy-Item "Drivers\SantoniGpu\firmware\a530_pfp.fw" $outDir
+
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Santoni WoA Test Driver" -CertStoreLocation "Cert:\CurrentUser\My" -NotBefore (Get-Date "2020-01-01") -NotAfter (Get-Date "2040-01-01")
+          Export-Certificate -Cert $cert -FilePath "$outDir\SantoniTestCert.cer" | Out-Null
+          $pfxPass = ConvertTo-SecureString -String "santoni" -Force -AsPlainText
+          Export-PfxCertificate -Cert $cert -FilePath "$PWD\test.pfx" -Password $pfxPass | Out-Null
+
+          if ($signtool) {
+            & $signtool sign /fd SHA256 /f "$PWD\test.pfx" /p "santoni" "$outDir\SantoniGpu.sys"
+          }
+
+          Get-ChildItem $outDir
+
+      - name: Upload SantoniGpu ARM64 Driver Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SantoniGpu-ARM64
+          path: out/SantoniGpu
