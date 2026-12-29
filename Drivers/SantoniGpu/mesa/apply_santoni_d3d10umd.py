@@ -22,6 +22,7 @@ Windows 11 ARM64 WDDM 2.2:
 """
 
 import pathlib
+import re
 import shutil
 import sys
 
@@ -66,20 +67,16 @@ def main() -> None:
     # 3. Allow gallium-d3d10umd with freedreno in root meson.build
     root_meson = mesa / "meson.build"
     rm_text = root_meson.read_text(encoding="utf-8")
-    if "if not with_gallium_swrast\n    error('The d3d10umd state tracker requires swrast.')" in rm_text:
-        replace_exact(
-            root_meson,
-            "if not with_gallium_swrast\n    error('The d3d10umd state tracker requires swrast.')",
-            "if not with_gallium_swrast and not with_gallium_freedreno\n    error('The d3d10umd state tracker requires swrast or freedreno.')",
-            "meson.build allow d3d10umd with freedreno",
-        )
-    elif "if not with_gallium_swrast and not with_gallium_zink" in rm_text:
-        replace_exact(
-            root_meson,
-            "if not with_gallium_swrast and not with_gallium_zink",
-            "if not with_gallium_swrast and not with_gallium_zink and not with_gallium_freedreno",
-            "meson.build allow d3d10umd with freedreno (zink variant)",
-        )
+    new_rm, n_sub = re.subn(
+        r"(if\s+with_gallium_st_d3d10umd\s*\n\s*if\s+not\s+[^\n]+)(\n\s*error\([^\n]*d3d10umd[^\n]*\))",
+        r"\1 and not with_gallium_freedreno\2",
+        rm_text,
+        count=1,
+    )
+    if n_sub != 1:
+        raise RuntimeError(f"[meson.build d3d10umd guard] expected 1 match, got {n_sub}")
+    root_meson.write_text(new_rm, encoding="utf-8")
+    print(f"Patched {root_meson} (allow d3d10umd with freedreno)")
 
     # 4. Add WINSYS_HANDLE_TYPE_USER_MEMORY + user_memory to winsys_handle.h
     wh_h = mesa / "src/gallium/include/frontend/winsys_handle.h"
