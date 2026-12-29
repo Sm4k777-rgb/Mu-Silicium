@@ -1,5 +1,5 @@
 //
-// SantoniGpu.h — v1.0.3
+// SantoniGpu.h — v1.1.0
 // Shared IOCTL ABI between SantoniGpu.sys (Adreno 505 / A5xx Kernel Driver)
 // and user-space clients (gpu_test.exe & Mesa Freedreno fd_kmt backend)
 //
@@ -15,12 +15,13 @@
 #define IOCTL_SANTONI_GPU_SUBMIT        CTL_CODE(FILE_DEVICE_VIDEO, 0x904, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_SANTONI_GPU_WAIT_FENCE    CTL_CODE(FILE_DEVICE_VIDEO, 0x905, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_SANTONI_GPU_GET_TIMESTAMP CTL_CODE(FILE_DEVICE_VIDEO, 0x906, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_SANTONI_GPU_GET_FENCE     CTL_CODE(FILE_DEVICE_VIDEO, 0x907, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
-#define SANTONI_GPU_MAX_SUBMIT_CMDS 64
+#define SANTONI_GPU_MAX_SUBMIT_CMDS 256
 
 #pragma pack(push, 1)
 typedef struct _SANTONI_GPU_INFO {
-    ULONG     Version;          // 0x00010003
+    ULONG     Version;          // 0x00010100
     ULONG     Stage;            // 0..7 (7 = self-test PASSED!)
     ULONG     LastError;        // 0 = OK
     ULONG     GpuId;            // 505
@@ -51,10 +52,10 @@ typedef struct _SANTONI_GPU_INFO {
     ULONG     VbifClkon;
     ULONG     VbifHalt0;
     ULONG     VbifHalt1;
-    ULONG     VbifAxiRdReq;     // AXI_READ_REQUESTS_TOTAL (sel 20)
-    ULONG     VbifAxiRdBeats;   // AXI_READ_DATA_BEATS_TOTAL (sel 63)
-    ULONG     VbifAxiWrReq;     // AXI_WRITE_REQUESTS_TOTAL (sel 41)
-    ULONG     VbifAxiTotalBeats;// AXI_DATA_BEATS_TOTAL (sel 85)
+    ULONG     VbifAxiRdReq;
+    ULONG     VbifAxiRdBeats;
+    ULONG     VbifAxiWrReq;
+    ULONG     VbifAxiTotalBeats;
 
     // RBBM / CP diagnostics
     ULONG     RbbmStatus;
@@ -106,7 +107,7 @@ typedef struct _SANTONI_GPU_INFO {
 
 typedef struct _SANTONI_GPU_BO_ALLOC_REQ {
     ULONGLONG Size;
-    ULONG     Flags;            // 1 = cached, else write-combined
+    ULONG     Flags;            // Ignored: kernel always uses MmWriteCombined for SMMU NC coherency
     ULONG     Reserved;
 } SANTONI_GPU_BO_ALLOC_REQ;
 
@@ -147,4 +148,11 @@ typedef struct _SANTONI_GPU_WAIT_FENCE_REQ {
 typedef struct _SANTONI_GPU_TIMESTAMP_RSP {
     ULONGLONG Timestamp;
 } SANTONI_GPU_TIMESTAMP_RSP;
+
+typedef struct _SANTONI_GPU_FENCE_RSP {
+    ULONG     LastFenceCompleted;
+    ULONG     LastFenceSubmitted;
+    ULONG     Faults;
+    ULONG     Reserved;
+} SANTONI_GPU_FENCE_RSP;
 #pragma pack(pop)

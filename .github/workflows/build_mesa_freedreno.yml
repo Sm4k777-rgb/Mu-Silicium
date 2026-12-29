@@ -1,0 +1,184 @@
+name: Build Mesa 26.2.7 Freedreno 3D (ARM64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'Drivers/SantoniGpu/SantoniGpu.h'
+      - 'Drivers/SantoniGpu/mesa/**'
+      - '.github/workflows/build_mesa_freedreno.yml'
+
+jobs:
+  build-mesa-arm64:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout Mu-Silicium
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Meson, Ninja, Mako, PyYAML, Packaging
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --upgrade pip
+          python -m pip install "meson!=1.12.0" ninja mako pyyaml packaging
+          meson --version
+          ninja --version
+
+      - name: Setup NuGet & Windows SDK ARM64
+        uses: NuGet/setup-nuget@v2
+
+      - name: Download Windows SDK ARM64 & win_flex_bison
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path packages, tools\flexbison | Out-Null
+          nuget install Microsoft.Windows.SDK.CPP.arm64 -Version 10.0.26100.3323 -OutputDirectory packages -NonInteractive
+          nuget install Microsoft.Windows.SDK.CPP       -Version 10.0.26100.3323 -OutputDirectory packages -NonInteractive
+
+          Invoke-WebRequest -Uri "https://github.com/lexxmark/winflexbison/releases/download/v2.5.25/win_flex_bison-2.5.25.zip" -OutFile "tools\win_flex_bison.zip"
+          Expand-Archive -Path "tools\win_flex_bison.zip" -DestinationPath "tools\flexbison" -Force
+          & "tools\flexbison\win_flex.exe" --version
+          & "tools\flexbison\win_bison.exe" --version
+
+      - name: Check LLVM (clang-cl / lld-link / llvm-lib)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path (Join-Path $llvmBin "clang-cl.exe"))) {
+            choco install llvm -y --no-progress
+          }
+          & (Join-Path $llvmBin "clang-cl.exe") --version
+          & (Join-Path $llvmBin "lld-link.exe") --version
+
+      - name: Clone Mesa 26.2.7 & Apply Freedreno Windows + Santoni Desktop WGL Patches
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path work | Out-Null
+
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/Computershik73/megler-w10m.git work/megler
+          git -C work/megler sparse-checkout set drivers/mesa-arm32/src/tools/mesa-build
+
+          git clone -c core.autocrlf=false --depth 1 -b mesa-26.2.7 https://gitlab.freedesktop.org/mesa/mesa.git work/mesa
+          git -C work/mesa checkout -b santoni-arm64
+
+          $patchDir = Resolve-Path "work\megler\drivers\mesa-arm32\src\tools\mesa-build"
+          $pMain   = Get-ChildItem $patchDir -Filter "0*.patch"      | Sort-Object Name
+          $pMegler = Get-ChildItem $patchDir -Filter "megler-*.patch" | Sort-Object Name
+
+          Write-Host "Applying $($pMain.Count) core patches + $($pMegler.Count) megler patches..."
+          foreach ($p in ($pMain + $pMegler)) {
+            git -C work/mesa -c user.name=santoni -c user.email=santoni@local am -q --committer-date-is-author-date $p.FullName
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "FAILED applying $($p.Name)"
+              git -C work/mesa am --show-current-patch=diff
+              throw "git am failed on $($p.Name)"
+            }
+          }
+
+          python Drivers/SantoniGpu/mesa/apply_santoni_desktop_wgl.py work/mesa
+          if ($LASTEXITCODE -ne 0) { throw "apply_santoni_desktop_wgl.py failed!" }
+
+      - name: Build fd_kmt.lib & Mesa 26.2.7 Freedreno ARM64 (OpenGL + EGL + GLESv2 + fdtest)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath  = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if (-not $vsPath) {
+            $vsPath = & $vswhere -latest -products * -property installationPath
+          }
+          $vcVars = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsamd64_arm64.bat"
+
+          $sdkPkg   = (Get-ChildItem packages -Directory -Filter "Microsoft.Windows.SDK.CPP.*" | Where-Object { $_.Name -notlike "*arm64*" } | Select-Object -First 1).FullName
+          $sdkArm   = (Get-ChildItem packages -Directory -Filter "Microsoft.Windows.SDK.CPP.arm64.*" | Select-Object -First 1).FullName
+          $sdkUm    = (Get-ChildItem $sdkPkg -Recurse -Directory -Filter "um"     | Select-Object -First 1).FullName
+          $sdkShr   = (Get-ChildItem $sdkPkg -Recurse -Directory -Filter "shared" | Select-Object -First 1).FullName
+          $sdkUcrt  = (Get-ChildItem $sdkPkg -Recurse -Directory -Filter "ucrt"   | Select-Object -First 1).FullName
+          $sdkUmLib = (Get-ChildItem $sdkArm -Recurse -Directory -Filter "arm64"  | Where-Object { Test-Path (Join-Path $_.FullName "kernel32.lib") } | Select-Object -First 1).FullName
+          $sdkUcLib = (Get-ChildItem $sdkArm -Recurse -Directory -Filter "arm64"  | Where-Object { Test-Path (Join-Path $_.FullName "libucrt.lib") }  | Select-Object -First 1).FullName
+
+          $rootDir  = $PWD.Path
+          $llvmBin  = "C:\Program Files\LLVM\bin"
+          $flexBin  = Join-Path $rootDir "tools\flexbison"
+          $kmtLib   = (Join-Path $rootDir "work\fd_kmt.lib") -replace '\\','/'
+          $crossIni = Join-Path $rootDir "Drivers\SantoniGpu\mesa\arm64-clang-cl.ini"
+          $outDir   = Join-Path $rootDir "out\Mesa3D-ARM64"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $bat = Join-Path $rootDir "work\build_mesa.bat"
+          @"
+          @echo off
+          call "$vcVars"
+          if errorlevel 1 exit /b 1
+          set "PATH=$llvmBin;$flexBin;%PATH%"
+          set "INCLUDE=$sdkUm;$sdkShr;$sdkUcrt;%INCLUDE%"
+          set "LIB=$sdkUmLib;$sdkUcLib;%LIB%"
+
+          echo === [1/3] Compiling fd_kmt_santoni.c -> fd_kmt.lib (ARM64) ===
+          clang-cl --target=aarch64-pc-windows-msvc -march=armv8-a /nologo /O2 /MT /W3 ^
+            -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -D_CRT_SECURE_NO_WARNINGS ^
+            /I"$rootDir\work\mesa\src\freedreno\drm\d3dkmt" ^
+            /I"$rootDir\Drivers\SantoniGpu" ^
+            /c "$rootDir\Drivers\SantoniGpu\mesa\fd_kmt_santoni.c" ^
+            /Fo"$rootDir\work\fd_kmt_santoni.obj"
+          if errorlevel 1 exit /b 1
+          llvm-lib /nologo /machine:arm64 /out:"$rootDir\work\fd_kmt.lib" "$rootDir\work\fd_kmt_santoni.obj"
+          if errorlevel 1 exit /b 1
+
+          echo === [2/3] Configuring Mesa 26.2.7 Freedreno ARM64 (Desktop WGL) ===
+          meson setup "$rootDir\work\build" "$rootDir\work\mesa" ^
+            --cross-file "$crossIni" ^
+            --buildtype=release -Db_ndebug=true -Db_vscrt=mt --wrap-mode=nofallback ^
+            -Dplatforms=windows -Dwgl-corewindow=false ^
+            -Dgallium-drivers=freedreno -Dvulkan-drivers= ^
+            -Dfreedreno-kmds=d3dkmt ^
+            -Dopengl=true -Dgles1=disabled -Dgles2=enabled -Degl=enabled ^
+            -Dglx=disabled -Dgbm=disabled -Dllvm=disabled ^
+            -Dshared-glapi=enabled ^
+            -Dzlib=disabled -Dzstd=disabled -Dexpat=disabled ^
+            -Dvalgrind=disabled -Dlibunwind=disabled -Dbuild-tests=false ^
+            -Dfreedreno-d3dkmt-stub=false ^
+            "-Dfreedreno-d3dkmt-lib=$kmtLib"
+          if errorlevel 1 (
+            echo --- meson-log.txt tail ---
+            powershell -Command "Get-Content '$rootDir\work\build\meson-logs\meson-log.txt' -Tail 80"
+            exit /b 1
+          )
+
+          echo === [3/3] Building OpenGL32 + libgallium_wgl + EGL + GLESv2 + fdtest ===
+          ninja -C "$rootDir\work\build" ^
+            src/gallium/targets/libgl-gdi/opengl32.dll ^
+            src/gallium/targets/wgl/libgallium_wgl.dll ^
+            src/egl/libEGL.dll ^
+            src/mesa/glapi/es2api/libGLESv2.dll ^
+            src/freedreno/drm/fdtest.exe
+          if errorlevel 1 exit /b 1
+          "@ | Set-Content -Path $bat -Encoding ASCII
+
+          cmd.exe /c $bat
+          if ($LASTEXITCODE -ne 0) { throw "Mesa Freedreno ARM64 build failed!" }
+
+          Copy-Item "work\build\src\gallium\targets\libgl-gdi\opengl32.dll"   $outDir
+          Copy-Item "work\build\src\gallium\targets\wgl\libgallium_wgl.dll"   $outDir
+          Copy-Item "work\build\src\egl\libEGL.dll"                           $outDir
+          Copy-Item "work\build\src\mesa\glapi\es2api\libGLESv2.dll"          $outDir
+          Copy-Item "work\build\src\freedreno\drm\fdtest.exe"                 $outDir
+
+          Get-ChildItem $outDir
+
+      - name: Upload Mesa 26.2.7 Freedreno ARM64 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SantoniGpu-Mesa3D-ARM64
+          path: out/Mesa3D-ARM64

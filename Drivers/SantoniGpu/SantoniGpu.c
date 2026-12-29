@@ -1,21 +1,21 @@
 //
-// SantoniGpu.c — v1.0.3: Qualcomm Adreno 505 (A5xx) Bare-Metal Kernel GPU Driver
+// SantoniGpu.c — v1.1.0: Qualcomm Adreno 505 (A5xx) Bare-Metal Kernel GPU Driver
 // for Xiaomi Redmi 4X (santoni / MSM8940) — Windows 11 ARM64
 //
-// v1.0.3:
-//   - 32 KB aligned Ringbuffer (exact hardware alignment!)
-//   - Clean Attempt 1 WITHOUT RBBM_SW_RESET_CMD right after GDSC power-on,
-//     with hardware-verified Stage-1 1:1 SMMU CB0 page table
-//   - Attempt 2 (50 MHz GPLL0/16) & Attempt 3 (19.2 MHz TCXO, HWCG off) to rule out VDD_CX corner
-//   - Live VBIF AXI perf counters (RdReq/RdBeats/WrReq/TotalBeats) + CP_ALWAYS_COUNT +
-//     full CP_PFP_STAT[0..7], CP_ME_STAT[0..7], CP_ROQ_DBG[0..3], UCODE_DBG[0] telemetry!
+// v1.1.0 (Stage 2 — Mesa Freedreno 3D Ready):
+//   - IoCreateDeviceSecure world-RW SDDL so non-admin OpenGL/GLES apps access \\.\SantoniGpu
+//   - MAX_GPU_BOS=1024, forced MmWriteCombined on all BOs (100% coherent with SMMU Normal-NC)
+//   - UCHE_INVALIDATE0/1 before user IBs + periodic WHERE_AM_I every 32 IBs + CP_WAIT_FOR_IDLE
+//   - Low-latency WaitFence (2 ms fast spin-poll before 1 ms sleep) + lock-free GET_FENCE IOCTL
+//   - GPU fault/hang detection counter exposed via GET_FENCE for Mesa FD_GLOBAL_FAULTS
 //
 
 #include <ntifs.h>
+#include <wdmsec.h>
 #include "SantoniGpu.h"
 
 #define SANTONI_GPU_TAG                 'uGpS'
-#define SANTONI_GPU_VERSION             0x00010003UL
+#define SANTONI_GPU_VERSION             0x00010100UL
 
 // Physical MMIO addresses (MSM8937 / MSM8940)
 #define GCC_PHYS_BASE                   0x01800000ULL
@@ -209,7 +209,7 @@
 #define GPU_RB_CNTL_BASE                        ((2UL << 8) | 12UL)
 #define GPU_RB_CNTL_NO_UPDATE                   (0x08000000UL | GPU_RB_CNTL_BASE)
 
-#define MAX_GPU_BOS                             512UL
+#define MAX_GPU_BOS                             1024UL
 
 typedef struct _GPU_MEMPTRS {
     volatile ULONG Rptr;
@@ -260,6 +260,7 @@ typedef struct _SANTONI_GPU_DEV {
     ULONGLONG      MemPtrsPa;
 
     FAST_MUTEX     GpuMutex;
+    volatile LONG  Faults;
     ULONG          NextFence;
     ULONG          NextBoHandle;
     GPU_BO         Bos[MAX_GPU_BOS];
@@ -413,15 +414,35 @@ static BOOLEAN WaitGpuIdle(PSANTONI_GPU_DEV G, ULONG TimeoutMs)
 
 static BOOLEAN WaitFence(PSANTONI_GPU_DEV G, ULONG TargetFence, ULONG TimeoutMs)
 {
+    KeMemoryBarrier();
     if ((LONG)(G->MemPtrsVa->Fence - TargetFence) >= 0) return TRUE;
     if (TimeoutMs == 0) return FALSE;
+
+    // Fast spin-poll for up to 2 ms (100 x 20 us) so 60+ FPS frames never stall on 15.6 ms timer ticks!
+    ULONG FastSpins = (TimeoutMs < 2UL) ? (TimeoutMs * 50UL) : 100UL;
+    for (ULONG s = 0; s < FastSpins; s++) {
+        KeStallExecutionProcessor(20);
+        KeMemoryBarrier();
+        if ((LONG)(G->MemPtrsVa->Fence - TargetFence) >= 0) return TRUE;
+    }
 
     ULONGLONG Start = KeQueryInterruptTime();
     ULONGLONG Limit = (ULONGLONG)TimeoutMs * 10000ULL;
     for (;;) {
         KeMemoryBarrier();
         if ((LONG)(G->MemPtrsVa->Fence - TargetFence) >= 0) return TRUE;
-        if ((KeQueryInterruptTime() - Start) >= Limit) return FALSE;
+        if ((KeQueryInterruptTime() - Start) >= Limit) {
+            // Check hardware hang / fault flags if timeout exceeded >= 500 ms
+            if (TimeoutMs >= 500UL && G->GpuBase && G->SmmuBase) {
+                ULONG Int0  = GpuRd(G, REG_A5XX_RBBM_INT_0_STATUS);
+                ULONG HwFlt = GpuRd(G, REG_A5XX_CP_HW_FAULT);
+                ULONG Fsr   = Rd32(G->SmmuBase + G->SmmuCb0Off, ARM_SMMU_CB_FSR);
+                if ((Int0 & 0x00800000UL) || HwFlt != 0 || (Fsr & 0xFFUL) != 0) {
+                    InterlockedIncrement(&G->Faults);
+                }
+            }
+            return FALSE;
+        }
         SleepMs(1);
     }
 }
@@ -1058,23 +1079,18 @@ static VOID FreeBoSlot(GPU_BO *Bo, BOOLEAN SameProcess)
 
 static NTSTATUS HandleBoAlloc(PSANTONI_GPU_DEV G, PFILE_OBJECT FileObj, const SANTONI_GPU_BO_ALLOC_REQ *Req, SANTONI_GPU_BO_ALLOC_RSP *Rsp)
 {
-    if (Req->Size == 0 || Req->Size > (64ULL * 1024ULL * 1024ULL)) return STATUS_INVALID_PARAMETER;
+    if (Req->Size == 0 || Req->Size > (128ULL * 1024ULL * 1024ULL)) return STATUS_INVALID_PARAMETER;
     ULONGLONG AlignedSz = (Req->Size + 0xFFFULL) & ~0xFFFULL;
 
-    ExAcquireFastMutex(&G->GpuMutex);
-    ULONG Slot = MAX_GPU_BOS;
-    for (ULONG i = 0; i < MAX_GPU_BOS; i++) {
-        if (!G->Bos[i].InUse) { Slot = i; break; }
-    }
-    if (Slot == MAX_GPU_BOS) { ExReleaseFastMutex(&G->GpuMutex); return STATUS_INSUFFICIENT_RESOURCES; }
-
-    MEMORY_CACHING_TYPE Cache = (Req->Flags & 1UL) ? MmCached : MmWriteCombined;
+    // Adreno 505 VBIF is non-coherent with Cortex-A53 caches and SMMU CB0 maps RAM Normal-NC:
+    // ALWAYS use MmWriteCombined so CPU writes and GPU reads/writes stay 100% coherent!
+    MEMORY_CACHING_TYPE Cache = MmWriteCombined;
     ULONGLONG Pa = 0;
     PVOID Kva = AllocDma32((SIZE_T)AlignedSz, &Pa, Cache);
-    if (!Kva) { ExReleaseFastMutex(&G->GpuMutex); return STATUS_INSUFFICIENT_RESOURCES; }
+    if (!Kva) return STATUS_INSUFFICIENT_RESOURCES;
 
     PMDL Mdl = IoAllocateMdl(Kva, (ULONG)AlignedSz, FALSE, FALSE, NULL);
-    if (!Mdl) { MmFreeContiguousMemory(Kva); ExReleaseFastMutex(&G->GpuMutex); return STATUS_INSUFFICIENT_RESOURCES; }
+    if (!Mdl) { MmFreeContiguousMemory(Kva); return STATUS_INSUFFICIENT_RESOURCES; }
     MmBuildMdlForNonPagedPool(Mdl);
 
     PVOID Uva = NULL;
@@ -1083,7 +1099,20 @@ static NTSTATUS HandleBoAlloc(PSANTONI_GPU_DEV G, PFILE_OBJECT FileObj, const SA
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Uva = NULL;
     }
-    if (!Uva) { IoFreeMdl(Mdl); MmFreeContiguousMemory(Kva); ExReleaseFastMutex(&G->GpuMutex); return STATUS_INSUFFICIENT_RESOURCES; }
+    if (!Uva) { IoFreeMdl(Mdl); MmFreeContiguousMemory(Kva); return STATUS_INSUFFICIENT_RESOURCES; }
+
+    ExAcquireFastMutex(&G->GpuMutex);
+    ULONG Slot = MAX_GPU_BOS;
+    for (ULONG i = 0; i < MAX_GPU_BOS; i++) {
+        if (!G->Bos[i].InUse) { Slot = i; break; }
+    }
+    if (Slot == MAX_GPU_BOS) {
+        ExReleaseFastMutex(&G->GpuMutex);
+        MmUnmapLockedPages(Uva, Mdl);
+        IoFreeMdl(Mdl);
+        MmFreeContiguousMemory(Kva);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
 
     ULONG Handle = ++G->NextBoHandle;
     if (Handle == 0) Handle = ++G->NextBoHandle;
@@ -1123,7 +1152,7 @@ static NTSTATUS HandleSubmit(PSANTONI_GPU_DEV G, const SANTONI_GPU_SUBMIT_REQ *R
 
     ExAcquireFastMutex(&G->GpuMutex);
 
-    ULONG NeedDw = Req->NrCmds * 4UL + 20UL;
+    ULONG NeedDw = Req->NrCmds * 4UL + (Req->NrCmds / 32UL) * 3UL + 36UL;
     for (ULONG wait = 0; wait < 2000; wait++) {
         ULONG Rptr = G->HasWhereAmI ? G->MemPtrsVa->Rptr : GpuRd(G, REG_A5XX_CP_RB_RPTR);
         ULONG Used = (G->RbWptr - Rptr) % GPU_RB_SIZE_DWORDS;
@@ -1131,16 +1160,27 @@ static NTSTATUS HandleSubmit(PSANTONI_GPU_DEV G, const SANTONI_GPU_SUBMIT_REQ *R
         SleepMs(1);
     }
 
+    // Ensure prior work is idle before running user IBs
+    RbEmit(G, Pkt7(CP_WAIT_FOR_IDLE, 0));
+
+    ULONG Ibs = 0;
     for (ULONG i = 0; i < Req->NrCmds; i++) {
         if (Req->Cmds[i].SizeDw == 0 || Req->Cmds[i].Iova == 0) continue;
         RbEmit(G, Pkt7(CP_INDIRECT_BUFFER_PFE, 3));
         RbEmit(G, (ULONG)(Req->Cmds[i].Iova & 0xFFFFFFFFULL));
         RbEmit(G, (ULONG)(Req->Cmds[i].Iova >> 32));
         RbEmit(G, Req->Cmds[i].SizeDw);
+        Ibs++;
+        if ((Ibs % 32UL) == 0 && G->HasWhereAmI) {
+            RbEmit(G, Pkt7(CP_WHERE_AM_I, 2));
+            RbEmit(G, (ULONG)(G->MemPtrsPa & 0xFFFFFFFFULL));
+            RbEmit(G, (ULONG)(G->MemPtrsPa >> 32));
+        }
     }
 
     RbEmit(G, Pkt7(CP_SET_RENDER_MODE, 5));
     RbEmit(G, 0UL); RbEmit(G, 0UL); RbEmit(G, 0UL); RbEmit(G, 0UL); RbEmit(G, 0UL);
+    RbEmit(G, Pkt7(CP_WAIT_FOR_IDLE, 0));
 
     ULONG Fence = ++G->NextFence;
     if (Fence == 0) Fence = ++G->NextFence;
@@ -1259,6 +1299,16 @@ static NTSTATUS GpuIoctl(PDEVICE_OBJECT Dev, PIRP Irp)
             ((SANTONI_GPU_TIMESTAMP_RSP *)Buf)->Timestamp = Ts;
             St = STATUS_SUCCESS; Info = sizeof(SANTONI_GPU_TIMESTAMP_RSP);
         } else St = STATUS_BUFFER_TOO_SMALL;
+    } else if (Code == IOCTL_SANTONI_GPU_GET_FENCE) {
+        if (Buf && OutL >= sizeof(SANTONI_GPU_FENCE_RSP)) {
+            SANTONI_GPU_FENCE_RSP *Rsp = (SANTONI_GPU_FENCE_RSP *)Buf;
+            KeMemoryBarrier();
+            Rsp->LastFenceCompleted = G->MemPtrsVa ? G->MemPtrsVa->Fence : 0;
+            Rsp->LastFenceSubmitted = G->Info.LastFenceSubmitted;
+            Rsp->Faults             = (ULONG)G->Faults;
+            Rsp->Reserved           = 0;
+            St = STATUS_SUCCESS; Info = sizeof(SANTONI_GPU_FENCE_RSP);
+        } else St = STATUS_BUFFER_TOO_SMALL;
     }
 
     Irp->IoStatus.Status = St; Irp->IoStatus.Information = Info;
@@ -1307,11 +1357,19 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Drv, PUNICODE_STRING RegPath)
     RtlZeroMemory(G, sizeof(*G));
     ExInitializeFastMutex(&G->GpuMutex);
 
-    UNICODE_STRING DevName, SymName;
+    UNICODE_STRING DevName, SymName, Sddl;
     RtlInitUnicodeString(&DevName, L"\\Device\\SantoniGpu");
     RtlInitUnicodeString(&SymName, SANTONI_GPU_DOS_NAME);
+    RtlInitUnicodeString(&Sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;WD)");
 
-    NTSTATUS St = IoCreateDevice(Drv, 0, &DevName, FILE_DEVICE_VIDEO, 0, FALSE, &G->DeviceObject);
+    // Static GUID for Santoni Adreno 505 device class
+    static const GUID SantoniGpuClassGuid =
+        { 0x5a70a505, 0x4350, 0x4f05, { 0x91, 0x50, 0x5a, 0x6e, 0x74, 0x6f, 0x6e, 0x69 } };
+
+    NTSTATUS St = IoCreateDeviceSecure(
+        Drv, 0, &DevName, FILE_DEVICE_VIDEO, FILE_DEVICE_SECURE_OPEN, FALSE,
+        &Sddl, &SantoniGpuClassGuid, &G->DeviceObject
+    );
     if (!NT_SUCCESS(St)) { ExFreePoolWithTag(G, SANTONI_GPU_TAG); return St; }
 
     St = IoCreateSymbolicLink(&SymName, &DevName);
