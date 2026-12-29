@@ -1,5 +1,5 @@
 //
-// SantoniGpu.h
+// SantoniGpu.h — v1.0.3
 // Shared IOCTL ABI between SantoniGpu.sys (Adreno 505 / A5xx Kernel Driver)
 // and user-space clients (gpu_test.exe & Mesa Freedreno fd_kmt backend)
 //
@@ -20,69 +20,69 @@
 
 #pragma pack(push, 1)
 typedef struct _SANTONI_GPU_INFO {
-    ULONG     Version;          // 0x00010002
+    ULONG     Version;          // 0x00010003
     ULONG     Stage;            // 0..7 (7 = self-test PASSED!)
     ULONG     LastError;        // 0 = OK
     ULONG     GpuId;            // 505
     ULONGLONG ChipId;           // 0x05000500
     ULONGLONG GmemBase;         // 0x00100000
     ULONG     GmemSize;         // 0x00022000 (136 KB)
-    ULONG     MaxFreqMhz;       // 200 / 320 / 450 MHz
+    ULONG     MaxFreqMhz;       // 200 / 50 / 19 MHz
 
-    // Hardware bring-up diagnostics (GCC)
+    // Attempt & Clock info
+    ULONG     AttemptUsed;      // 1=200MHz clean no-reset, 2=50MHz, 3=19.2MHz no-HWCG
     ULONG     GccCxGdsc;
     ULONG     GccGxGdsc;
     ULONG     GccGfx3dCbcr;
     ULONG     GccAhbCbcr;
-    ULONG     GccAonCbcr;
     ULONG     GccBimcGfxCbcr;
     ULONG     GccBimcGpuCbcr;
-    ULONG     GccTimerCbcr;
-    ULONG     GccClampIoBefore;
-    ULONG     GccClampIoAfter;
-    ULONG     GccSmmuVote;
-    ULONG     GccGfxTbuCbcr;
-    ULONG     GccGfxTcuCbcr;
-    ULONG     GccApssTcuCbcr;
-    ULONG     GccSmmuCfgCbcr;
-    ULONG     GccGtcuAhbCbcr;
 
     // SMMU diagnostics
-    ULONG     SmmuModeUsed;     // 1=CLIENTPD0+Bypass, 2=Stage1-1:1, 3=Stage1-NoHwcg-LateSecvid
-    ULONG     SmmuIdr0;
-    ULONG     SmmuIdr1;
-    ULONG     SmmuIdr2;
-    ULONG     SmmuCr0Before;
     ULONG     SmmuCr0After;
     ULONG     SmmuGfsr;
-    ULONG     SmmuGfsynr0;
-    ULONG     SmmuMicroCtrlBefore;
-    ULONG     SmmuMicroCtrlAfter;
-    ULONG     SmmuSmr0;
-    ULONG     SmmuS2cr0;
-    ULONG     SmmuCbar0;
-    ULONG     SmmuCba2r0;
     ULONG     SmmuCb0Sctlr;
     ULONG     SmmuCb0Fsr;
-    ULONG     SmmuCb0Fsynr0;
     ULONGLONG SmmuCb0Far;
-    ULONGLONG SmmuAtsPar;       // Hardware ATS1PR translation verification result
+    ULONGLONG SmmuAtsPar;
 
-    // GPU RBBM / CP / VBIF diagnostics
+    // VBIF & Bus diagnostics
     ULONG     VbifVersion;
+    ULONG     VbifClkon;
+    ULONG     VbifHalt0;
+    ULONG     VbifHalt1;
+    ULONG     VbifAxiRdReq;     // AXI_READ_REQUESTS_TOTAL (sel 20)
+    ULONG     VbifAxiRdBeats;   // AXI_READ_DATA_BEATS_TOTAL (sel 63)
+    ULONG     VbifAxiWrReq;     // AXI_WRITE_REQUESTS_TOTAL (sel 41)
+    ULONG     VbifAxiTotalBeats;// AXI_DATA_BEATS_TOTAL (sel 85)
+
+    // RBBM / CP diagnostics
     ULONG     RbbmStatus;
     ULONG     RbbmStatus3;
     ULONG     RbbmInt0Status;
-    ULONG     RbbmAhbErrStatus;
     ULONG     CpIntStatus;
     ULONG     CpHwFault;
     ULONG     CpProtectStatus;
+    ULONG     CpCntl;
     ULONG     CpMeCntlBefore;
-    ULONG     CpPfpStat0;
-    ULONG     CpMeStat0;
-    ULONG     SecvidTrustConfig;
+    ULONG     CpMeCntlAfter;
+    ULONG     CpCyclesBefore;
+    ULONG     CpCyclesAfter;
     ULONG     SecvidTrustBefore;
     ULONG     SecvidTrustAfter;
+
+    // Register readbacks to verify writes stuck
+    ULONG     RbBaseReadback;
+    ULONG     PfpBaseReadback;
+    ULONG     MeBaseReadback;
+    ULONG     RbCntlReadback;
+
+    // Deep CP internal state: PFP_STAT[0..7], ME_STAT[0..7], ROQ_DBG[0..3], UCODE_DBG[0..1]
+    ULONG     PfpStat[8];
+    ULONG     MeStat[8];
+    ULONG     RoqDbg[4];
+    ULONG     PfpUcode0;
+    ULONG     MeUcode0;
 
     ULONGLONG AlwaysOnBefore;
     ULONGLONG AlwaysOnAfter;
@@ -96,6 +96,7 @@ typedef struct _SANTONI_GPU_INFO {
     ULONG     PfpFwSize;
     ULONG     CpRbRptr;
     ULONG     CpRbWptr;
+    ULONG     MemRptrShadow;
     ULONG     LastFenceSubmitted;
     ULONG     LastFenceCompleted;
     ULONG     SelfTestExpected; // 0xC0FFEE01
@@ -112,9 +113,9 @@ typedef struct _SANTONI_GPU_BO_ALLOC_REQ {
 typedef struct _SANTONI_GPU_BO_ALLOC_RSP {
     ULONG     Handle;
     ULONG     Reserved;
-    ULONGLONG GpuIova;          // Physical / GPU VA (1:1 in SMMU bypass/identity)
-    ULONGLONG CpuUserVa;        // Mapped directly into caller's process address space
-    ULONGLONG Size;             // Page-aligned allocated size
+    ULONGLONG GpuIova;
+    ULONGLONG CpuUserVa;
+    ULONGLONG Size;
 } SANTONI_GPU_BO_ALLOC_RSP;
 
 typedef struct _SANTONI_GPU_BO_FREE_REQ {
@@ -122,8 +123,8 @@ typedef struct _SANTONI_GPU_BO_FREE_REQ {
 } SANTONI_GPU_BO_FREE_REQ;
 
 typedef struct _SANTONI_GPU_CMD {
-    ULONGLONG Iova;             // GPU VA of PM4 IB1 buffer
-    ULONG     SizeDw;           // Number of DWORDs
+    ULONGLONG Iova;
+    ULONG     SizeDw;
     ULONG     BoHandle;
 } SANTONI_GPU_CMD;
 
@@ -140,7 +141,7 @@ typedef struct _SANTONI_GPU_SUBMIT_RSP {
 
 typedef struct _SANTONI_GPU_WAIT_FENCE_REQ {
     ULONG     Fence;
-    ULONG     TimeoutMs;        // 0 = poll only
+    ULONG     TimeoutMs;
 } SANTONI_GPU_WAIT_FENCE_REQ;
 
 typedef struct _SANTONI_GPU_TIMESTAMP_RSP {

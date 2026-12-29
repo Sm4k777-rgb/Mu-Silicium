@@ -1,5 +1,5 @@
 //
-// gpu_test.c — Stage 1 Adreno 505 Hardware Bring-Up & Live PM4 IB1 Execution Tester (v1.0.2)
+// gpu_test.c — Stage 1 Adreno 505 Hardware Bring-Up & Deep Telemetry Tester (v1.0.3)
 //
 
 #include <windows.h>
@@ -20,7 +20,7 @@ static ULONG Pkt7(UCHAR Opcode, ULONG Cnt)
 
 int main(void)
 {
-    printf("=== Santoni Adreno 505 GPU Bring-Up Tester (v1.0.2) ===\n\n");
+    printf("=== Santoni Adreno 505 GPU Tester (v1.0.3) ===\n\n");
 
     HANDLE h = CreateFileW(SANTONI_GPU_WIN32_NAME, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
@@ -37,30 +37,32 @@ int main(void)
         return 1;
     }
 
-    printf("Version/Stage : 0x%08lX | Stage %lu / 7 (Err=%lu) | SmmuMode=%lu\n",
-           info.Version, info.Stage, info.LastError, info.SmmuModeUsed);
-    printf("GCC GDSC/Clks : CX=%08lX GX=%08lX CLAMP=%08lX->%08lX GFX3D=%08lX AHB=%08lX\n",
-           info.GccCxGdsc, info.GccGxGdsc, info.GccClampIoBefore, info.GccClampIoAfter, info.GccGfx3dCbcr, info.GccAhbCbcr);
-    printf("GCC BIMC/SMMU : BGfx=%08lX BGpu=%08lX Tmr=%08lX Vote=%08lX TBU=%08lX TCU=%08lX ATCU=%08lX CFG=%08lX GTCU=%08lX\n",
-           info.GccBimcGfxCbcr, info.GccBimcGpuCbcr, info.GccTimerCbcr, info.GccSmmuVote,
-           info.GccGfxTbuCbcr, info.GccGfxTcuCbcr, info.GccApssTcuCbcr, info.GccSmmuCfgCbcr, info.GccGtcuAhbCbcr);
-    printf("SMMU Global   : IDR0=%08lX IDR1=%08lX IDR2=%08lX CR0=%08lX->%08lX GFSR=%08lX SYNR0=%08lX\n",
-           info.SmmuIdr0, info.SmmuIdr1, info.SmmuIdr2, info.SmmuCr0Before, info.SmmuCr0After, info.SmmuGfsr, info.SmmuGfsynr0);
-    printf("SMMU CB0/Ctrl : MICRO=%08lX->%08lX SMR0=%08lX S2CR0=%08lX CBAR0=%08lX CBA2R0=%08lX\n",
-           info.SmmuMicroCtrlBefore, info.SmmuMicroCtrlAfter, info.SmmuSmr0, info.SmmuS2cr0, info.SmmuCbar0, info.SmmuCba2r0);
-    printf("SMMU CB0 Live : SCTLR=%08lX FSR=%08lX SYNR0=%08lX FAR=0x%llX ATS_PAR=0x%llX\n",
-           info.SmmuCb0Sctlr, info.SmmuCb0Fsr, info.SmmuCb0Fsynr0, info.SmmuCb0Far, info.SmmuAtsPar);
-    printf("AlwaysOn/VBIF : delta=%llu | VBIF_VER=0x%08lX | SECVID_CFG=%08lX TRUST=%08lX->%08lX\n",
-           info.AlwaysOnAfter - info.AlwaysOnBefore, info.VbifVersion, info.SecvidTrustConfig,
-           info.SecvidTrustBefore, info.SecvidTrustAfter);
-    printf("DMA PhysAddrs : PM4=0x%llX (%lu B) PFP=0x%llX (%lu B) RB=0x%llX MP=0x%llX\n",
-           info.Pm4FwPa, info.Pm4FwSize, info.PfpFwPa, info.PfpFwSize, info.RbPa, info.MemPtrsPa);
-    printf("RBBM / CP     : STAT=%08lX STAT3=%08lX INT0=%08lX AHBERR=%08lX CPINT=%08lX HWFLT=%08lX PROT=%08lX\n",
-           info.RbbmStatus, info.RbbmStatus3, info.RbbmInt0Status, info.RbbmAhbErrStatus,
-           info.CpIntStatus, info.CpHwFault, info.CpProtectStatus);
-    printf("CP Ptrs/PC    : ME_CNTL_INIT=%08lX RPTR=%lu WPTR=%lu PFP_PC=%08lX ME_PC=%08lX\n",
-           info.CpMeCntlBefore, info.CpRbRptr, info.CpRbWptr, info.CpPfpStat0, info.CpMeStat0);
-    printf("Kernel Test   : Expected=0x%08lX Actual=0x%08lX Fence=%lu\n\n",
+    printf("Ver/Stage : 0x%08lX | Stage %lu/7 (Err=%lu) | Attempt=%lu (%lu MHz)\n",
+           info.Version, info.Stage, info.LastError, info.AttemptUsed, info.MaxFreqMhz);
+    printf("SMMU CB0  : CR0=%08lX GFSR=%08lX SCTLR=%08lX FSR=%08lX FAR=0x%llX ATS=0x%llX\n",
+           info.SmmuCr0After, info.SmmuGfsr, info.SmmuCb0Sctlr, info.SmmuCb0Fsr, info.SmmuCb0Far, info.SmmuAtsPar);
+    printf("VBIF Bus  : VER=%08lX CLKON=%08lX HALT=%08lX/%08lX | AXI RdReq=%lu RdBeats=%lu WrReq=%lu TotBeats=%lu\n",
+           info.VbifVersion, info.VbifClkon, info.VbifHalt0, info.VbifHalt1,
+           info.VbifAxiRdReq, info.VbifAxiRdBeats, info.VbifAxiWrReq, info.VbifAxiTotalBeats);
+    printf("DMA/RBack : PM4=%llX(rb=%08lX) PFP=%llX(rb=%08lX) RB=%llX(rb=%08lX) RBCNTL=%08lX\n",
+           info.Pm4FwPa, info.MeBaseReadback, info.PfpFwPa, info.PfpBaseReadback,
+           info.RbPa, info.RbBaseReadback, info.RbCntlReadback);
+    printf("RBBM / CP : STAT=%08lX STAT3=%08lX INT0=%08lX CPINT=%08lX HWFLT=%08lX PROT=%08lX TRUST=%08lX->%08lX\n",
+           info.RbbmStatus, info.RbbmStatus3, info.RbbmInt0Status, info.CpIntStatus,
+           info.CpHwFault, info.CpProtectStatus, info.SecvidTrustBefore, info.SecvidTrustAfter);
+    printf("CP Ctrl   : CPCNTL=%08lX ME_CNTL=%08lX->%08lX Cyc=%lu->%lu RPTR=%lu(sh=%lu) WPTR=%lu\n",
+           info.CpCntl, info.CpMeCntlBefore, info.CpMeCntlAfter,
+           info.CpCyclesBefore, info.CpCyclesAfter, info.CpRbRptr, info.MemRptrShadow, info.CpRbWptr);
+    printf("PFP_STAT  : %08lX %08lX %08lX %08lX %08lX %08lX %08lX %08lX\n",
+           info.PfpStat[0], info.PfpStat[1], info.PfpStat[2], info.PfpStat[3],
+           info.PfpStat[4], info.PfpStat[5], info.PfpStat[6], info.PfpStat[7]);
+    printf("ME_STAT   : %08lX %08lX %08lX %08lX %08lX %08lX %08lX %08lX\n",
+           info.MeStat[0], info.MeStat[1], info.MeStat[2], info.MeStat[3],
+           info.MeStat[4], info.MeStat[5], info.MeStat[6], info.MeStat[7]);
+    printf("ROQ/UCODE : ROQ=%08lX %08lX %08lX %08lX | PFP_UC0=%08lX ME_UC0=%08lX\n",
+           info.RoqDbg[0], info.RoqDbg[1], info.RoqDbg[2], info.RoqDbg[3],
+           info.PfpUcode0, info.MeUcode0);
+    printf("SelfTest  : Expected=0x%08lX Actual=0x%08lX Fence=%lu\n\n",
            info.SelfTestExpected, info.SelfTestActual, info.SelfTestFence);
 
     if (info.Stage < 7) {
@@ -80,8 +82,6 @@ int main(void)
         CloseHandle(h);
         return 3;
     }
-    printf("IB1 BO : handle=%lu iova=0x%llX cpu=0x%llX\n", ibBo.Handle, ibBo.GpuIova, ibBo.CpuUserVa);
-    printf("DST BO : handle=%lu iova=0x%llX cpu=0x%llX\n", dstBo.Handle, dstBo.GpuIova, dstBo.CpuUserVa);
 
     volatile ULONG *ib  = (volatile ULONG *)(ULONG_PTR)ibBo.CpuUserVa;
     volatile ULONG *dst = (volatile ULONG *)(ULONG_PTR)dstBo.CpuUserVa;
