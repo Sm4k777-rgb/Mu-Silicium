@@ -188,5 +188,21 @@ fd_d3dkmt_wgl_present(struct pipe_screen *screen,
             "targets/wgl/meson.build link gdi32",
         )
 
+    # 7. src/util/u_math.c: clang-cl on AArch64 defines _MSC_VER but doesn't expose
+    #    MSVC's ARM64_FPCR macro without <arm64intr.h>; use inline asm mrs/msr fpcr.
+    u_math_c = mesa / "src/util/u_math.c"
+    u_math_text = u_math_c.read_text(encoding="utf-8")
+    if "#elif DETECT_CC_MSVC\n      fpstate = (unsigned)_ReadStatusReg(ARM64_FPCR);" in u_math_text:
+        u_math_text = u_math_text.replace(
+            "#elif DETECT_CC_MSVC\n      fpstate = (unsigned)_ReadStatusReg(ARM64_FPCR);",
+            "#elif DETECT_CC_MSVC && !defined(__clang__)\n      fpstate = (unsigned)_ReadStatusReg(ARM64_FPCR);",
+        )
+        u_math_text = u_math_text.replace(
+            "#elif DETECT_CC_MSVC\n      _WriteStatusReg(ARM64_FPCR, fpstate);",
+            "#elif DETECT_CC_MSVC && !defined(__clang__)\n      _WriteStatusReg(ARM64_FPCR, fpstate);",
+        )
+        u_math_c.write_text(u_math_text, encoding="utf-8")
+        print(f"Patched {u_math_c} (AArch64 clang-cl mrs/msr fpcr)")
+
 if __name__ == "__main__":
     main()
