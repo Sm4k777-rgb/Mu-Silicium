@@ -233,6 +233,9 @@ typedef struct _SANTONI_DEVICE_CONTEXT {
     BOOLEAN                     SourceVisible;
     BOOLEAN                     FullscreenPresent;
     BOOLEAN                     Started;
+    BOOLEAN                     HasInterrupt;
+    ULONG                       DiagStep;
+    LONG                        DiagSyncSt;
 
     // PMI8950 WLED4 & FLASH_LED SPMI state
     KSPIN_LOCK                  WledLock;
@@ -315,17 +318,33 @@ static VOID SantoniReadBootGuard(PULONG OutForceKmdod, PULONG OutBootStrikes)
         NULL);
 }
 
-static VOID SantoniWriteBootStrikes(ULONG Strikes)
+static VOID SantoniDiagWriteDword(PCWSTR Name, ULONG Value)
 {
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
     (VOID)RtlCreateRegistryKey(RTL_REGISTRY_SERVICES, L"SantoniDisplay\\Parameters");
     (VOID)RtlWriteRegistryValue(
         RTL_REGISTRY_SERVICES,
         L"SantoniDisplay\\Parameters",
-        L"BootStrikes",
+        Name,
         REG_DWORD,
-        &Strikes,
-        sizeof(Strikes));
+        &Value,
+        sizeof(Value));
+}
+
+static VOID SantoniDiagMark(PSANTONI_DEVICE_CONTEXT Ctx, ULONG Bit)
+{
+    ULONG prev;
+    if (!Ctx) return;
+    prev = Ctx->DiagStep;
+    Ctx->DiagStep |= Bit;
+    if (Ctx->DiagStep != prev && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        SantoniDiagWriteDword(L"DiagStep", Ctx->DiagStep);
+    }
+}
+
+static VOID SantoniWriteBootStrikes(ULONG Strikes)
+{
+    SantoniDiagWriteDword(L"BootStrikes", Strikes);
 }
 
 // ============================================================================
@@ -1310,6 +1329,27 @@ static BOOLEAN SantoniNotifySyncRoutine(PVOID Context)
     return TRUE;
 }
 
+static VOID SantoniDispatchNotify(PSANTONI_DEVICE_CONTEXT Ctx, SANTONI_SYNC_NOTIFY *Notify)
+{
+    BOOLEAN bRet = FALSE;
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+
+    if (Ctx->HasInterrupt) {
+        st = Ctx->DxgkInterface.DxgkCbSynchronizeExecution(
+            Ctx->DxgkDeviceHandle, SantoniNotifySyncRoutine, Notify, 0, &bRet);
+        Ctx->DiagSyncSt = (LONG)st;
+        if (NT_SUCCESS(st)) return;
+    }
+
+    // Safe fallback if no hardware interrupt was connected on ACPI\SANT0505
+    {
+        KIRQL oldIrql;
+        KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
+        SantoniNotifySyncRoutine(Notify);
+        KeLowerIrql(oldIrql);
+    }
+}
+
 static VOID SantoniNotifyDmaCompleted(
     PSANTONI_DEVICE_CONTEXT Ctx,
     UINT FenceId,
@@ -1319,7 +1359,6 @@ static VOID SantoniNotifyDmaCompleted(
     UINT64 MFenceValue)
 {
     SANTONI_SYNC_NOTIFY n;
-    BOOLEAN bRet = FALSE;
 
     RtlZeroMemory(&n, sizeof(n));
     n.Ctx = Ctx;
@@ -1332,8 +1371,7 @@ static VOID SantoniNotifyDmaCompleted(
     n.Interrupt.DmaCompleted.NodeOrdinal = NodeOrdinal;
     n.Interrupt.DmaCompleted.EngineOrdinal = EngineOrdinal;
 
-    Ctx->DxgkInterface.DxgkCbSynchronizeExecution(
-        Ctx->DxgkDeviceHandle, SantoniNotifySyncRoutine, &n, 0, &bRet);
+    SantoniDispatchNotify(Ctx, &n);
 }
 
 static VOID SantoniWakeFlipDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
@@ -1442,12 +1480,11 @@ static VOID SantoniFlipThreadProc(PVOID Context)
             // Scan out any pending flip BEFORE reporting CRTC_VSYNC!
             SantoniScanoutPrimary(ctx);
 
-            // Report CRTC_VSYNC with the displayed primary address so dxgkrnl retires flips!
-            {
+            // Report CRTC_VSYNC ONLY once StartDevice finished and VSync is enabled!
+            if (ctx->Started && InterlockedOr(&ctx->VSyncEnabled, 0) != 0) {
                 KIRQL irql;
                 PHYSICAL_ADDRESS dispAddr;
                 SANTONI_SYNC_NOTIFY n;
-                BOOLEAN bRet = FALSE;
 
                 KeAcquireSpinLock(&ctx->FlipLock, &irql);
                 dispAddr = (ctx->DisplayedAddr.QuadPart != 0) ? ctx->DisplayedAddr : ctx->ActivePrimaryAddr;
@@ -1459,16 +1496,15 @@ static VOID SantoniFlipThreadProc(PVOID Context)
                 n.Interrupt.CrtcVsync.VidPnTargetId = SANTONI_CHILD_UID;
                 n.Interrupt.CrtcVsync.PhysicalAddress = dispAddr;
 
-                ctx->DxgkInterface.DxgkCbSynchronizeExecution(
-                    ctx->DxgkDeviceHandle, SantoniNotifySyncRoutine, &n, 0, &bRet);
-            }
+                SantoniDispatchNotify(ctx, &n);
 
-            // Boot-Safe Guard: once WDDM 2.2 desktop has run cleanly for 15 seconds, clear BootStrikes!
-            if (!ctx->BootStrikesCleared) {
-                LONG ticks = InterlockedIncrement(&ctx->VSyncTickCount);
-                if (ticks >= SANTONI_HEALTHY_VSYNC_TICKS) {
-                    ctx->BootStrikesCleared = TRUE;
-                    SantoniWriteBootStrikes(0);
+                // Boot-Safe Guard: once WDDM 2.2 desktop has run cleanly for 15 seconds, clear BootStrikes!
+                if (!ctx->BootStrikesCleared) {
+                    LONG ticks = InterlockedIncrement(&ctx->VSyncTickCount);
+                    if (ticks >= SANTONI_HEALTHY_VSYNC_TICKS) {
+                        ctx->BootStrikesCleared = TRUE;
+                        SantoniWriteBootStrikes(0);
+                    }
                 }
             }
         } else {
@@ -1569,6 +1605,7 @@ static NTSTATUS APIENTRY SantoniAddDevice(
     ctx->WddmMode = g_WddmMode;
     ctx->CurrentRotation = D3DKMDT_VPPR_IDENTITY;
     ctx->SourceVisible = TRUE;
+    if (ctx->WddmMode) SantoniDiagMark(ctx, 0x0004UL);
     *MiniportDeviceContext = ctx;
     return STATUS_SUCCESS;
 }
@@ -1582,6 +1619,7 @@ static NTSTATUS APIENTRY SantoniStartDevice(
 {
     PSANTONI_DEVICE_CONTEXT ctx = (PSANTONI_DEVICE_CONTEXT)MiniportDeviceContext;
     DXGK_DISPLAY_INFORMATION dispInfo;
+    DXGK_DEVICE_INFO devInfo;
     NTSTATUS status;
 
     if (!ctx || !DxgkStartInfo || !DxgkInterface || !NumberOfVideoPresentSources || !NumberOfChildren) {
@@ -1591,6 +1629,33 @@ static NTSTATUS APIENTRY SantoniStartDevice(
     ctx->StartInfo = *DxgkStartInfo;
     ctx->DxgkInterface = *DxgkInterface;
     ctx->DxgkDeviceHandle = DxgkInterface->DeviceHandle;
+    if (ctx->WddmMode) SantoniDiagMark(ctx, 0x0008UL);
+
+    // Inspect assigned PnP/ACPI resources (check if CmResourceTypeInterrupt is present)
+    ctx->HasInterrupt = FALSE;
+    RtlZeroMemory(&devInfo, sizeof(devInfo));
+    if (NT_SUCCESS(ctx->DxgkInterface.DxgkCbGetDeviceInformation(ctx->DxgkDeviceHandle, &devInfo)) &&
+        devInfo.TranslatedResourceList != NULL) {
+        PCM_RESOURCE_LIST rl = devInfo.TranslatedResourceList;
+        ULONG resCount = 0;
+        ULONG i, j;
+        for (i = 0; i < rl->Count; i++) {
+            PCM_PARTIAL_RESOURCE_LIST prl = &rl->List[i].PartialResourceList;
+            resCount += prl->Count;
+            for (j = 0; j < prl->Count; j++) {
+                if (prl->PartialDescriptors[j].Type == CmResourceTypeInterrupt) {
+                    ctx->HasInterrupt = TRUE;
+                }
+            }
+        }
+        if (ctx->WddmMode) {
+            SantoniDiagWriteDword(L"DiagHasIrq", ctx->HasInterrupt ? 1UL : 0UL);
+            SantoniDiagWriteDword(L"DiagResCount", resCount);
+        }
+    } else if (ctx->WddmMode) {
+        SantoniDiagWriteDword(L"DiagHasIrq", 0UL);
+        SantoniDiagWriteDword(L"DiagResCount", 0xFFFFFFFFUL);
+    }
 
     RtlZeroMemory(&dispInfo, sizeof(dispInfo));
     status = ctx->DxgkInterface.DxgkCbAcquirePostDisplayOwnership(ctx->DxgkDeviceHandle, &dispInfo);
@@ -1632,6 +1697,7 @@ static NTSTATUS APIENTRY SantoniStartDevice(
     }
 
     ctx->Started = TRUE;
+    if (ctx->WddmMode) SantoniDiagMark(ctx, 0x0010UL);
     *NumberOfVideoPresentSources = 1;
     *NumberOfChildren = 1;
     return STATUS_SUCCESS;
@@ -1642,6 +1708,10 @@ static NTSTATUS APIENTRY SantoniStopDevice(_In_ PVOID MiniportDeviceContext)
     PSANTONI_DEVICE_CONTEXT ctx = (PSANTONI_DEVICE_CONTEXT)MiniportDeviceContext;
     if (!ctx) return STATUS_SUCCESS;
 
+    if (ctx->WddmMode) {
+        SantoniDiagMark(ctx, 0x4000UL);
+        SantoniDiagWriteDword(L"DiagSyncSt", (ULONG)ctx->DiagSyncSt);
+    }
     ctx->Started = FALSE;
     if (ctx->WddmMode) {
         SantoniStopWddmRuntime(ctx);
@@ -1730,7 +1800,14 @@ static NTSTATUS APIENTRY SantoniQueryChildStatus(
         case StatusRotation:
             ChildStatus->Rotation.Angle = 0;
             return STATUS_SUCCESS;
+        case DXGKQAITYPE_NUMPOWERCOMPONENTS:
+        {
+            if (pArg->OutputDataSize < sizeof(UINT)) return STATUS_BUFFER_TOO_SMALL;
+            *(UINT *)pArg->pOutputData = 0;
+            return STATUS_SUCCESS;
+        }
         default:
+            SantoniDiagWriteDword(L"DiagQaiUnsup", (ULONG)pArg->Type);
             return STATUS_NOT_SUPPORTED;
     }
 }
@@ -1851,6 +1928,7 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
     }
 
     // Full WDDM 2.2 QueryAdapterInfo
+    SantoniDiagWriteDword(L"DiagLastQai", (ULONG)pArg->Type);
     switch (pArg->Type) {
         case DXGKQAITYPE_UMDRIVERPRIVATE:
         {
@@ -1864,6 +1942,7 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
         {
             DXGK_DRIVERCAPS *caps = (DXGK_DRIVERCAPS *)pArg->pOutputData;
             if (pArg->OutputDataSize == 0) return STATUS_BUFFER_TOO_SMALL;
+            SantoniDiagMark(ctx, 0x0020UL);
             RtlZeroMemory(caps, pArg->OutputDataSize);
             caps->WDDMVersion = DXGKDDI_WDDMv2_2;
             // CRITICAL: Keep all VidMm system pages < 4 GB for Adreno 505 32-bit SMMU OAS!
@@ -1872,8 +1951,6 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
             caps->MemoryManagementCaps.GpuMmuSupported = 1;
             caps->MemoryManagementCaps.SectionBackedPrimary = 1;
             caps->FlipCaps.FlipOnVSyncMmIo = 1;
-            caps->FlipCaps.FlipImmediateMmIo = 1;
-            caps->FlipCaps.FlipIndependent = 1;
             caps->MaxQueuedFlipOnVSync = 1;
             caps->PresentationCaps.AlignmentShift = 2;
             caps->PresentationCaps.NoScreenToScreenBlt = 1;
@@ -1885,16 +1962,15 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
             caps->PresentationCaps.NoSameBitmapStretchBlt = 1;
             caps->PresentationCaps.NoSameBitmapOverlappedStretchBlt = 1;
             caps->PresentationCaps.NoSameBitmapTransparentBlt = 1;
-            caps->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
-            caps->PreemptionCaps.ComputePreemptionGranularity  = D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
+            caps->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_NONE;
+            caps->PreemptionCaps.ComputePreemptionGranularity  = D3DKMDT_COMPUTE_PREEMPTION_NONE;
             caps->SchedulingCaps.MultiEngineAware = 1;
             caps->SchedulingCaps.PreemptionAware = 1;
-            caps->SchedulingCaps.LowIrqlPreemptCommand = 1;
             caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
             caps->SupportNonVGA = 1;
             caps->SupportDirectFlip = 0;
-            caps->SupportSmoothRotation = 1;
-            caps->SupportPerEngineTDR = 1;
+            caps->SupportSmoothRotation = 0;
+            caps->SupportPerEngineTDR = 0;
             return STATUS_SUCCESS;
         }
         case DXGKQAITYPE_QUERYSEGMENT3:
@@ -1923,6 +1999,7 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
             DXGK_QUERYSEGMENTOUT4 *seg;
             DXGK_SEGMENTDESCRIPTOR4 *desc;
             if (pArg->OutputDataSize < sizeof(DXGK_QUERYSEGMENTOUT4)) return STATUS_BUFFER_TOO_SMALL;
+            SantoniDiagMark(ctx, 0x0040UL);
             seg = (DXGK_QUERYSEGMENTOUT4 *)pArg->pOutputData;
             if (seg->NbSegment == 0 || seg->pSegmentDescriptor == NULL) {
                 seg->NbSegment = 1;
@@ -1968,6 +2045,7 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
                 pArg->OutputDataSize < RTL_SIZEOF_THROUGH_FIELD(DXGK_PHYSICALADAPTERCAPS, Flags)) {
                 return STATUS_BUFFER_TOO_SMALL;
             }
+            SantoniDiagMark(ctx, 0x0100UL);
             pcaps = (DXGK_PHYSICALADAPTERCAPS *)pArg->pOutputData;
             RtlZeroMemory(pcaps, pArg->OutputDataSize);
             pcaps->NumExecutionNodes = 1;
@@ -1989,6 +2067,7 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
         {
             DXGK_GPUMMUCAPS *mmu;
             if (pArg->OutputDataSize < sizeof(DXGK_GPUMMUCAPS)) return STATUS_BUFFER_TOO_SMALL;
+            SantoniDiagMark(ctx, 0x0080UL);
             mmu = (DXGK_GPUMMUCAPS *)pArg->pOutputData;
             RtlZeroMemory(mmu, sizeof(*mmu));
             mmu->ExplicitPageTableInvalidation = 1;
@@ -2019,7 +2098,14 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
             desc->PageTableAlignmentInBytes = SANTONI_WDDM2_PT_SIZE;
             return STATUS_SUCCESS;
         }
+        case DXGKQAITYPE_NUMPOWERCOMPONENTS:
+        {
+            if (pArg->OutputDataSize < sizeof(UINT)) return STATUS_BUFFER_TOO_SMALL;
+            *(UINT *)pArg->pOutputData = 0;
+            return STATUS_SUCCESS;
+        }
         default:
+            SantoniDiagWriteDword(L"DiagQaiUnsup", (ULONG)pArg->Type);
             return STATUS_NOT_SUPPORTED;
     }
 }
@@ -2088,7 +2174,14 @@ static NTSTATUS APIENTRY SantoniGetStandardAllocationDriverData(
             h   = pArg->pCreateGdiSurfaceData->Height;
             fmt = pArg->pCreateGdiSurfaceData->Format;
             break;
+        case DXGKQAITYPE_NUMPOWERCOMPONENTS:
+        {
+            if (pArg->OutputDataSize < sizeof(UINT)) return STATUS_BUFFER_TOO_SMALL;
+            *(UINT *)pArg->pOutputData = 0;
+            return STATUS_SUCCESS;
+        }
         default:
+            SantoniDiagWriteDword(L"DiagQaiUnsup", (ULONG)pArg->Type);
             return STATUS_NOT_SUPPORTED;
     }
 
@@ -2321,6 +2414,7 @@ static NTSTATUS APIENTRY SantoniOpenAllocation(
 
     if (!dev || dev->Magic != SANTONI_DEV_MAGIC || !pArg) return STATUS_INVALID_PARAMETER;
     ctx = dev->Adapter;
+    SantoniDiagMark(ctx, 0x1000UL);
 
     for (i = 0; i < pArg->NumAllocations; i++) {
         DXGK_OPENALLOCATIONINFO *oi = &pArg->pOpenAllocation[i];
@@ -2531,7 +2625,14 @@ static NTSTATUS APIENTRY SantoniBuildPagingBuffer(
         case DXGK_OPERATION_VIRTUAL_FILL:
         case DXGK_OPERATION_INIT_CONTEXT_RESOURCE:
             return STATUS_SUCCESS;
+        case DXGKQAITYPE_NUMPOWERCOMPONENTS:
+        {
+            if (pArg->OutputDataSize < sizeof(UINT)) return STATUS_BUFFER_TOO_SMALL;
+            *(UINT *)pArg->pOutputData = 0;
+            return STATUS_SUCCESS;
+        }
         default:
+            SantoniDiagWriteDword(L"DiagQaiUnsup", (ULONG)pArg->Type);
             return STATUS_NOT_SUPPORTED;
     }
 }
@@ -2546,6 +2647,7 @@ static NTSTATUS APIENTRY SantoniCreateDevice(_In_ CONST HANDLE hAdapter, _Inout_
     if (!dev) return STATUS_NO_MEMORY;
     dev->Magic   = SANTONI_DEV_MAGIC;
     dev->Adapter = ctx;
+    SantoniDiagMark(ctx, 0x0800UL);
     pArg->hDevice = dev;
     return STATUS_SUCCESS;
 }
@@ -2637,6 +2739,7 @@ static NTSTATUS APIENTRY SantoniPresent(_In_ CONST HANDLE hContext, _Inout_ DXGK
 
     if (!dev || dev->Magic != SANTONI_DEV_MAGIC || !pArg) return STATUS_INVALID_PARAMETER;
     ctx = dev->Adapter;
+    SantoniDiagMark(ctx, 0x1000UL);
 
     if (pArg->pDmaBufferPrivateData && pArg->DmaBufferPrivateDataSize >= sizeof(SANTONI_PAGING_PRIV)) {
         RtlZeroMemory(pArg->pDmaBufferPrivateData, sizeof(SANTONI_PAGING_PRIV));
@@ -2827,7 +2930,37 @@ static NTSTATUS APIENTRY SantoniControlInterrupt(
     PSANTONI_DEVICE_CONTEXT ctx = (PSANTONI_DEVICE_CONTEXT)hAdapter;
     if (ctx && InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
         InterlockedExchange(&ctx->VSyncEnabled, EnableInterrupt ? 1L : 0L);
+        if (EnableInterrupt) SantoniDiagMark(ctx, 0x0400UL);
     }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SantoniControlInterrupt2(
+    _In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_CONTROLINTERRUPT2 InterruptControl)
+{
+    PSANTONI_DEVICE_CONTEXT ctx = (PSANTONI_DEVICE_CONTEXT)hAdapter;
+    if (ctx && InterruptControl.InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
+        BOOLEAN en = (InterruptControl.CrtcVsyncState == DXGK_CRTC_VSYNC_STATE_ENABLE);
+        InterlockedExchange(&ctx->VSyncEnabled, en ? 1L : 0L);
+        if (en) SantoniDiagMark(ctx, 0x0400UL);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SantoniQueryDependentEngineGroup(
+    _In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYDEPENDENTENGINEGROUP *pArg)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (!pArg) return STATUS_INVALID_PARAMETER;
+    pArg->DependentNodeOrdinalMask = (1ULL << pArg->NodeOrdinal);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SantoniFormatHistoryBuffer(
+    _In_ CONST HANDLE hContext, _In_ DXGKARG_FORMATHISTORYBUFFER *pArg)
+{
+    UNREFERENCED_PARAMETER(hContext);
+    UNREFERENCED_PARAMETER(pArg);
     return STATUS_SUCCESS;
 }
 
@@ -2875,7 +3008,6 @@ static NTSTATUS APIENTRY SantoniPreemptCommand(
 {
     PSANTONI_DEVICE_CONTEXT ctx = (PSANTONI_DEVICE_CONTEXT)hAdapter;
     SANTONI_SYNC_NOTIFY n;
-    BOOLEAN bRet = FALSE;
     if (!ctx || !pArg) return STATUS_SUCCESS;
 
     RtlZeroMemory(&n, sizeof(n));
@@ -2886,8 +3018,7 @@ static NTSTATUS APIENTRY SantoniPreemptCommand(
     n.Interrupt.DmaPreempted.NodeOrdinal          = pArg->NodeOrdinal;
     n.Interrupt.DmaPreempted.EngineOrdinal        = pArg->EngineOrdinal;
 
-    ctx->DxgkInterface.DxgkCbSynchronizeExecution(
-        ctx->DxgkDeviceHandle, SantoniNotifySyncRoutine, &n, 0, &bRet);
+    SantoniDispatchNotify(ctx, &n);
     return STATUS_SUCCESS;
 }
 
@@ -3579,10 +3710,13 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
 
     // Arm boot-safe strike counter (cleared to 0 automatically after 15s of healthy VSyncs)
     SantoniWriteBootStrikes(bootStrikes + 1UL);
+    SantoniDiagWriteDword(L"DiagVer", 0x00020001UL);
+    SantoniDiagWriteDword(L"DiagStep", 0x0001UL);
     g_WddmMode = TRUE;
 
     {
         DRIVER_INITIALIZATION_DATA wddmInit;
+        NTSTATUS initSt;
         RtlZeroMemory(&wddmInit, sizeof(wddmInit));
         wddmInit.Version                                         = DXGKDDI_INTERFACE_VERSION_WDDM2_2;
         wddmInit.DxgkDdiAddDevice                                = SantoniAddDevice;
@@ -3629,14 +3763,17 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         // Scheduler, VSync, Preemption, TDR & WDDM 2.0 Mandatory Power/Clock DDIs
         wddmInit.DxgkDdiGetNodeMetadata                          = SantoniGetNodeMetadata;
         wddmInit.DxgkDdiControlInterrupt                         = SantoniControlInterrupt;
+        wddmInit.DxgkDdiControlInterrupt2                        = SantoniControlInterrupt2;
         wddmInit.DxgkDdiGetScanLine                              = SantoniGetScanLine;
         wddmInit.DxgkDdiCalibrateGpuClock                        = SantoniCalibrateGpuClock;
         wddmInit.DxgkDdiSetStablePowerState                      = SantoniSetStablePowerState;
+        wddmInit.DxgkDdiFormatHistoryBuffer                      = SantoniFormatHistoryBuffer;
         wddmInit.DxgkDdiQueryCurrentFence                        = SantoniQueryCurrentFence;
         wddmInit.DxgkDdiPreemptCommand                           = SantoniPreemptCommand;
         wddmInit.DxgkDdiResetFromTimeout                         = SantoniResetFromTimeout;
         wddmInit.DxgkDdiRestartFromTimeout                       = SantoniRestartFromTimeout;
         wddmInit.DxgkDdiCollectDbgInfo                           = SantoniCollectDbgInfo;
+        wddmInit.DxgkDdiQueryDependentEngineGroup                = SantoniQueryDependentEngineGroup;
         wddmInit.DxgkDdiQueryEngineStatus                        = SantoniQueryEngineStatus;
         wddmInit.DxgkDdiResetEngine                              = SantoniResetEngine;
         wddmInit.DxgkDdiCancelCommand                            = SantoniCancelCommand;
@@ -3657,6 +3794,9 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         wddmInit.DxgkDdiSystemDisplayEnable                      = SantoniSystemDisplayEnable;
         wddmInit.DxgkDdiSystemDisplayWrite                       = SantoniSystemDisplayWrite;
 
-        return DxgkInitialize(DriverObject, RegistryPath, &wddmInit);
+        initSt = DxgkInitialize(DriverObject, RegistryPath, &wddmInit);
+        SantoniDiagWriteDword(L"DiagDxgkInit", (ULONG)initSt);
+        if (NT_SUCCESS(initSt)) SantoniDiagWriteDword(L"DiagStep", 0x0003UL);
+        return initSt;
     }
 }

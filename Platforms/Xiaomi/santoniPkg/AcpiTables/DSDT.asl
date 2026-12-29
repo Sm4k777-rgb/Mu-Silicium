@@ -515,9 +515,10 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
             }
         }
 
-        // Qualcomm MDSS / Adreno 505 Display Controller (KMDOD + PMI8950 WLED Backlight)
+        // Qualcomm MDSS / Adreno 505 Display Controller (WDDM 2.2 + PMI8950 WLED Backlight)
         // - Memory[0]: MDSS / MDP5 registers (0x01A00000, 0xA0000)
         // - Memory[1]: SPMI PMIC Arbiter v2 Channels (0x02400000, 0x800000)
+        // - Interrupt[0]: Adreno 505 KGSL-3D0 GIC_SPI 33 -> GSIV 65 (required by WDDM 2.2 dxgkrnl)
         Device (GPU0)
         {
             Name (_HID, "SANT0505")
@@ -528,6 +529,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "QCOM  ", "QSW8940 ", 3)
             {
                 Memory32Fixed (ReadWrite, 0x01A00000, 0x000A0000)
                 Memory32Fixed (ReadWrite, 0x02400000, 0x00800000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Shared, ,, ) { 65 }
             })
 
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
