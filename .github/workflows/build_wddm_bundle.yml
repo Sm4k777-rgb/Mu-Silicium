@@ -1,0 +1,121 @@
+name: Package & Sign Santoni WDDM 2.2 3D GPU Bundle (ARM64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  package-wddm-bundle:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Mu-Silicium
+        uses: actions/checkout@v4
+
+      - name: Setup NuGet
+        uses: NuGet/setup-nuget@v2
+
+      - name: Download WDK ARM64 for inf2cat & signtool
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path packages | Out-Null
+          nuget install Microsoft.Windows.WDK.ARM64 -Version 10.0.26100.3323 -OutputDirectory packages -NonInteractive
+
+      - name: Download Latest Green Display, GPU & Mesa3D Artifacts
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dl\display, dl\gpu, dl\mesa | Out-Null
+
+          $dispRun = gh run list --workflow build_display_driver.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId'
+          $gpuRun  = gh run list --workflow build_gpu_driver.yml     --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId'
+          $mesaRun = gh run list --workflow build_mesa_freedreno.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId'
+
+          Write-Host "Display run : $dispRun"
+          Write-Host "GPU run     : $gpuRun"
+          Write-Host "Mesa3D run  : $mesaRun"
+
+          if (-not $dispRun -or -not $gpuRun -or -not $mesaRun) {
+            throw "One or more upstream workflows do not have a successful run on main!"
+          }
+
+          gh run download $dispRun -n SantoniDisplay-ARM64    -D dl\display
+          gh run download $gpuRun  -n SantoniGpu-ARM64        -D dl\gpu
+          gh run download $mesaRun -n SantoniGpu-Mesa3D-ARM64 -D dl\mesa
+
+      - name: Build Catalog (inf2cat) & Sign Unified WDDM 2.2 Driver Bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $inf2cat = (Get-ChildItem packages -Recurse -Filter "inf2cat.exe" | Select-Object -First 1).FullName
+          $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*\x64\*" } | Select-Object -First 1).FullName
+          if (-not $signtool) {
+            $signtool = (Get-ChildItem packages -Recurse -Filter "signtool.exe" | Select-Object -First 1).FullName
+          }
+          Write-Host "Inf2Cat : $inf2cat"
+          Write-Host "SignTool: $signtool"
+          if (-not $inf2cat -or -not $signtool) { throw "Missing inf2cat or signtool!" }
+
+          $stageInf = Join-Path $PWD "stage_inf"
+          $outDir   = Join-Path $PWD "out\SantoniGpu-WDDM"
+          New-Item -ItemType Directory -Force -Path $stageInf, $outDir | Out-Null
+
+          # Clean INF staging folder containing ONLY files declared in SantoniDisplay.inf
+          Copy-Item "Drivers\SantoniDisplay\SantoniDisplay.inf" $stageInf
+          Copy-Item "dl\display\SantoniDisplay.sys"             $stageInf
+          Copy-Item "dl\mesa\SantoniD3d10.dll"                  $stageInf
+          Copy-Item "dl\mesa\libgallium_wgl.dll"                $stageInf
+
+          # Generate ONE single test-signing certificate valid 2020..2040 for the entire bundle
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Santoni WoA Test Driver" -CertStoreLocation "Cert:\CurrentUser\My" -NotBefore (Get-Date "2020-01-01") -NotAfter (Get-Date "2040-01-01")
+          Export-Certificate -Cert $cert -FilePath "$outDir\SantoniTestCert.cer" | Out-Null
+          $pfxPass = ConvertTo-SecureString -String "santoni" -Force -AsPlainText
+          Export-PfxCertificate -Cert $cert -FilePath "$PWD\bundle_test.pfx" -Password $pfxPass | Out-Null
+
+          # Copy SantoniGpu.sys into outDir and sign ALL PE binaries FIRST before inf2cat!
+          Copy-Item "dl\gpu\SantoniGpu.sys" $outDir
+          foreach ($bin in @(
+            "$stageInf\SantoniDisplay.sys",
+            "$stageInf\SantoniD3d10.dll",
+            "$stageInf\libgallium_wgl.dll",
+            "$outDir\SantoniGpu.sys"
+          )) {
+            & $signtool sign /fd SHA256 /f "$PWD\bundle_test.pfx" /p "santoni" $bin
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed on $bin" }
+          }
+
+          # Generate SantoniDisplay.cat over the FINAL signed INF + Display + D3D10/WGL binaries
+          & $inf2cat /driver:$stageInf /os:10_VB_ARM64
+          if ($LASTEXITCODE -ne 0) { throw "inf2cat failed!" }
+
+          & $signtool sign /fd SHA256 /f "$PWD\bundle_test.pfx" /p "santoni" "$stageInf\SantoniDisplay.cat"
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed on SantoniDisplay.cat" }
+
+          # Assemble final flat user-ready folder
+          Copy-Item "$stageInf\*"                           $outDir
+          Copy-Item "dl\display\4X Flashlight.exe"          $outDir
+          Copy-Item "dl\gpu\gpu_test.exe"                   $outDir
+          Copy-Item "dl\gpu\gl_cube_test.exe"               $outDir
+          Copy-Item "Drivers\SantoniGpu\firmware\a530_pm4.fw" $outDir
+          Copy-Item "Drivers\SantoniGpu\firmware\a530_pfp.fw" $outDir
+          Copy-Item "dl\mesa\fdtest.exe"                    $outDir
+          Copy-Item "dl\mesa\opengl32.dll"                  $outDir
+          Copy-Item "dl\mesa\libEGL.dll"                    $outDir
+          Copy-Item "dl\mesa\libGLESv2.dll"                 $outDir
+          Copy-Item "Drivers\SantoniGpu\install_wddm_gpu.bat" $outDir
+          Copy-Item "Drivers\SantoniGpu\rollback_kmdod.bat"   $outDir
+
+          Get-ChildItem $outDir | Format-Table Name, Length, LastWriteTime
+
+      - name: Upload Signed Santoni WDDM 2.2 3D GPU Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: SantoniGpu-WDDM22-ARM64
+          path: out/SantoniGpu-WDDM

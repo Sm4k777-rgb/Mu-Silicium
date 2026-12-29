@@ -1,6 +1,7 @@
 ;
 ; SantoniDisplay.inf
-; WDDM 1.2 Display-Only Driver (KMDOD) for Xiaomi Redmi 4X (santoni / MSM8940)
+; Full WDDM 2.2 Display + Adreno 505 3D Driver (with KMDOD Boot-Safe Fallback)
+; for Xiaomi Redmi 4X (santoni / MSM8940) — Windows 11 ARM64
 ;
 
 [Version]
@@ -8,7 +9,7 @@ Signature   = "$Windows NT$"
 Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
-DriverVer   = 01/11/2022,1.1.2.0
+DriverVer   = 12/29/2026,2.0.0.0
 CatalogFile = SantoniDisplay.cat
 PnpLockdown = 1
 
@@ -20,6 +21,8 @@ DefaultDestDir = 13
 
 [SourceDisksFiles]
 SantoniDisplay.sys = 1,,
+SantoniD3d10.dll   = 1,,
+libgallium_wgl.dll = 1,,
 
 [Manufacturer]
 %MfgName% = SantoniModels, NTarm64
@@ -28,11 +31,27 @@ SantoniDisplay.sys = 1,,
 %DeviceDesc% = SantoniDisplay_Inst, ACPI\SANT0505
 
 [SantoniDisplay_Inst.NTarm64]
-FeatureScore = F9
+FeatureScore = F8
 CopyFiles    = SantoniDisplay_CopyFiles
+AddReg       = SantoniDisplay_UMD_Reg
 
 [SantoniDisplay_CopyFiles]
 SantoniDisplay.sys
+SantoniD3d10.dll
+libgallium_wgl.dll
+
+[SantoniDisplay_UMD_Reg]
+; D3D9 = "<>", D3D10 & D3D11 = SantoniD3d10.dll (Mesa Freedreno FD505 WDDM UMD), D3D12 = "<>"
+HKR,, UserModeDriverName,      0x00010000, "<>", "%13%\SantoniD3d10.dll", "%13%\SantoniD3d10.dll", "<>"
+HKR,, InstalledDisplayDrivers, 0x00010000, "SantoniD3d10"
+HKR,, OpenGLDriverName,        0x00010000, "%13%\libgallium_wgl.dll"
+HKR,, OpenGLVersion,           0x00010001, 1
+HKR,, OpenGLFlags,             0x00010001, 3
+HKR,, HardwareInformation.AdapterString, 0x00000000, "Qualcomm Adreno 505 (Santoni)"
+HKR,, HardwareInformation.ChipType,      0x00000000, "Qualcomm Adreno 505 (A5xx)"
+HKR,, HardwareInformation.DacType,       0x00000000, "Internal MDSS DSI"
+HKR,, HardwareInformation.BiosString,    0x00000000, "Santoni Mu-Silicium UEFI"
+HKR,, HardwareInformation.MemorySize,    0x00010001, 0x20000000
 
 [SantoniDisplay_Inst.NTarm64.Services]
 AddService = SantoniDisplay, 0x00000002, SantoniDisplay_Service
@@ -41,12 +60,13 @@ AddService = SantoniDisplay, 0x00000002, SantoniDisplay_Service
 DisplayName    = %ServiceName%
 ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
 StartType      = 3 ; SERVICE_DEMAND_START
-ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ErrorControl   = 0 ; SERVICE_ERROR_IGNORE (boot-safe!)
+LoadOrderGroup = Video
 ServiceBinary  = %13%\SantoniDisplay.sys
 
 [Strings]
 ProviderName = "Santoni WoA"
 MfgName      = "Qualcomm / Xiaomi"
-DeviceDesc   = "Qualcomm Adreno 505 / MDSS Display (Santoni)"
-ServiceName  = "Santoni Display-Only Driver (KMDOD)"
-DiskName     = "Santoni Display Driver Package"
+DeviceDesc   = "Qualcomm Adreno 505 GPU (Santoni WDDM 2.2)"
+ServiceName  = "Santoni Adreno 505 WDDM 2.2 Display Driver"
+DiskName     = "Santoni Adreno 505 WDDM 2.2 Driver Package"

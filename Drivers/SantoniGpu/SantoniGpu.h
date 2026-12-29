@@ -1,13 +1,13 @@
 //
-// SantoniGpu.h — v1.1.0
+// SantoniGpu.h — v1.2.0
 // Shared IOCTL ABI between SantoniGpu.sys (Adreno 505 / A5xx Kernel Driver)
-// and user-space clients (gpu_test.exe & Mesa Freedreno fd_kmt backend)
+// and user-space clients (gpu_test.exe, Mesa Freedreno WGL & D3D10/D3D11 UMD)
 //
 
 #pragma once
 
-#define SANTONI_GPU_DOS_NAME        L"\\DosDevices\\SantoniGpu"
-#define SANTONI_GPU_WIN32_NAME      L"\\\\.\\SantoniGpu"
+#define SANTONI_GPU_DOS_NAME            L"\\DosDevices\\SantoniGpu"
+#define SANTONI_GPU_WIN32_NAME          L"\\\\.\\SantoniGpu"
 
 #define IOCTL_SANTONI_GPU_GET_INFO      CTL_CODE(FILE_DEVICE_VIDEO, 0x901, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_SANTONI_GPU_BO_ALLOC      CTL_CODE(FILE_DEVICE_VIDEO, 0x902, METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -16,6 +16,7 @@
 #define IOCTL_SANTONI_GPU_WAIT_FENCE    CTL_CODE(FILE_DEVICE_VIDEO, 0x905, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_SANTONI_GPU_GET_TIMESTAMP CTL_CODE(FILE_DEVICE_VIDEO, 0x906, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_SANTONI_GPU_GET_FENCE     CTL_CODE(FILE_DEVICE_VIDEO, 0x907, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_SANTONI_GPU_BO_IMPORT_UVA CTL_CODE(FILE_DEVICE_VIDEO, 0x908, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define SANTONI_GPU_MAX_SUBMIT_CMDS 256
 
@@ -103,7 +104,16 @@ typedef struct _SANTONI_GPU_INFO {
     ULONG     SelfTestExpected; // 0xC0FFEE01
     ULONG     SelfTestActual;   // Must equal 0xC0FFEE01!
     ULONG     SelfTestFence;    // Must equal 1!
+    ULONG     ReservedDiag;
+    ULONGLONG SmmuL3AtsPar;     // Hardware ATS1PR verification of L1->L2->L3 4KB map
 } SANTONI_GPU_INFO;
+
+typedef struct _SANTONI_GPU_BO_IMPORT_UVA_REQ {
+    ULONGLONG UserVa;           // Page-aligned user VA (e.g., WDDM Lock2 MmWriteCombined VA)
+    ULONGLONG Size;             // Byte size (rounded up to 4 KB)
+    ULONG     Flags;
+    ULONG     Reserved;
+} SANTONI_GPU_BO_IMPORT_UVA_REQ;
 
 typedef struct _SANTONI_GPU_BO_ALLOC_REQ {
     ULONGLONG Size;

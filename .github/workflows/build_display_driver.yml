@@ -111,14 +111,11 @@ jobs:
           $pfxPass = ConvertTo-SecureString -String "santoni" -Force -AsPlainText
           Export-PfxCertificate -Cert $cert -FilePath "$PWD\test.pfx" -Password $pfxPass | Out-Null
 
-          if ($inf2cat) {
-            & $inf2cat /driver:"$outDir" /os:10_VB_ARM64 /verbose
-          }
+          # Note: SantoniDisplay.inf references SantoniD3d10.dll & libgallium_wgl.dll
+          # (built by build_mesa_freedreno.yml), so catalog signing of the combined WDDM
+          # bundle is done by build_wddm_bundle.yml. Here we test-sign SantoniDisplay.sys directly.
           if ($signtool) {
             & $signtool sign /fd SHA256 /f "$PWD\test.pfx" /p "santoni" "$outDir\SantoniDisplay.sys"
-            if (Test-Path "$outDir\SantoniDisplay.cat") {
-              & $signtool sign /fd SHA256 /f "$PWD\test.pfx" /p "santoni" "$outDir\SantoniDisplay.cat"
-            }
           }
 
           Get-ChildItem $outDir

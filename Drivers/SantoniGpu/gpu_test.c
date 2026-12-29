@@ -20,7 +20,7 @@ static ULONG Pkt7(UCHAR Opcode, ULONG Cnt)
 
 int main(void)
 {
-    printf("=== Santoni Adreno 505 GPU Tester (v1.0.3) ===\n\n");
+    printf("=== Santoni Adreno 505 GPU Tester (v1.2.0) ===\n\n");
 
     HANDLE h = CreateFileW(SANTONI_GPU_WIN32_NAME, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
@@ -39,8 +39,9 @@ int main(void)
 
     printf("Ver/Stage : 0x%08lX | Stage %lu/7 (Err=%lu) | Attempt=%lu (%lu MHz)\n",
            info.Version, info.Stage, info.LastError, info.AttemptUsed, info.MaxFreqMhz);
-    printf("SMMU CB0  : CR0=%08lX GFSR=%08lX SCTLR=%08lX FSR=%08lX FAR=0x%llX ATS=0x%llX\n",
-           info.SmmuCr0After, info.SmmuGfsr, info.SmmuCb0Sctlr, info.SmmuCb0Fsr, info.SmmuCb0Far, info.SmmuAtsPar);
+    printf("SMMU CB0  : CR0=%08lX GFSR=%08lX SCTLR=%08lX FSR=%08lX FAR=0x%llX ATS=0x%llX L3_ATS=0x%llX\n",
+           info.SmmuCr0After, info.SmmuGfsr, info.SmmuCb0Sctlr, info.SmmuCb0Fsr, info.SmmuCb0Far,
+           info.SmmuAtsPar, info.SmmuL3AtsPar);
     printf("VBIF Bus  : VER=%08lX CLKON=%08lX HALT=%08lX/%08lX | AXI RdReq=%lu RdBeats=%lu WrReq=%lu TotBeats=%lu\n",
            info.VbifVersion, info.VbifClkon, info.VbifHalt0, info.VbifHalt1,
            info.VbifAxiRdReq, info.VbifAxiRdBeats, info.VbifAxiWrReq, info.VbifAxiTotalBeats);
@@ -108,6 +109,7 @@ int main(void)
         return 4;
     }
 
+    int exitCode = 5;
     SANTONI_GPU_WAIT_FENCE_REQ wReq = { sRsp.Fence, 1000 };
     if (!DeviceIoControl(h, IOCTL_SANTONI_GPU_WAIT_FENCE, &wReq, sizeof(wReq), NULL, 0, &ret, NULL)) {
         printf("[FAIL] WaitFence(%lu) timed out (err=%lu)\n", sRsp.Fence, GetLastError());
@@ -115,7 +117,30 @@ int main(void)
         printf("IB1 Fence %lu completed! dst[0]=0x%08lX dst[1]=0x%08lX\n", sRsp.Fence, dst[0], dst[1]);
         if (dst[0] == 0xDEADBEEFUL && dst[1] == 0x1337CAFEUL) {
             printf("\n*** 100%% SUCCESS! USER-SPACE PM4 IB1 EXECUTED ON REAL ADRENO 505 GPU! ***\n");
-            printf("*** READY FOR STAGE 2: MESA FREEDRENO 3D OPENGL / DIRECTX ACCELERATION! ***\n");
+            // Also verify SMMU L1->L2->L3 4 KB UVA import (zero-copy WDDM surface path)
+            SANTONI_GPU_BO_IMPORT_UVA_REQ iReq = { dstBo.CpuUserVa, 4096, 0, 0 };
+            SANTONI_GPU_BO_ALLOC_RSP impBo = { 0 };
+            if (DeviceIoControl(h, IOCTL_SANTONI_GPU_BO_IMPORT_UVA, &iReq, sizeof(iReq), &impBo, sizeof(impBo), &ret, NULL)) {
+                dst[2] = 0x00000000UL;
+                ib[0] = Pkt7(0x3D, 3);
+                ib[1] = (ULONG)((impBo.GpuIova + 8ULL) & 0xFFFFFFFFULL);
+                ib[2] = (ULONG)((impBo.GpuIova + 8ULL) >> 32);
+                ib[3] = 0x5A170505UL;
+                sReq.NrCmds = 1;
+                sReq.Cmds[0].Iova = ibBo.GpuIova; sReq.Cmds[0].SizeDw = 4; sReq.Cmds[0].BoHandle = ibBo.Handle;
+                if (DeviceIoControl(h, IOCTL_SANTONI_GPU_SUBMIT, &sReq, sizeof(sReq), &sRsp, sizeof(sRsp), &ret, NULL)) {
+                    wReq.Fence = sRsp.Fence;
+                    if (DeviceIoControl(h, IOCTL_SANTONI_GPU_WAIT_FENCE, &wReq, sizeof(wReq), NULL, 0, &ret, NULL)) {
+                        printf("SMMU L3 UVA Import (IOVA=0x%llX): dst[2]=0x%08lX (%s)\n",
+                               impBo.GpuIova, dst[2], dst[2] == 0x5A170505UL ? "PASS!" : "MISMATCH");
+                        if (dst[2] == 0x5A170505UL) exitCode = 0;
+                    }
+                }
+                SANTONI_GPU_BO_FREE_REQ fImp = { impBo.Handle };
+                DeviceIoControl(h, IOCTL_SANTONI_GPU_BO_FREE, &fImp, sizeof(fImp), NULL, 0, &ret, NULL);
+            } else {
+                printf("[FAIL] IOCTL_SANTONI_GPU_BO_IMPORT_UVA failed (err=%lu)\n", GetLastError());
+            }
         } else {
             printf("[FAIL] Memory mismatch after fence!\n");
         }
@@ -125,5 +150,5 @@ int main(void)
     DeviceIoControl(h, IOCTL_SANTONI_GPU_BO_FREE, &f1, sizeof(f1), NULL, 0, &ret, NULL);
     DeviceIoControl(h, IOCTL_SANTONI_GPU_BO_FREE, &f2, sizeof(f2), NULL, 0, &ret, NULL);
     CloseHandle(h);
-    return 0;
+    return exitCode;
 }

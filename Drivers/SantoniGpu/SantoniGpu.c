@@ -1,13 +1,13 @@
 //
-// SantoniGpu.c — v1.1.0: Qualcomm Adreno 505 (A5xx) Bare-Metal Kernel GPU Driver
+// SantoniGpu.c — v1.2.0: Qualcomm Adreno 505 (A5xx) Bare-Metal Kernel GPU Driver
 // for Xiaomi Redmi 4X (santoni / MSM8940) — Windows 11 ARM64
 //
-// v1.1.0 (Stage 2 — Mesa Freedreno 3D Ready):
-//   - IoCreateDeviceSecure world-RW SDDL so non-admin OpenGL/GLES apps access \\.\SantoniGpu
-//   - MAX_GPU_BOS=1024, forced MmWriteCombined on all BOs (100% coherent with SMMU Normal-NC)
-//   - UCHE_INVALIDATE0/1 before user IBs + periodic WHERE_AM_I every 32 IBs + CP_WAIT_FOR_IDLE
-//   - Low-latency WaitFence (2 ms fast spin-poll before 1 ms sleep) + lock-free GET_FENCE IOCTL
-//   - GPU fault/hang detection counter exposed via GET_FENCE for Mesa FD_GLOBAL_FAULTS
+// v1.2.0 (Stage 3 — WDDM 2.2 Zero-Copy DWM Compositing Ready):
+//   - Real ARM SMMU v2 3-level (L1->L2->L3) 4 KB page tables covering 0x40000000..0x7FFFFFFF (1 GB IOVA)
+//   - IOCTL_SANTONI_GPU_BO_IMPORT_UVA: pins WDDM Lock2 MmWriteCombined user VA pages (even scattered!)
+//     into contiguous Adreno 505 SMMU IOVA for zero-copy cross-process App <-> DWM hardware rendering
+//   - MAX_GPU_BOS=4096 + lazy boot firmware retry if started before SystemRoot mount completes
+//   - Preserves 1:1 identity mapping on 0x80000000..0x1FFFFFFFF for all contiguous AllocDma32 BOs
 //
 
 #include <ntifs.h>
@@ -15,7 +15,15 @@
 #include "SantoniGpu.h"
 
 #define SANTONI_GPU_TAG                 'uGpS'
-#define SANTONI_GPU_VERSION             0x00010100UL
+#define SANTONI_GPU_VERSION             0x00010200UL
+
+// Dynamic 4 KB SMMU IOVA window at L1[1] (0x40000000..0x7FFFFFFF = 1 GB = 262,144 pages)
+#define SANTONI_IOVA_WIN_BASE           0x40000000ULL
+#define SANTONI_IOVA_WIN_L2_ENTRIES     512UL
+#define SANTONI_IOVA_WIN_PAGES          (SANTONI_IOVA_WIN_L2_ENTRIES * 512UL)
+#define SANTONI_PTE_BLOCK_NC            0x0000000000000645ULL  // L1 1GB block: AF|OSH|AP_RW|AttrIndx1(NC)|Block
+#define SANTONI_PTE_TABLE               0x0000000000000003ULL  // L1/L2 table descriptor
+#define SANTONI_PTE_PAGE_NC             0x0000000000000647ULL  // L3 4KB page:  AF|OSH|AP_RW|AttrIndx1(NC)|Page
 
 // Physical MMIO addresses (MSM8937 / MSM8940)
 #define GCC_PHYS_BASE                   0x01800000ULL
@@ -209,7 +217,7 @@
 #define GPU_RB_CNTL_BASE                        ((2UL << 8) | 12UL)
 #define GPU_RB_CNTL_NO_UPDATE                   (0x08000000UL | GPU_RB_CNTL_BASE)
 
-#define MAX_GPU_BOS                             1024UL
+#define MAX_GPU_BOS                             4096UL
 
 typedef struct _GPU_MEMPTRS {
     volatile ULONG Rptr;
@@ -220,14 +228,17 @@ typedef struct _GPU_MEMPTRS {
 
 typedef struct _GPU_BO {
     BOOLEAN        InUse;
+    BOOLEAN        IsImported;
     ULONG          Handle;
     PFILE_OBJECT   OwnerFile;
     PEPROCESS      OwnerProcess;
     PVOID          KernelVa;
-    ULONGLONG      PhysAddr;
+    ULONGLONG      PhysAddr;        // GPU IOVA (== PA for AllocDma32, or 0x4000xxxx for Imported UVA)
     ULONGLONG      Size;
     PMDL           Mdl;
     PVOID          UserVa;
+    ULONG          IovaStartPage;   // Start page inside SANTONI_IOVA_WIN_BASE (IsImported only)
+    ULONG          IovaPageCount;   // Number of 4 KB pages mapped (IsImported only)
 } GPU_BO;
 
 typedef struct _SANTONI_GPU_DEV {
@@ -240,6 +251,13 @@ typedef struct _SANTONI_GPU_DEV {
 
     PULONGLONG     PtL1Va;
     ULONGLONG      PtL1Pa;
+    PULONGLONG     PtL2Va;
+    ULONGLONG      PtL2Pa;
+    PULONGLONG     PtL3Va[SANTONI_IOVA_WIN_L2_ENTRIES];
+    ULONGLONG      PtL3Pa[SANTONI_IOVA_WIN_L2_ENTRIES];
+    PULONG         IovaBitmapBuf;
+    RTL_BITMAP     IovaBitmap;
+    BOOLEAN        SmmuL3Ready;
 
     PVOID          Pm4FwVa;
     ULONGLONG      Pm4FwPa;
@@ -546,6 +564,36 @@ static BOOLEAN LoadFwFileToDma(PCWSTR NtPath, PVOID *OutVa, PULONGLONG OutPa, PU
 // Adreno SMMU v2 Stage-1 1:1 Identity Page Table (Hardware-Verified!)
 // ============================================================================
 
+static VOID SmmuFlushCb0Tlb(PSANTONI_GPU_DEV G)
+{
+    if (!G || !G->SmmuBase) return;
+    PUCHAR Cb0 = G->SmmuBase + G->SmmuCb0Off;
+    KeMemoryBarrier();
+    Wr32(Cb0, ARM_SMMU_CB_S1_TLBIALL, 1UL);
+    KeMemoryBarrier();
+    Wr32(Cb0, ARM_SMMU_CB_TLBSYNC, 0UL);
+    for (ULONG i = 0; i < 1000; i++) {
+        if ((Rd32(Cb0, ARM_SMMU_CB_TLBSTATUS) & 1UL) == 0) break;
+        KeStallExecutionProcessor(2);
+    }
+}
+
+static BOOLEAN SmmuEnsureL3Table(PSANTONI_GPU_DEV G, ULONG L2Idx)
+{
+    if (L2Idx >= SANTONI_IOVA_WIN_L2_ENTRIES || !G->PtL2Va) return FALSE;
+    if (G->PtL3Va[L2Idx] != NULL) return TRUE;
+
+    ULONGLONG Pa = 0;
+    PULONGLONG Va = (PULONGLONG)AllocDma32(PAGE_SIZE, &Pa, MmNonCached);
+    if (!Va) return FALSE;
+
+    G->PtL3Va[L2Idx] = Va;
+    G->PtL3Pa[L2Idx] = Pa;
+    G->PtL2Va[L2Idx] = (Pa & ~0xFFFULL) | SANTONI_PTE_TABLE;
+    KeMemoryBarrier();
+    return TRUE;
+}
+
 static VOID SmmuConfigureStage1Identity(PSANTONI_GPU_DEV G)
 {
     PUCHAR Smmu = G->SmmuBase;
@@ -572,9 +620,13 @@ static VOID SmmuConfigureStage1Identity(PSANTONI_GPU_DEV G)
         Wr32(Cb, ARM_SMMU_CB_FSR,   0xFFFFFFFFUL);
     }
 
-    // 8 x 1 GB L1 block entries covering 0x00000000..0x1FFFFFFFF (Normal NC, RW EL0/EL1, OSH, AF)
+    // L1[0], L1[2..7]: 1 GB identity block entries (0x80000000..0x1FFFFFFFF covers all RAM 1:1)
+    // L1[1] (0x40000000..0x7FFFFFFF): 2-level L2->L3 4 KB dynamic IOVA window for zero-copy UVA import!
     for (ULONG i = 0; i < 8; i++) {
-        G->PtL1Va[i] = ((ULONGLONG)i << 30) | 0x0000000000000645ULL;
+        G->PtL1Va[i] = ((ULONGLONG)i << 30) | SANTONI_PTE_BLOCK_NC;
+    }
+    if (G->PtL2Va && G->PtL2Pa) {
+        G->PtL1Va[1] = (G->PtL2Pa & ~0xFFFULL) | SANTONI_PTE_TABLE;
     }
     KeMemoryBarrier();
 
@@ -595,13 +647,7 @@ static VOID SmmuConfigureStage1Identity(PSANTONI_GPU_DEV G)
     Wr32(Cb0, ARM_SMMU_CB_ACTLR,      (1UL << 28) | (1UL << 29) | (1UL << 30));
     Wr32(Cb0, ARM_SMMU_CB_FSR,        0xFFFFFFFFUL);
 
-    Wr32(Cb0, ARM_SMMU_CB_S1_TLBIALL, 1UL);
-    KeMemoryBarrier();
-    Wr32(Cb0, ARM_SMMU_CB_TLBSYNC, 0UL);
-    for (ULONG i = 0; i < 1000; i++) {
-        if ((Rd32(Cb0, ARM_SMMU_CB_TLBSTATUS) & 1UL) == 0) break;
-        KeStallExecutionProcessor(5);
-    }
+    SmmuFlushCb0Tlb(G);
 
     Wr32(Cb0, ARM_SMMU_CB_SCTLR, (1UL << 0) | (1UL << 1) | (1UL << 2) |
                                  (1UL << 5) | (1UL << 6) | (1UL << 8) | (1UL << 12));
@@ -619,7 +665,7 @@ static VOID SmmuConfigureStage1Identity(PSANTONI_GPU_DEV G)
     Wr32(Smmu, ARM_SMMU_GR0_sCR0, 0x00001836UL);
     KeMemoryBarrier();
 
-    // Hardware ATS1PR self-verify on G->RbPa
+    // Hardware ATS1PR self-verify #1: 1:1 L1 identity block on G->RbPa
     Wr32(Cb0, ARM_SMMU_CB_ATS1PR_LO, (ULONG)(G->RbPa & 0xFFFFFFFFULL));
     Wr32(Cb0, ARM_SMMU_CB_ATS1PR_HI, (ULONG)(G->RbPa >> 32));
     for (ULONG i = 0; i < 1000; i++) {
@@ -628,6 +674,32 @@ static VOID SmmuConfigureStage1Identity(PSANTONI_GPU_DEV G)
     }
     G->Info.SmmuAtsPar = ((ULONGLONG)Rd32(Cb0, ARM_SMMU_CB_PAR_HI) << 32) |
                           (ULONGLONG)Rd32(Cb0, ARM_SMMU_CB_PAR_LO);
+
+    // Hardware ATS1PR self-verify #2: L1->L2->L3 4 KB page walk at 0x40000000 -> G->RbPa
+    G->SmmuL3Ready = FALSE;
+    G->Info.SmmuL3AtsPar = 0;
+    if (G->PtL2Va && SmmuEnsureL3Table(G, 0)) {
+        G->PtL3Va[0][0] = (G->RbPa & ~0xFFFULL) | SANTONI_PTE_PAGE_NC;
+        SmmuFlushCb0Tlb(G);
+
+        Wr32(Cb0, ARM_SMMU_CB_ATS1PR_LO, (ULONG)SANTONI_IOVA_WIN_BASE);
+        Wr32(Cb0, ARM_SMMU_CB_ATS1PR_HI, 0UL);
+        for (ULONG i = 0; i < 1000; i++) {
+            if ((Rd32(Cb0, ARM_SMMU_CB_ATSR) & 1UL) == 0) break;
+            KeStallExecutionProcessor(5);
+        }
+        G->Info.SmmuL3AtsPar = ((ULONGLONG)Rd32(Cb0, ARM_SMMU_CB_PAR_HI) << 32) |
+                                (ULONGLONG)Rd32(Cb0, ARM_SMMU_CB_PAR_LO);
+
+        G->PtL3Va[0][0] = 0ULL;
+        SmmuFlushCb0Tlb(G);
+
+        if ((G->Info.SmmuL3AtsPar & 1ULL) == 0 &&
+            (G->Info.SmmuL3AtsPar & 0xFFFFF000ULL) == (G->RbPa & 0xFFFFF000ULL)) {
+            G->SmmuL3Ready = TRUE;
+        }
+    }
+
     G->Info.SmmuCr0After = Rd32(Smmu, ARM_SMMU_GR0_sCR0);
     G->Info.SmmuCb0Sctlr = Rd32(Cb0,  ARM_SMMU_CB_SCTLR);
 }
@@ -864,10 +936,12 @@ static VOID GpuBringUp(PSANTONI_GPU_DEV G)
 
     WriteRegDword(L"DbgStage", 0);
 
-    PHYSICAL_ADDRESS Pa;
-    Pa.QuadPart = GCC_PHYS_BASE;  G->GccBase  = (PUCHAR)MmMapIoSpace(Pa, GCC_PHYS_SIZE,  MmNonCached);
-    Pa.QuadPart = GPU_PHYS_BASE;  G->GpuBase  = (PUCHAR)MmMapIoSpace(Pa, GPU_PHYS_SIZE,  MmNonCached);
-    Pa.QuadPart = SMMU_PHYS_BASE; G->SmmuBase = (PUCHAR)MmMapIoSpace(Pa, SMMU_PHYS_SIZE, MmNonCached);
+    if (!G->GccBase) {
+        PHYSICAL_ADDRESS Pa;
+        Pa.QuadPart = GCC_PHYS_BASE;  G->GccBase  = (PUCHAR)MmMapIoSpace(Pa, GCC_PHYS_SIZE,  MmNonCached);
+        Pa.QuadPart = GPU_PHYS_BASE;  G->GpuBase  = (PUCHAR)MmMapIoSpace(Pa, GPU_PHYS_SIZE,  MmNonCached);
+        Pa.QuadPart = SMMU_PHYS_BASE; G->SmmuBase = (PUCHAR)MmMapIoSpace(Pa, SMMU_PHYS_SIZE, MmNonCached);
+    }
     if (!G->GccBase || !G->GpuBase || !G->SmmuBase) {
         G->Info.LastError = 10;
         return;
@@ -931,11 +1005,11 @@ static VOID GpuBringUp(PSANTONI_GPU_DEV G)
     }
     G->Info.Stage = 3;
 
-    if (!LoadFwFileToDma(L"\\SystemRoot\\System32\\drivers\\a530_pm4.fw", &G->Pm4FwVa, &G->Pm4FwPa, &G->Pm4FwSize)) {
+    if (!G->Pm4FwVa && !LoadFwFileToDma(L"\\SystemRoot\\System32\\drivers\\a530_pm4.fw", &G->Pm4FwVa, &G->Pm4FwPa, &G->Pm4FwSize)) {
         G->Info.LastError = 31;
         return;
     }
-    if (!LoadFwFileToDma(L"\\SystemRoot\\System32\\drivers\\a530_pfp.fw", &G->PfpFwVa, &G->PfpFwPa, &G->PfpFwSize)) {
+    if (!G->PfpFwVa && !LoadFwFileToDma(L"\\SystemRoot\\System32\\drivers\\a530_pfp.fw", &G->PfpFwVa, &G->PfpFwPa, &G->PfpFwSize)) {
         G->Info.LastError = 32;
         return;
     }
@@ -949,12 +1023,24 @@ static VOID GpuBringUp(PSANTONI_GPU_DEV G)
         }
     }
 
-    // Allocate 64 KB for RB so we can guarantee strict 32 KB physical alignment!
+    // Allocate 64 KB for RB so we can guarantee strict 32 KB physical alignment,
+    // plus L1, L2 page tables and 32 KB IOVA bitmap for 0x40000000..0x7FFFFFFF!
     ULONGLONG RbRawPa = 0;
-    G->PtL1Va    = (PULONGLONG)AllocDma32(PAGE_SIZE, &G->PtL1Pa, MmNonCached);
-    G->RbRawVa   = AllocDma32(GPU_RB_SIZE_BYTES * 2UL, &RbRawPa, MmNonCached);
-    G->MemPtrsVa = (GPU_MEMPTRS *)AllocDma32(PAGE_SIZE, &G->MemPtrsPa, MmNonCached);
-    if (!G->PtL1Va || !G->RbRawVa || !G->MemPtrsVa) {
+    if (!G->PtL1Va)    G->PtL1Va    = (PULONGLONG)AllocDma32(PAGE_SIZE, &G->PtL1Pa, MmNonCached);
+    if (!G->PtL2Va)    G->PtL2Va    = (PULONGLONG)AllocDma32(PAGE_SIZE, &G->PtL2Pa, MmNonCached);
+    if (!G->RbRawVa)   G->RbRawVa   = AllocDma32(GPU_RB_SIZE_BYTES * 2UL, &RbRawPa, MmNonCached);
+    else               RbRawPa      = (ULONGLONG)MmGetPhysicalAddress(G->RbRawVa).QuadPart;
+    if (!G->MemPtrsVa) G->MemPtrsVa = (GPU_MEMPTRS *)AllocDma32(PAGE_SIZE, &G->MemPtrsPa, MmNonCached);
+    if (!G->IovaBitmapBuf) {
+        G->IovaBitmapBuf = (PULONG)ExAllocatePoolWithTag(NonPagedPoolNx, SANTONI_IOVA_WIN_PAGES / 8UL, SANTONI_GPU_TAG);
+        if (G->IovaBitmapBuf) {
+            RtlInitializeBitMap(&G->IovaBitmap, G->IovaBitmapBuf, SANTONI_IOVA_WIN_PAGES);
+            RtlClearAllBits(&G->IovaBitmap);
+            // Reserve page 0 (0x40000000) as guard/ATS test slot
+            RtlSetBits(&G->IovaBitmap, 0, 1);
+        }
+    }
+    if (!G->PtL1Va || !G->PtL2Va || !G->RbRawVa || !G->MemPtrsVa || !G->IovaBitmapBuf) {
         G->Info.LastError = 33;
         return;
     }
@@ -1057,9 +1143,34 @@ static VOID GpuBringUp(PSANTONI_GPU_DEV G)
 // BO Allocation, Cleanup & Command Submission IOCTLs
 // ============================================================================
 
-static VOID FreeBoSlot(GPU_BO *Bo, BOOLEAN SameProcess)
+static VOID FreeBoSlot(PSANTONI_GPU_DEV G, GPU_BO *Bo, BOOLEAN SameProcess)
 {
     if (!Bo->InUse) return;
+    if (Bo->IsImported) {
+        if (G && Bo->IovaPageCount > 0 && G->IovaBitmapBuf) {
+            for (ULONG i = 0; i < Bo->IovaPageCount; i++) {
+                ULONG p = Bo->IovaStartPage + i;
+                ULONG l2 = p >> 9;
+                ULONG l3 = p & 0x1FFUL;
+                if (l2 < SANTONI_IOVA_WIN_L2_ENTRIES && G->PtL3Va[l2]) {
+                    G->PtL3Va[l2][l3] = 0ULL;
+                }
+            }
+            SmmuFlushCb0Tlb(G);
+            RtlClearBits(&G->IovaBitmap, Bo->IovaStartPage, Bo->IovaPageCount);
+        }
+        if (Bo->Mdl) {
+            MmUnlockPages(Bo->Mdl);
+            IoFreeMdl(Bo->Mdl);
+            Bo->Mdl = NULL;
+        }
+        if (Bo->OwnerProcess) {
+            ObDereferenceObject(Bo->OwnerProcess);
+            Bo->OwnerProcess = NULL;
+        }
+        RtlZeroMemory(Bo, sizeof(*Bo));
+        return;
+    }
     if (Bo->Mdl && Bo->UserVa) {
         KAPC_STATE Apc;
         BOOLEAN Attached = FALSE;
@@ -1075,6 +1186,121 @@ static VOID FreeBoSlot(GPU_BO *Bo, BOOLEAN SameProcess)
     if (Bo->KernelVa) { MmFreeContiguousMemory(Bo->KernelVa); Bo->KernelVa = NULL; }
     if (Bo->OwnerProcess) { ObDereferenceObject(Bo->OwnerProcess); Bo->OwnerProcess = NULL; }
     RtlZeroMemory(Bo, sizeof(*Bo));
+}
+
+static NTSTATUS HandleBoImportUva(PSANTONI_GPU_DEV G, PFILE_OBJECT FileObj,
+                                  const SANTONI_GPU_BO_IMPORT_UVA_REQ *Req,
+                                  SANTONI_GPU_BO_ALLOC_RSP *Rsp)
+{
+    if (!G->SmmuL3Ready || G->Info.Stage < 7) return STATUS_DEVICE_NOT_READY;
+    if (Req->UserVa == 0 || (Req->UserVa & 0xFFFULL) != 0) return STATUS_INVALID_PARAMETER;
+    if (Req->Size == 0 || Req->Size > (128ULL * 1024ULL * 1024ULL)) return STATUS_INVALID_PARAMETER;
+
+    ULONGLONG AlignedSz = (Req->Size + 0xFFFULL) & ~0xFFFULL;
+    ULONG NumPages = (ULONG)(AlignedSz >> PAGE_SHIFT);
+    if (NumPages == 0 || NumPages >= SANTONI_IOVA_WIN_PAGES) return STATUS_INVALID_PARAMETER;
+
+    PMDL Mdl = IoAllocateMdl((PVOID)(ULONG_PTR)Req->UserVa, (ULONG)AlignedSz, FALSE, FALSE, NULL);
+    if (!Mdl) return STATUS_INSUFFICIENT_RESOURCES;
+
+    BOOLEAN Locked = FALSE;
+    __try {
+        MmProbeAndLockPages(Mdl, UserMode, IoModifyAccess);
+        Locked = TRUE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Locked = FALSE;
+    }
+    if (!Locked) {
+        IoFreeMdl(Mdl);
+        return STATUS_ACCESS_VIOLATION;
+    }
+
+    // Verify all backing physical pages fit inside Adreno 505 32-bit SMMU OAS (< 4 GB)
+    PPFN_NUMBER Pfns = MmGetMdlPfnArray(Mdl);
+    for (ULONG i = 0; i < NumPages; i++) {
+        if ((ULONGLONG)Pfns[i] >= 0x100000ULL) {
+            MmUnlockPages(Mdl);
+            IoFreeMdl(Mdl);
+            return STATUS_INVALID_ADDRESS;
+        }
+    }
+
+    ExAcquireFastMutex(&G->GpuMutex);
+    ULONG Slot = MAX_GPU_BOS;
+    for (ULONG i = 0; i < MAX_GPU_BOS; i++) {
+        if (!G->Bos[i].InUse) { Slot = i; break; }
+    }
+    if (Slot == MAX_GPU_BOS) {
+        ExReleaseFastMutex(&G->GpuMutex);
+        MmUnlockPages(Mdl);
+        IoFreeMdl(Mdl);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    ULONG StartPage = RtlFindClearBitsAndSet(&G->IovaBitmap, NumPages, 1);
+    if (StartPage == 0xFFFFFFFFUL) {
+        ExReleaseFastMutex(&G->GpuMutex);
+        MmUnlockPages(Mdl);
+        IoFreeMdl(Mdl);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    // Ensure all spanned L3 page tables exist before writing PTEs
+    ULONG FirstL2 = StartPage >> 9;
+    ULONG LastL2  = (StartPage + NumPages - 1UL) >> 9;
+    BOOLEAN L3Ok = TRUE;
+    for (ULONG l2 = FirstL2; l2 <= LastL2; l2++) {
+        if (!SmmuEnsureL3Table(G, l2)) {
+            L3Ok = FALSE;
+            break;
+        }
+    }
+    if (!L3Ok) {
+        RtlClearBits(&G->IovaBitmap, StartPage, NumPages);
+        ExReleaseFastMutex(&G->GpuMutex);
+        MmUnlockPages(Mdl);
+        IoFreeMdl(Mdl);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    for (ULONG i = 0; i < NumPages; i++) {
+        ULONG p  = StartPage + i;
+        ULONG l2 = p >> 9;
+        ULONG l3 = p & 0x1FFUL;
+        G->PtL3Va[l2][l3] = (((ULONGLONG)Pfns[i]) << PAGE_SHIFT) | SANTONI_PTE_PAGE_NC;
+    }
+    SmmuFlushCb0Tlb(G);
+
+    ULONG Handle = ++G->NextBoHandle;
+    if (Handle == 0) Handle = ++G->NextBoHandle;
+
+    PEPROCESS Proc = PsGetCurrentProcess();
+    ObReferenceObject(Proc);
+
+    ULONGLONG Iova = SANTONI_IOVA_WIN_BASE + (((ULONGLONG)StartPage) << PAGE_SHIFT);
+
+    GPU_BO *Bo = &G->Bos[Slot];
+    Bo->InUse         = TRUE;
+    Bo->IsImported    = TRUE;
+    Bo->Handle        = Handle;
+    Bo->OwnerFile     = FileObj;
+    Bo->OwnerProcess  = Proc;
+    Bo->KernelVa      = NULL;
+    Bo->PhysAddr      = Iova;
+    Bo->Size          = AlignedSz;
+    Bo->Mdl           = Mdl;
+    Bo->UserVa        = (PVOID)(ULONG_PTR)Req->UserVa;
+    Bo->IovaStartPage = StartPage;
+    Bo->IovaPageCount = NumPages;
+
+    Rsp->Handle    = Handle;
+    Rsp->Reserved  = 0;
+    Rsp->GpuIova   = Iova;
+    Rsp->CpuUserVa = Req->UserVa;
+    Rsp->Size      = AlignedSz;
+
+    ExReleaseFastMutex(&G->GpuMutex);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS HandleBoAlloc(PSANTONI_GPU_DEV G, PFILE_OBJECT FileObj, const SANTONI_GPU_BO_ALLOC_REQ *Req, SANTONI_GPU_BO_ALLOC_RSP *Rsp)
@@ -1121,8 +1347,9 @@ static NTSTATUS HandleBoAlloc(PSANTONI_GPU_DEV G, PFILE_OBJECT FileObj, const SA
     ObReferenceObject(Proc);
 
     GPU_BO *Bo = &G->Bos[Slot];
-    Bo->InUse = TRUE; Bo->Handle = Handle; Bo->OwnerFile = FileObj; Bo->OwnerProcess = Proc;
+    Bo->InUse = TRUE; Bo->IsImported = FALSE; Bo->Handle = Handle; Bo->OwnerFile = FileObj; Bo->OwnerProcess = Proc;
     Bo->KernelVa = Kva; Bo->PhysAddr = Pa; Bo->Size = AlignedSz; Bo->Mdl = Mdl; Bo->UserVa = Uva;
+    Bo->IovaStartPage = 0; Bo->IovaPageCount = 0;
 
     Rsp->Handle = Handle; Rsp->Reserved = 0; Rsp->GpuIova = Pa;
     Rsp->CpuUserVa = (ULONGLONG)(ULONG_PTR)Uva; Rsp->Size = AlignedSz;
@@ -1136,7 +1363,7 @@ static NTSTATUS HandleBoFree(PSANTONI_GPU_DEV G, PFILE_OBJECT FileObj, ULONG Han
     ExAcquireFastMutex(&G->GpuMutex);
     for (ULONG i = 0; i < MAX_GPU_BOS; i++) {
         if (G->Bos[i].InUse && G->Bos[i].Handle == Handle && G->Bos[i].OwnerFile == FileObj) {
-            FreeBoSlot(&G->Bos[i], TRUE);
+            FreeBoSlot(G, &G->Bos[i], TRUE);
             ExReleaseFastMutex(&G->GpuMutex);
             return STATUS_SUCCESS;
         }
@@ -1226,7 +1453,7 @@ static NTSTATUS GpuCleanupClose(PDEVICE_OBJECT Dev, PIRP Irp)
         }
         for (ULONG i = 0; i < MAX_GPU_BOS; i++) {
             if (gGpu->Bos[i].InUse && gGpu->Bos[i].OwnerFile == Sp->FileObject) {
-                FreeBoSlot(&gGpu->Bos[i], TRUE);
+                FreeBoSlot(gGpu, &gGpu->Bos[i], TRUE);
             }
         }
         ExReleaseFastMutex(&gGpu->GpuMutex);
@@ -1253,6 +1480,10 @@ static NTSTATUS GpuIoctl(PDEVICE_OBJECT Dev, PIRP Irp)
     } else if (Code == IOCTL_SANTONI_GPU_GET_INFO) {
         if (Buf && OutL >= sizeof(SANTONI_GPU_INFO)) {
             ExAcquireFastMutex(&G->GpuMutex);
+            if (G->Info.Stage < 7 && (G->Info.LastError == 31 || G->Info.LastError == 32)) {
+                G->Info.LastError = 0;
+                GpuBringUp(G);
+            }
             RefreshLiveDiag(G);
             RtlCopyMemory(Buf, &G->Info, sizeof(SANTONI_GPU_INFO));
             ExReleaseFastMutex(&G->GpuMutex);
@@ -1262,6 +1493,12 @@ static NTSTATUS GpuIoctl(PDEVICE_OBJECT Dev, PIRP Irp)
         if (Buf && InL >= sizeof(SANTONI_GPU_BO_ALLOC_REQ) && OutL >= sizeof(SANTONI_GPU_BO_ALLOC_RSP)) {
             SANTONI_GPU_BO_ALLOC_REQ Req = *(const SANTONI_GPU_BO_ALLOC_REQ *)Buf;
             St = HandleBoAlloc(G, Sp->FileObject, &Req, (SANTONI_GPU_BO_ALLOC_RSP *)Buf);
+            if (NT_SUCCESS(St)) Info = sizeof(SANTONI_GPU_BO_ALLOC_RSP);
+        } else St = STATUS_BUFFER_TOO_SMALL;
+    } else if (Code == IOCTL_SANTONI_GPU_BO_IMPORT_UVA) {
+        if (Buf && InL >= sizeof(SANTONI_GPU_BO_IMPORT_UVA_REQ) && OutL >= sizeof(SANTONI_GPU_BO_ALLOC_RSP)) {
+            SANTONI_GPU_BO_IMPORT_UVA_REQ Req = *(const SANTONI_GPU_BO_IMPORT_UVA_REQ *)Buf;
+            St = HandleBoImportUva(G, Sp->FileObject, &Req, (SANTONI_GPU_BO_ALLOC_RSP *)Buf);
             if (NT_SUCCESS(St)) Info = sizeof(SANTONI_GPU_BO_ALLOC_RSP);
         } else St = STATUS_BUFFER_TOO_SMALL;
     } else if (Code == IOCTL_SANTONI_GPU_BO_FREE) {
@@ -1326,7 +1563,7 @@ static VOID GpuUnload(PDRIVER_OBJECT Drv)
     PSANTONI_GPU_DEV G = gGpu;
     gGpu = NULL;
     if (G) {
-        for (ULONG i = 0; i < MAX_GPU_BOS; i++) FreeBoSlot(&G->Bos[i], FALSE);
+        for (ULONG i = 0; i < MAX_GPU_BOS; i++) FreeBoSlot(G, &G->Bos[i], FALSE);
         if (G->GpuBase && G->Info.Stage >= 5) {
             GpuWr(G, REG_A5XX_CP_PFP_ME_CNTL, 0x3UL);
             GpuWr(G, REG_A5XX_VBIF_XIN_HALT_CTRL0, 0x7UL);
@@ -1335,6 +1572,11 @@ static VOID GpuUnload(PDRIVER_OBJECT Drv)
                 KeStallExecutionProcessor(10);
             }
         }
+        for (ULONG i = 0; i < SANTONI_IOVA_WIN_L2_ENTRIES; i++) {
+            if (G->PtL3Va[i]) MmFreeContiguousMemory(G->PtL3Va[i]);
+        }
+        if (G->IovaBitmapBuf) ExFreePoolWithTag(G->IovaBitmapBuf, SANTONI_GPU_TAG);
+        if (G->PtL2Va)    MmFreeContiguousMemory(G->PtL2Va);
         if (G->MemPtrsVa) MmFreeContiguousMemory(G->MemPtrsVa);
         if (G->RbRawVa)   MmFreeContiguousMemory(G->RbRawVa);
         if (G->PtL1Va)    MmFreeContiguousMemory(G->PtL1Va);
@@ -1360,7 +1602,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Drv, PUNICODE_STRING RegPath)
     UNICODE_STRING DevName, SymName, Sddl;
     RtlInitUnicodeString(&DevName, L"\\Device\\SantoniGpu");
     RtlInitUnicodeString(&SymName, SANTONI_GPU_DOS_NAME);
-    RtlInitUnicodeString(&Sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;WD)");
+    RtlInitUnicodeString(&Sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;WD)(A;;GRGW;;;AC)");
 
     // Static GUID for Santoni Adreno 505 device class
     static const GUID SantoniGpuClassGuid =

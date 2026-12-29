@@ -22,7 +22,7 @@
 #include "fd_kmt.h"
 #include "../SantoniGpu.h"
 
-#define SANTONI_MAX_TRACKED_BOS 2048
+#define SANTONI_MAX_TRACKED_BOS 4096
 
 struct santoni_bo_entry {
     uint32_t handle;
@@ -270,9 +270,64 @@ int
 fd_kmt_bo_import(struct fd_kmt *kmt, void *share, int is_nt,
                  uint32_t *out_handle, uint64_t *out_iova, uint64_t *out_size)
 {
-    (void)kmt; (void)share; (void)is_nt;
-    (void)out_handle; (void)out_iova; (void)out_size;
-    return -ENOSYS;
+    if (!kmt || !share || !out_handle || !out_iova || !out_size)
+        return -EINVAL;
+
+    /* is_nt == 2: Santoni zero-copy User-VA import (pins WDDM Lock2 MmWriteCombined VA
+     * into Adreno 505 SMMU CB0 4 KB L3 page tables at 0x40000000..0x7FFFFFFF).
+     * Caller passes input byte size in *out_size.
+     */
+    if (is_nt != 2 || *out_size == 0)
+        return -ENOSYS;
+
+    SANTONI_GPU_BO_IMPORT_UVA_REQ req;
+    SANTONI_GPU_BO_ALLOC_RSP rsp;
+    DWORD br = 0;
+    memset(&req, 0, sizeof(req));
+    memset(&rsp, 0, sizeof(rsp));
+    req.UserVa = (ULONGLONG)(uintptr_t)share;
+    req.Size   = *out_size;
+
+    if (!DeviceIoControl(kmt->dev, IOCTL_SANTONI_GPU_BO_IMPORT_UVA,
+                         &req, sizeof(req), &rsp, sizeof(rsp), &br, NULL) ||
+        br < sizeof(rsp) || rsp.Handle == 0) {
+        DWORD err = GetLastError();
+        EnterCriticalSection(&kmt->lock);
+        kmt->alloc_fails++;
+        kmt->last_fail_status = err;
+        LeaveCriticalSection(&kmt->lock);
+        return -ENOMEM;
+    }
+
+    EnterCriticalSection(&kmt->lock);
+    int slot = -1;
+    for (int i = 0; i < SANTONI_MAX_TRACKED_BOS; i++) {
+        if (kmt->bos[i].handle == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        LeaveCriticalSection(&kmt->lock);
+        SANTONI_GPU_BO_FREE_REQ freq = { rsp.Handle };
+        DeviceIoControl(kmt->dev, IOCTL_SANTONI_GPU_BO_FREE,
+                        &freq, sizeof(freq), NULL, 0, &br, NULL);
+        return -ENOMEM;
+    }
+
+    kmt->bos[slot].handle     = rsp.Handle;
+    kmt->bos[slot].last_fence = 0;
+    kmt->bos[slot].gpu_iova   = rsp.GpuIova;
+    kmt->bos[slot].size       = rsp.Size;
+    kmt->bos[slot].cpu_va     = share;
+    kmt->live_count++;
+    kmt->live_bytes += rsp.Size;
+    LeaveCriticalSection(&kmt->lock);
+
+    *out_handle = rsp.Handle;
+    *out_iova   = rsp.GpuIova;
+    *out_size   = rsp.Size;
+    return 0;
 }
 
 int
