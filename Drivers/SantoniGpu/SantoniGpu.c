@@ -12,7 +12,7 @@
 #include "SantoniGpu.h"
 
 #define SANTONI_GPU_TAG                 'uGpS'
-#define SANTONI_GPU_VERSION             0x00010000UL
+#define SANTONI_GPU_VERSION             0x00010001UL
 
 // Physical MMIO addresses (MSM8937 / MSM8940)
 #define GCC_PHYS_BASE                   0x01800000ULL
@@ -515,7 +515,8 @@ static VOID GpuBringUp(PSANTONI_GPU_DEV G)
     G->Info.Stage = 1;
     WriteRegDword(L"DbgStage", 1);
 
-    // 2. Power on OXILI GDSCs & Clocks via GCC (SAFE before touching GPU MMIO!)
+    // Vote GPLL0 on for APCS (0x45000 BIT0) + SMMU clocks (0x4500C)
+    Wr32(G->GccBase, 0x45000UL, Rd32(G->GccBase, 0x45000UL) | 1UL);
     ULONG Vote = Rd32(G->GccBase, GCC_APCS_SMMU_CLK_VOTE);
     Vote |= GCC_SMMU_VOTE_APSS_TCU | GCC_SMMU_VOTE_GFX_TCU | GCC_SMMU_VOTE_GFX_TBU |
             GCC_SMMU_VOTE_SMMU_CFG | GCC_SMMU_VOTE_GTCU_AHB;
@@ -523,9 +524,10 @@ static VOID GpuBringUp(PSANTONI_GPU_DEV G)
     KeStallExecutionProcessor(50);
     G->Info.GccSmmuVote = Rd32(G->GccBase, GCC_APCS_SMMU_CLK_VOTE);
 
-    // Configure gfx3d_clk_src RCG: GPLL0 (800 MHz, SRC_SEL=5) / 4 (HID=7) = 200 MHz (safe at any CX corner)
-    Wr32(G->GccBase, GCC_GFX3D_CFG_RCGR, (5UL << 8) | 7UL);
-    Wr32(G->GccBase, GCC_GFX3D_CMD_RCGR, 1UL); // UPDATE
+    // Configure gfx3d_clk_src RCG on MSM8937/MSM8940 (gcc_parent_map_14: GPLL0 = SRC_SEL 1!)
+    // GPLL0 (800 MHz, SRC_SEL=1) / 4 (HID=7) = 200 MHz, with FORCE_ENABLE_RCG (ROOT_EN=BIT1 | UPDATE=BIT0)
+    Wr32(G->GccBase, GCC_GFX3D_CFG_RCGR, (1UL << 8) | 7UL);
+    Wr32(G->GccBase, GCC_GFX3D_CMD_RCGR, 0x00000003UL); // ROOT_EN | UPDATE
     for (ULONG i = 0; i < 2000; i++) {
         if ((Rd32(G->GccBase, GCC_GFX3D_CMD_RCGR) & 1UL) == 0) break;
         KeStallExecutionProcessor(10);
