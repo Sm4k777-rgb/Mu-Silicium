@@ -20,7 +20,7 @@
 
 #pragma pack(push, 1)
 typedef struct _SANTONI_GPU_INFO {
-    ULONG     Version;          // 0x00010000
+    ULONG     Version;          // 0x00010002
     ULONG     Stage;            // 0..7 (7 = self-test PASSED!)
     ULONG     LastError;        // 0 = OK
     ULONG     GpuId;            // 505
@@ -29,32 +29,68 @@ typedef struct _SANTONI_GPU_INFO {
     ULONG     GmemSize;         // 0x00022000 (136 KB)
     ULONG     MaxFreqMhz;       // 200 / 320 / 450 MHz
 
-    // Hardware bring-up diagnostics
+    // Hardware bring-up diagnostics (GCC)
     ULONG     GccCxGdsc;
     ULONG     GccGxGdsc;
     ULONG     GccGfx3dCbcr;
     ULONG     GccAhbCbcr;
     ULONG     GccAonCbcr;
     ULONG     GccBimcGfxCbcr;
+    ULONG     GccBimcGpuCbcr;
+    ULONG     GccTimerCbcr;
+    ULONG     GccClampIoBefore;
+    ULONG     GccClampIoAfter;
     ULONG     GccSmmuVote;
+    ULONG     GccGfxTbuCbcr;
+    ULONG     GccGfxTcuCbcr;
+    ULONG     GccApssTcuCbcr;
+    ULONG     GccSmmuCfgCbcr;
+    ULONG     GccGtcuAhbCbcr;
 
+    // SMMU diagnostics
+    ULONG     SmmuModeUsed;     // 1=CLIENTPD0+Bypass, 2=Stage1-1:1, 3=Stage1-NoHwcg-LateSecvid
     ULONG     SmmuIdr0;
     ULONG     SmmuIdr1;
+    ULONG     SmmuIdr2;
     ULONG     SmmuCr0Before;
     ULONG     SmmuCr0After;
+    ULONG     SmmuGfsr;
+    ULONG     SmmuGfsynr0;
+    ULONG     SmmuMicroCtrlBefore;
+    ULONG     SmmuMicroCtrlAfter;
+    ULONG     SmmuSmr0;
     ULONG     SmmuS2cr0;
+    ULONG     SmmuCbar0;
+    ULONG     SmmuCba2r0;
     ULONG     SmmuCb0Sctlr;
     ULONG     SmmuCb0Fsr;
+    ULONG     SmmuCb0Fsynr0;
+    ULONGLONG SmmuCb0Far;
+    ULONGLONG SmmuAtsPar;       // Hardware ATS1PR translation verification result
 
+    // GPU RBBM / CP / VBIF diagnostics
+    ULONG     VbifVersion;
     ULONG     RbbmStatus;
+    ULONG     RbbmStatus3;
     ULONG     RbbmInt0Status;
+    ULONG     RbbmAhbErrStatus;
+    ULONG     CpIntStatus;
     ULONG     CpHwFault;
     ULONG     CpProtectStatus;
+    ULONG     CpMeCntlBefore;
+    ULONG     CpPfpStat0;
+    ULONG     CpMeStat0;
+    ULONG     SecvidTrustConfig;
     ULONG     SecvidTrustBefore;
     ULONG     SecvidTrustAfter;
 
     ULONGLONG AlwaysOnBefore;
     ULONGLONG AlwaysOnAfter;
+
+    ULONGLONG Pm4FwPa;
+    ULONGLONG PfpFwPa;
+    ULONGLONG RbPa;
+    ULONGLONG MemPtrsPa;
 
     ULONG     Pm4FwSize;
     ULONG     PfpFwSize;

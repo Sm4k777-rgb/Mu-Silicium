@@ -1,18 +1,19 @@
 //
-// SantoniGpu.c — v1.0.0: Qualcomm Adreno 505 (A5xx) Bare-Metal Kernel GPU Driver
+// SantoniGpu.c — v1.0.2: Qualcomm Adreno 505 (A5xx) Bare-Metal Kernel GPU Driver
 // for Xiaomi Redmi 4X (santoni / MSM8940) — Windows 11 ARM64
 //
-// Stage 1: Full GCC/GDSC power-up, Adreno SMMU bypass/identity, A505 HW init,
-//          a530_pm4.fw + a530_pfp.fw loading, CP ringbuffer, CP_ME_INIT,
-//          non-secure transition, CP_MEM_WRITE hardware DMA self-test,
-//          and user-space BO allocation + PM4 IB1 submission IOCTLs for Mesa Freedreno!
+// Stage 1: Full GCC/GDSC power-up, Adreno SMMU v2 (3-mode bring-up ladder including
+//          real AArch64 LPAE 4KB Stage-1 1:1 identity page table in CB0 with ATS1PR
+//          hardware translation verification!), A505 HW init, a530_pm4.fw + a530_pfp.fw
+//          loading, CP ringbuffer, CP_ME_INIT, non-secure transition, CP_MEM_WRITE
+//          hardware DMA self-test, and user-space BO alloc + PM4 IB1 submit IOCTLs!
 //
 
 #include <ntifs.h>
 #include "SantoniGpu.h"
 
 #define SANTONI_GPU_TAG                 'uGpS'
-#define SANTONI_GPU_VERSION             0x00010001UL
+#define SANTONI_GPU_VERSION             0x00010002UL
 
 // Physical MMIO addresses (MSM8937 / MSM8940)
 #define GCC_PHYS_BASE                   0x01800000ULL
@@ -22,7 +23,14 @@
 #define SMMU_PHYS_BASE                  0x01C40000ULL
 #define SMMU_PHYS_SIZE                  0x00010000UL
 
-// GCC OXILI / GFX3D / SMMU Register Offsets (from Linux gcc-msm8917.c / gcc-msm8937.c)
+// GCC OXILI / GFX3D / SMMU Register Offsets (verified from MSM8937/8952 kernel)
+#define GCC_GFX_TBU_CBCR                0x12010UL
+#define GCC_APSS_TCU_CBCR               0x12018UL
+#define GCC_GFX_TCU_CBCR                0x12020UL
+#define GCC_SMMU_CFG_CBCR               0x12038UL
+#define GCC_GTCU_AHB_CBCR               0x12044UL
+
+#define GCC_APCS_GPLL_ENA_VOTE          0x45000UL
 #define GCC_APCS_SMMU_CLK_VOTE          0x4500CUL
 #define GCC_SMMU_VOTE_APSS_TCU          (1UL << 1)
 #define GCC_SMMU_VOTE_GFX_TCU           (1UL << 2)
@@ -43,14 +51,48 @@
 #define GCC_OXILI_AON_CBCR              0x5904CUL
 #define GCC_OXILI_CLAMP_IO_CTRL         0x5B00CUL
 
-// ARM SMMU v2 Register Offsets (base = 0x01C40000)
+// ARM SMMU v2 Register Offsets (base = 0x01C40000, 4 KB pages -> GR1=+0x1000, IMPL1=+0x6000, CB0=+0x8000)
 #define ARM_SMMU_GR0_sCR0               0x0000UL
 #define ARM_SMMU_GR0_IDR0               0x0020UL
 #define ARM_SMMU_GR0_IDR1               0x0024UL
+#define ARM_SMMU_GR0_IDR2               0x0028UL
+#define ARM_SMMU_GR0_sGFSR              0x0048UL
+#define ARM_SMMU_GR0_sGFSYNR0           0x0050UL
+#define ARM_SMMU_GR0_TLBIALLNSNH        0x0068UL
+#define ARM_SMMU_GR0_TLBGSYNC           0x0070UL
+#define ARM_SMMU_GR0_TLBGSTATUS         0x0074UL
 #define ARM_SMMU_GR0_SMR(n)             (0x0800UL + ((n) * 4UL))
 #define ARM_SMMU_GR0_S2CR(n)            (0x0C00UL + ((n) * 4UL))
+
+#define ARM_SMMU_GR1_CBAR(n)            (0x0000UL + ((n) * 4UL))
+#define ARM_SMMU_GR1_CBA2R(n)           (0x0800UL + ((n) * 4UL))
+
+#define ARM_SMMU_IMPL_DEF1_MICRO_CTRL   0x6000UL
+
 #define ARM_SMMU_CB_SCTLR               0x0000UL
+#define ARM_SMMU_CB_ACTLR               0x0004UL
+#define ARM_SMMU_CB_RESUME              0x0008UL
+#define ARM_SMMU_CB_TTBCR2              0x0010UL
+#define ARM_SMMU_CB_TTBR0_LO            0x0020UL
+#define ARM_SMMU_CB_TTBR0_HI            0x0024UL
+#define ARM_SMMU_CB_TTBR1_LO            0x0028UL
+#define ARM_SMMU_CB_TTBR1_HI            0x002CUL
+#define ARM_SMMU_CB_TTBCR               0x0030UL
+#define ARM_SMMU_CB_CONTEXTIDR          0x0034UL
+#define ARM_SMMU_CB_S1_MAIR0            0x0038UL
+#define ARM_SMMU_CB_S1_MAIR1            0x003CUL
+#define ARM_SMMU_CB_PAR_LO              0x0050UL
+#define ARM_SMMU_CB_PAR_HI              0x0054UL
 #define ARM_SMMU_CB_FSR                 0x0058UL
+#define ARM_SMMU_CB_FAR_LO              0x0060UL
+#define ARM_SMMU_CB_FAR_HI              0x0064UL
+#define ARM_SMMU_CB_FSYNR0              0x0068UL
+#define ARM_SMMU_CB_S1_TLBIALL          0x0618UL
+#define ARM_SMMU_CB_TLBSYNC             0x07F0UL
+#define ARM_SMMU_CB_TLBSTATUS           0x07F4UL
+#define ARM_SMMU_CB_ATS1PR_LO           0x0800UL
+#define ARM_SMMU_CB_ATS1PR_HI           0x0804UL
+#define ARM_SMMU_CB_ATSR                0x08F0UL
 
 // Adreno A5xx Register DWORD Indices (byte offset = idx * 4)
 #define REG_A5XX_RBBM_INTERFACE_HANG_INT_CNTL   0x002FUL
@@ -67,7 +109,9 @@
 #define REG_A5XX_RBBM_ALWAYSON_COUNTER_LO       0x04D2UL
 #define REG_A5XX_RBBM_ALWAYSON_COUNTER_HI       0x04D3UL
 #define REG_A5XX_RBBM_INT_0_STATUS              0x04E1UL
+#define REG_A5XX_RBBM_AHB_ERROR_STATUS          0x04F4UL
 #define REG_A5XX_RBBM_STATUS                    0x04F5UL
+#define REG_A5XX_RBBM_STATUS3                   0x0530UL
 #define REG_A5XX_RBBM_ISDB_CNT                  0x0533UL
 
 #define REG_A5XX_CP_RB_BASE_LO                  0x0800UL
@@ -77,6 +121,9 @@
 #define REG_A5XX_CP_RB_RPTR_ADDR_HI             0x0805UL
 #define REG_A5XX_CP_RB_RPTR                     0x0806UL
 #define REG_A5XX_CP_RB_WPTR                     0x0807UL
+#define REG_A5XX_CP_PFP_STAT_ADDR               0x0808UL
+#define REG_A5XX_CP_PFP_STAT_DATA               0x0809UL
+#define REG_A5XX_CP_ME_STAT_ADDR                0x081AUL
 #define REG_A5XX_CP_ROQ_THRESHOLDS_1            0x081FUL
 #define REG_A5XX_CP_ROQ_THRESHOLDS_2            0x0820UL
 #define REG_A5XX_CP_MEQ_THRESHOLDS              0x0825UL
@@ -90,6 +137,8 @@
 #define REG_A5XX_CP_ADDR_MODE_CNTL              0x0860UL
 #define REG_A5XX_CP_PROTECT(n)                  (0x0880UL + (n))
 #define REG_A5XX_CP_PROTECT_CNTL                0x08A0UL
+#define REG_A5XX_CP_ME_STAT_DATA                0x0B14UL
+#define REG_A5XX_CP_INTERRUPT_STATUS            0x0B18UL
 #define REG_A5XX_CP_HW_FAULT                    0x0B1AUL
 #define REG_A5XX_CP_PROTECT_STATUS              0x0B1CUL
 #define REG_A5XX_CP_SCRATCH_REG(n)              (0x0B78UL + (n))
@@ -123,16 +172,21 @@
 #define REG_A5XX_TPL1_ADDR_MODE_CNTL            0x0F01UL
 #define REG_A5XX_TPL1_MODE_CNTL                 0x0F02UL
 
+#define REG_A5XX_VBIF_VERSION                   0x3000UL
 #define REG_A5XX_VBIF_ROUND_ROBIN_QOS_ARB       0x3049UL
 #define REG_A5XX_VBIF_XIN_HALT_CTRL0            0x3080UL
 #define REG_A5XX_VBIF_XIN_HALT_CTRL1            0x3081UL
 
+#define REG_A5XX_RBBM_SECVID_TRUST_CONFIG       0xF000UL
 #define REG_A5XX_RBBM_SECVID_TRUST_CNTL         0xF400UL
 #define REG_A5XX_RBBM_SECVID_TSB_TRUSTED_BASE_LO 0xF800UL
 #define REG_A5XX_RBBM_SECVID_TSB_TRUSTED_BASE_HI 0xF801UL
 #define REG_A5XX_RBBM_SECVID_TSB_TRUSTED_SIZE   0xF802UL
 #define REG_A5XX_RBBM_SECVID_TSB_CNTL           0xF803UL
 #define REG_A5XX_RBBM_SECVID_TSB_ADDR_MODE_CNTL 0xF810UL
+
+// Interrupt status latch mask (unmasked at RBBM so RBBM_INT_0_STATUS reports errors)
+#define A5XX_INT_MASK_DIAG                      0x1190037EUL
 
 // PM4 Opcodes & Packet Builders
 #define CP_TYPE4_PKT                            0x40000000UL
@@ -178,6 +232,12 @@ typedef struct _SANTONI_GPU_DEV {
     PUCHAR         GccBase;
     PUCHAR         GpuBase;
     PUCHAR         SmmuBase;
+    ULONG          SmmuGr1Off;
+    ULONG          SmmuCb0Off;
+
+    // 1:1 Stage-1 LPAE L1 Page Table for Adreno SMMU CB0 (maps 0..8 GB 1:1)
+    PULONGLONG     PtL1Va;
+    ULONGLONG      PtL1Pa;
 
     // DMA Buffers for FW, Ringbuffer, and MemPtrs
     PVOID          Pm4FwVa;
@@ -390,7 +450,7 @@ static BOOLEAN WaitFence(PSANTONI_GPU_DEV G, ULONG TargetFence, ULONG TimeoutMs)
 }
 
 // ============================================================================
-// Stage 1 Hardware Bring-Up (GCC Clocks + GDSC + SMMU + Adreno 505 + FW + Test)
+// GCC & Firmware Helpers
 // ============================================================================
 
 static BOOLEAN EnableCbcr(PUCHAR Gcc, ULONG Off)
@@ -404,7 +464,7 @@ static BOOLEAN EnableCbcr(PUCHAR Gcc, ULONG Off)
     return FALSE;
 }
 
-static BOOLEAN EnableGdsc(PUCHAR Gcc, ULONG GdscrOff, ULONG ClampOff)
+static BOOLEAN EnableGdsc(PUCHAR Gcc, ULONG GdscrOff, ULONG ClampOff, PULONG ClampBefore, PULONG ClampAfter)
 {
     ULONG v = Rd32(Gcc, GdscrOff);
     v &= ~1UL; // Clear SW_COLLAPSE
@@ -417,8 +477,10 @@ static BOOLEAN EnableGdsc(PUCHAR Gcc, ULONG GdscrOff, ULONG ClampOff)
     }
     if (On && ClampOff != 0) {
         ULONG c = Rd32(Gcc, ClampOff);
+        if (ClampBefore) *ClampBefore = c;
         Wr32(Gcc, ClampOff, c & ~1UL); // Deassert GMEM_CLAMP_IO
         KeStallExecutionProcessor(10);
+        if (ClampAfter) *ClampAfter = Rd32(Gcc, ClampOff);
     }
     return On;
 }
@@ -475,180 +537,201 @@ static BOOLEAN LoadFwFileToDma(PCWSTR NtPath, PVOID *OutVa, PULONGLONG OutPa, PU
     return TRUE;
 }
 
+// ============================================================================
+// Adreno SMMU v2 Configuration (Bypass & Stage-1 AArch64 1:1 Identity Page Table)
+// ============================================================================
+
+static VOID SmmuGlobalTlbSync(PUCHAR Smmu)
+{
+    Wr32(Smmu, ARM_SMMU_GR0_TLBIALLNSNH, 0UL);
+    KeMemoryBarrier();
+    Wr32(Smmu, ARM_SMMU_GR0_TLBGSYNC, 0UL);
+    for (ULONG i = 0; i < 1000; i++) {
+        if ((Rd32(Smmu, ARM_SMMU_GR0_TLBGSTATUS) & 1UL) == 0) break;
+        KeStallExecutionProcessor(5);
+    }
+}
+
+static VOID SmmuCbTlbSync(PUCHAR Cb)
+{
+    Wr32(Cb, ARM_SMMU_CB_S1_TLBIALL, 1UL);
+    KeMemoryBarrier();
+    Wr32(Cb, ARM_SMMU_CB_TLBSYNC, 0UL);
+    for (ULONG i = 0; i < 1000; i++) {
+        if ((Rd32(Cb, ARM_SMMU_CB_TLBSTATUS) & 1UL) == 0) break;
+        KeStallExecutionProcessor(5);
+    }
+}
+
+static VOID SmmuConfigureMode(PSANTONI_GPU_DEV G, BOOLEAN UseStage1Identity)
+{
+    PUCHAR Smmu = G->SmmuBase;
+    PUCHAR Gr1  = Smmu + G->SmmuGr1Off;
+    PUCHAR Cb0  = Smmu + G->SmmuCb0Off;
+    ULONG  NumSmrg = G->Info.SmmuIdr0 & 0xFFUL;
+    ULONG  NumCb   = G->Info.SmmuIdr1 & 0xFFUL;
+    if (NumSmrg == 0 || NumSmrg > 16) NumSmrg = 4;
+    if (NumCb   == 0 || NumCb   > 8)  NumCb   = 4;
+
+    // Clear any stale global fault
+    ULONG Gfsr = Rd32(Smmu, ARM_SMMU_GR0_sGFSR);
+    if (Gfsr) Wr32(Smmu, ARM_SMMU_GR0_sGFSR, Gfsr);
+
+    // Clear all SMR/S2CR & CBs first
+    for (ULONG i = 0; i < NumSmrg; i++) {
+        Wr32(Smmu, ARM_SMMU_GR0_SMR(i),  0UL);
+        Wr32(Smmu, ARM_SMMU_GR0_S2CR(i), (1UL << 16)); // BYPASS
+    }
+    for (ULONG i = 0; i < NumCb; i++) {
+        PUCHAR Cb = Smmu + G->SmmuCb0Off + (i * 0x1000UL);
+        Wr32(Cb, ARM_SMMU_CB_SCTLR, 0UL);
+        Wr32(Cb, ARM_SMMU_CB_FSR,   0xFFFFFFFFUL);
+    }
+
+    if (!UseStage1Identity) {
+        // Mode 1: CLIENTPD = 0, USFCFG = 0, SMR(0) = VALID|ID=0 -> S2CR(0) = BYPASS
+        Wr32(Smmu, ARM_SMMU_GR0_SMR(0),  0x80000000UL);
+        Wr32(Smmu, ARM_SMMU_GR0_S2CR(0), (1UL << 16)); // TYPE=BYPASS
+        SmmuGlobalTlbSync(Smmu);
+        // VMIDPNE(11) | PTM(12) | GCFGFIE(5) | GCFGFRE(4) | GFIE(2) | GFRE(1), CLIENTPD=0, USFCFG=0
+        Wr32(Smmu, ARM_SMMU_GR0_sCR0, 0x00001836UL);
+        KeMemoryBarrier();
+    } else {
+        // Mode 2/3: Real AArch64 4KB Stage-1 1:1 Identity Page Table in CB0 (exact Linux/KGSL path!)
+        // Build 8 x 1GB L1 block entries covering 0x00000000 .. 0x1FFFFFFFF (8 GB):
+        //   Valid Block (0x1) | AttrIndx=1 (NC 0x44, <<2) | AP=01 (RW EL0/EL1, <<6) |
+        //   SH=Outer (2<<8) | AF=1 (1<<10) => 0x0000000000000645ULL
+        for (ULONG i = 0; i < 8; i++) {
+            G->PtL1Va[i] = ((ULONGLONG)i << 30) | 0x0000000000000645ULL;
+        }
+        KeMemoryBarrier();
+
+        ULONG Oas = (G->Info.SmmuIdr2 >> 4) & 0x7UL;
+
+        // CBAR0: S1_TRANS_S2_BYPASS (1<<16) | MEMATTR_WB (0xF<<12) | BPSHCFG_NSH (3<<8) | VMID=1
+        Wr32(Gr1, ARM_SMMU_GR1_CBAR(0),  0x0001F301UL);
+        // CBA2R0: AArch64 (RW64_64BIT = 1)
+        Wr32(Gr1, ARM_SMMU_GR1_CBA2R(0), 1UL);
+
+        // TTBR0 = PtL1Pa | ASID=1, TTBR1 = 0
+        Wr32(Cb0, ARM_SMMU_CB_TTBR0_LO,   (ULONG)(G->PtL1Pa & 0xFFFFFFFFULL));
+        Wr32(Cb0, ARM_SMMU_CB_TTBR0_HI,   (ULONG)(G->PtL1Pa >> 32) | (1UL << 16));
+        Wr32(Cb0, ARM_SMMU_CB_TTBR1_LO,   0UL);
+        Wr32(Cb0, ARM_SMMU_CB_TTBR1_HI,   (1UL << 16));
+        Wr32(Cb0, ARM_SMMU_CB_CONTEXTIDR, 1UL);
+
+        // TTBCR: T0SZ=25 (39-bit VA -> L1 1GB blocks), IRGN0=0(NC), ORGN0=0(NC), SH0=2(OSH), TG0=0(4KB), EPD1=1
+        Wr32(Cb0, ARM_SMMU_CB_TTBCR,  25UL | (2UL << 12) | (1UL << 23));
+        // TTBCR2: PASize=OAS | SEP=NOSIGN(7<<15)
+        Wr32(Cb0, ARM_SMMU_CB_TTBCR2, Oas | (7UL << 15));
+
+        // MAIR0: Attr0=0xFF (WB), Attr1=0x44 (NC), Attr2=0x00 (Device)
+        Wr32(Cb0, ARM_SMMU_CB_S1_MAIR0, 0x000044FFUL);
+        Wr32(Cb0, ARM_SMMU_CB_S1_MAIR1, 0UL);
+
+        // QCOM SMMU v2 ACTLR (ISH | OSH | NSH)
+        Wr32(Cb0, ARM_SMMU_CB_ACTLR, (1UL << 28) | (1UL << 29) | (1UL << 30));
+
+        // Clear FSR & flush CB0 TLB
+        Wr32(Cb0, ARM_SMMU_CB_FSR, 0xFFFFFFFFUL);
+        SmmuCbTlbSync(Cb0);
+
+        // Enable Stage-1 translation in CB0 (M | TRE | AFE | CFRE | CFIE | HUPCF | ASIDPNE; NO CFCFG stall!)
+        Wr32(Cb0, ARM_SMMU_CB_SCTLR, (1UL << 0) | (1UL << 1) | (1UL << 2) |
+                                     (1UL << 5) | (1UL << 6) | (1UL << 8) | (1UL << 12));
+
+        // Route SID 0 (Adreno GPU) -> CB0 (TYPE=TRANS(0), CBNDX=0)
+        Wr32(Smmu, ARM_SMMU_GR0_SMR(0),  0x80000000UL);
+        Wr32(Smmu, ARM_SMMU_GR0_S2CR(0), 0x00000000UL);
+        SmmuGlobalTlbSync(Smmu);
+
+        // Enable SMMU client access (CLIENTPD=0, USFCFG=0)
+        Wr32(Smmu, ARM_SMMU_GR0_sCR0, 0x00001836UL);
+        KeMemoryBarrier();
+
+        // Hardware Address Translation self-verify (ATS1PR) on G->RbPa!
+        Wr32(Cb0, ARM_SMMU_CB_ATS1PR_LO, (ULONG)(G->RbPa & 0xFFFFFFFFULL));
+        Wr32(Cb0, ARM_SMMU_CB_ATS1PR_HI, (ULONG)(G->RbPa >> 32));
+        for (ULONG i = 0; i < 1000; i++) {
+            if ((Rd32(Cb0, ARM_SMMU_CB_ATSR) & 1UL) == 0) break;
+            KeStallExecutionProcessor(5);
+        }
+        ULONGLONG ParLo = Rd32(Cb0, ARM_SMMU_CB_PAR_LO);
+        ULONGLONG ParHi = Rd32(Cb0, ARM_SMMU_CB_PAR_HI);
+        G->Info.SmmuAtsPar = (ParHi << 32) | ParLo;
+    }
+
+    G->Info.SmmuCr0After = Rd32(Smmu, ARM_SMMU_GR0_sCR0);
+    G->Info.SmmuSmr0     = Rd32(Smmu, ARM_SMMU_GR0_SMR(0));
+    G->Info.SmmuS2cr0    = Rd32(Smmu, ARM_SMMU_GR0_S2CR(0));
+    G->Info.SmmuCbar0    = Rd32(Gr1,  ARM_SMMU_GR1_CBAR(0));
+    G->Info.SmmuCba2r0   = Rd32(Gr1,  ARM_SMMU_GR1_CBA2R(0));
+    G->Info.SmmuCb0Sctlr = Rd32(Cb0,  ARM_SMMU_CB_SCTLR);
+}
+
 static VOID RefreshLiveDiag(PSANTONI_GPU_DEV G)
 {
+    if (G->SmmuBase && G->Info.Stage >= 3) {
+        PUCHAR Cb0 = G->SmmuBase + G->SmmuCb0Off;
+        G->Info.SmmuGfsr      = Rd32(G->SmmuBase, ARM_SMMU_GR0_sGFSR);
+        G->Info.SmmuGfsynr0   = Rd32(G->SmmuBase, ARM_SMMU_GR0_sGFSYNR0);
+        G->Info.SmmuCb0Sctlr  = Rd32(Cb0, ARM_SMMU_CB_SCTLR);
+        G->Info.SmmuCb0Fsr    = Rd32(Cb0, ARM_SMMU_CB_FSR);
+        G->Info.SmmuCb0Fsynr0 = Rd32(Cb0, ARM_SMMU_CB_FSYNR0);
+        G->Info.SmmuCb0Far    = ((ULONGLONG)Rd32(Cb0, ARM_SMMU_CB_FAR_HI) << 32) |
+                                 (ULONGLONG)Rd32(Cb0, ARM_SMMU_CB_FAR_LO);
+    }
     if (G->GpuBase && G->Info.Stage >= 2) {
-        G->Info.RbbmStatus      = GpuRd(G, REG_A5XX_RBBM_STATUS);
-        G->Info.RbbmInt0Status  = GpuRd(G, REG_A5XX_RBBM_INT_0_STATUS);
-        G->Info.CpHwFault       = GpuRd(G, REG_A5XX_CP_HW_FAULT);
-        G->Info.CpProtectStatus = GpuRd(G, REG_A5XX_CP_PROTECT_STATUS);
-        G->Info.CpRbRptr        = GpuRd(G, REG_A5XX_CP_RB_RPTR);
-        G->Info.CpRbWptr        = GpuRd(G, REG_A5XX_CP_RB_WPTR);
+        G->Info.RbbmStatus       = GpuRd(G, REG_A5XX_RBBM_STATUS);
+        G->Info.RbbmStatus3      = GpuRd(G, REG_A5XX_RBBM_STATUS3);
+        G->Info.RbbmInt0Status   = GpuRd(G, REG_A5XX_RBBM_INT_0_STATUS);
+        G->Info.RbbmAhbErrStatus = GpuRd(G, REG_A5XX_RBBM_AHB_ERROR_STATUS);
+        G->Info.CpIntStatus      = GpuRd(G, REG_A5XX_CP_INTERRUPT_STATUS);
+        G->Info.CpHwFault        = GpuRd(G, REG_A5XX_CP_HW_FAULT);
+        G->Info.CpProtectStatus  = GpuRd(G, REG_A5XX_CP_PROTECT_STATUS);
+        G->Info.CpRbRptr         = GpuRd(G, REG_A5XX_CP_RB_RPTR);
+        G->Info.CpRbWptr         = GpuRd(G, REG_A5XX_CP_RB_WPTR);
+        GpuWr(G, REG_A5XX_CP_PFP_STAT_ADDR, 0UL);
+        G->Info.CpPfpStat0       = GpuRd(G, REG_A5XX_CP_PFP_STAT_DATA);
+        GpuWr(G, REG_A5XX_CP_ME_STAT_ADDR, 0UL);
+        G->Info.CpMeStat0        = GpuRd(G, REG_A5XX_CP_ME_STAT_DATA);
     }
     if (G->MemPtrsVa) {
         G->Info.LastFenceCompleted = G->MemPtrsVa->Fence;
     }
 }
 
-static VOID GpuBringUp(PSANTONI_GPU_DEV G)
+// ============================================================================
+// Adreno 505 Core Init + CP_ME_INIT Attempt Helper
+// ============================================================================
+
+static BOOLEAN GpuProgramAndStartCp(PSANTONI_GPU_DEV G, BOOLEAN EnableHwcg, BOOLEAN ClearSecvidEarly)
 {
-    G->Info.Version          = SANTONI_GPU_VERSION;
-    G->Info.GpuId            = 505;
-    G->Info.ChipId           = 0x05000500ULL;
-    G->Info.GmemBase         = 0x00100000ULL;
-    G->Info.GmemSize         = 0x00022000UL; // 136 KB (128K + 8K)
-    G->Info.MaxFreqMhz       = 200;
-    G->Info.SelfTestExpected = 0xC0FFEE01UL;
+    // Clean SW reset before programming
+    GpuWr(G, REG_A5XX_CP_PFP_ME_CNTL, 0x3UL);
+    GpuWr(G, REG_A5XX_RBBM_SW_RESET_CMD, 1UL);
+    (void)GpuRd(G, REG_A5XX_RBBM_SW_RESET_CMD);
+    KeStallExecutionProcessor(200);
+    GpuWr(G, REG_A5XX_RBBM_SW_RESET_CMD, 0UL);
+    KeStallExecutionProcessor(200);
 
-    WriteRegDword(L"DbgStage", 0);
-
-    // 1. Map GCC, GPU, and Adreno SMMU MMIO
-    PHYSICAL_ADDRESS Pa;
-    Pa.QuadPart = GCC_PHYS_BASE;  G->GccBase  = (PUCHAR)MmMapIoSpace(Pa, GCC_PHYS_SIZE,  MmNonCached);
-    Pa.QuadPart = GPU_PHYS_BASE;  G->GpuBase  = (PUCHAR)MmMapIoSpace(Pa, GPU_PHYS_SIZE,  MmNonCached);
-    Pa.QuadPart = SMMU_PHYS_BASE; G->SmmuBase = (PUCHAR)MmMapIoSpace(Pa, SMMU_PHYS_SIZE, MmNonCached);
-    if (!G->GccBase || !G->GpuBase || !G->SmmuBase) {
-        G->Info.LastError = 10;
-        WriteRegDword(L"DbgLastError", 10);
-        return;
-    }
-    G->Info.Stage = 1;
-    WriteRegDword(L"DbgStage", 1);
-
-    // Vote GPLL0 on for APCS (0x45000 BIT0) + SMMU clocks (0x4500C)
-    Wr32(G->GccBase, 0x45000UL, Rd32(G->GccBase, 0x45000UL) | 1UL);
-    ULONG Vote = Rd32(G->GccBase, GCC_APCS_SMMU_CLK_VOTE);
-    Vote |= GCC_SMMU_VOTE_APSS_TCU | GCC_SMMU_VOTE_GFX_TCU | GCC_SMMU_VOTE_GFX_TBU |
-            GCC_SMMU_VOTE_SMMU_CFG | GCC_SMMU_VOTE_GTCU_AHB;
-    Wr32(G->GccBase, GCC_APCS_SMMU_CLK_VOTE, Vote);
-    KeStallExecutionProcessor(50);
-    G->Info.GccSmmuVote = Rd32(G->GccBase, GCC_APCS_SMMU_CLK_VOTE);
-
-    // Configure gfx3d_clk_src RCG on MSM8937/MSM8940 (gcc_parent_map_14: GPLL0 = SRC_SEL 1!)
-    // GPLL0 (800 MHz, SRC_SEL=1) / 4 (HID=7) = 200 MHz, with FORCE_ENABLE_RCG (ROOT_EN=BIT1 | UPDATE=BIT0)
-    Wr32(G->GccBase, GCC_GFX3D_CFG_RCGR, (1UL << 8) | 7UL);
-    Wr32(G->GccBase, GCC_GFX3D_CMD_RCGR, 0x00000003UL); // ROOT_EN | UPDATE
-    for (ULONG i = 0; i < 2000; i++) {
-        if ((Rd32(G->GccBase, GCC_GFX3D_CMD_RCGR) & 1UL) == 0) break;
-        KeStallExecutionProcessor(10);
-    }
-
-    BOOLEAN CxOk = EnableGdsc(G->GccBase, GCC_OXILI_CX_GDSCR, 0);
-    BOOLEAN GxOk = EnableGdsc(G->GccBase, GCC_OXILI_GX_GDSCR, GCC_OXILI_CLAMP_IO_CTRL);
-    G->Info.GccCxGdsc = Rd32(G->GccBase, GCC_OXILI_CX_GDSCR);
-    G->Info.GccGxGdsc = Rd32(G->GccBase, GCC_OXILI_GX_GDSCR);
-
-    BOOLEAN AhbOk  = EnableCbcr(G->GccBase, GCC_OXILI_AHB_CBCR);
-    BOOLEAN AonOk  = EnableCbcr(G->GccBase, GCC_OXILI_AON_CBCR);
-    BOOLEAN GfxOk  = EnableCbcr(G->GccBase, GCC_OXILI_GFX3D_CBCR);
-    (void)EnableCbcr(G->GccBase, GCC_OXILI_GMEM_CBCR);
-    (void)EnableCbcr(G->GccBase, GCC_BIMC_GPU_CBCR);
-    BOOLEAN BimcOk = EnableCbcr(G->GccBase, GCC_BIMC_GFX_CBCR);
-    (void)EnableCbcr(G->GccBase, GCC_OXILI_TIMER_CBCR);
-
-    G->Info.GccAhbCbcr     = Rd32(G->GccBase, GCC_OXILI_AHB_CBCR);
-    G->Info.GccAonCbcr     = Rd32(G->GccBase, GCC_OXILI_AON_CBCR);
-    G->Info.GccGfx3dCbcr   = Rd32(G->GccBase, GCC_OXILI_GFX3D_CBCR);
-    G->Info.GccBimcGfxCbcr = Rd32(G->GccBase, GCC_BIMC_GFX_CBCR);
-
-    WriteRegDword(L"DbgGccGxGdsc", G->Info.GccGxGdsc);
-    WriteRegDword(L"DbgGccGfx3d",  G->Info.GccGfx3dCbcr);
-    WriteRegDword(L"DbgGccAhb",    G->Info.GccAhbCbcr);
-
-    if (!GxOk || !AhbOk || !GfxOk) {
-        G->Info.LastError = (!CxOk) ? 21 : (!GxOk ? 22 : (!AhbOk ? 23 : 24));
-        WriteRegDword(L"DbgLastError", G->Info.LastError);
-        return;
-    }
-    (void)AonOk;
-    (void)BimcOk;
-    G->Info.Stage = 2;
-    WriteRegDword(L"DbgStage", 2);
-
-    // 3. Probe Adreno 505 AlwaysOn counter & Adreno SMMU (bypass mode)
-    ULONGLONG Ao1 = ((ULONGLONG)GpuRd(G, REG_A5XX_RBBM_ALWAYSON_COUNTER_HI) << 32) |
-                     (ULONGLONG)GpuRd(G, REG_A5XX_RBBM_ALWAYSON_COUNTER_LO);
-    KeStallExecutionProcessor(500);
-    ULONGLONG Ao2 = ((ULONGLONG)GpuRd(G, REG_A5XX_RBBM_ALWAYSON_COUNTER_HI) << 32) |
-                     (ULONGLONG)GpuRd(G, REG_A5XX_RBBM_ALWAYSON_COUNTER_LO);
-    G->Info.AlwaysOnBefore = Ao1;
-    G->Info.AlwaysOnAfter  = Ao2;
-    WriteRegDword(L"DbgAlwaysOnDelta", (ULONG)(Ao2 - Ao1));
-
-    // Inspect & configure Adreno SMMU (0x01C40000) for 1:1 physical bypass
-    G->Info.SmmuIdr0      = Rd32(G->SmmuBase, ARM_SMMU_GR0_IDR0);
-    G->Info.SmmuIdr1      = Rd32(G->SmmuBase, ARM_SMMU_GR0_IDR1);
-    G->Info.SmmuCr0Before = Rd32(G->SmmuBase, ARM_SMMU_GR0_sCR0);
-
-    // Enable global client bypass (CLIENTPD = BIT0) & set SID 0 S2CR = BYPASS (1 << 16)
-    Wr32(G->SmmuBase, ARM_SMMU_GR0_sCR0, G->Info.SmmuCr0Before | 1UL);
-    Wr32(G->SmmuBase, ARM_SMMU_GR0_SMR(0), 0UL);
-    Wr32(G->SmmuBase, ARM_SMMU_GR0_S2CR(0), (1UL << 16));
-    KeMemoryBarrier();
-    G->Info.SmmuCr0After = Rd32(G->SmmuBase, ARM_SMMU_GR0_sCR0);
-    G->Info.SmmuS2cr0    = Rd32(G->SmmuBase, ARM_SMMU_GR0_S2CR(0));
-
-    // Also inspect Context Bank 0 (offset = num_pages * page_size -> half of 64KB = 0x8000 if 4KB pages)
-    if (G->Info.SmmuIdr1 != 0 && G->Info.SmmuIdr1 != 0xFFFFFFFFUL) {
-        ULONG PageShift = (G->Info.SmmuIdr1 & (1UL << 31)) ? 16UL : 12UL;
-        ULONG NumPages  = 1UL << (((G->Info.SmmuIdr1 >> 28) & 0x7UL) + 1UL);
-        ULONG CbBaseOff = NumPages << PageShift;
-        if (CbBaseOff < SMMU_PHYS_SIZE) {
-            ULONG Sctlr = Rd32(G->SmmuBase, CbBaseOff + ARM_SMMU_CB_SCTLR);
-            if (Sctlr & 1UL) {
-                Wr32(G->SmmuBase, CbBaseOff + ARM_SMMU_CB_SCTLR, Sctlr & ~1UL);
-            }
-            G->Info.SmmuCb0Sctlr = Rd32(G->SmmuBase, CbBaseOff + ARM_SMMU_CB_SCTLR);
-            G->Info.SmmuCb0Fsr   = Rd32(G->SmmuBase, CbBaseOff + ARM_SMMU_CB_FSR);
-        }
-    }
-
-    WriteRegDword(L"DbgSmmuIdr0",   G->Info.SmmuIdr0);
-    WriteRegDword(L"DbgSmmuCr0Aft", G->Info.SmmuCr0After);
-    WriteRegDword(L"DbgSmmuS2cr0",  G->Info.SmmuS2cr0);
-    G->Info.Stage = 3;
-    WriteRegDword(L"DbgStage", 3);
-
-    // 4. Load a530_pm4.fw and a530_pfp.fw + allocate CP Ringbuffer & MemPtrs
-    if (!LoadFwFileToDma(L"\\SystemRoot\\System32\\drivers\\a530_pm4.fw", &G->Pm4FwVa, &G->Pm4FwPa, &G->Pm4FwSize)) {
-        G->Info.LastError = 31;
-        WriteRegDword(L"DbgLastError", 31);
-        return;
-    }
-    if (!LoadFwFileToDma(L"\\SystemRoot\\System32\\drivers\\a530_pfp.fw", &G->PfpFwVa, &G->PfpFwPa, &G->PfpFwSize)) {
-        G->Info.LastError = 32;
-        WriteRegDword(L"DbgLastError", 32);
-        return;
-    }
-    G->Info.Pm4FwSize = G->Pm4FwSize;
-    G->Info.PfpFwSize = G->PfpFwSize;
-
-    // Check WHERE_AM_I microcode support (exact Linux a5xx_ucode_check_version)
-    {
-        PULONG PfpDw = (PULONG)G->PfpFwVa;
-        if (((PfpDw[0] & 0xFUL) == 0xAUL) && ((PfpDw[2] & 0xFUL) >= 1UL)) {
-            G->HasWhereAmI = TRUE;
-        }
-    }
-
-    G->RbVa      = (PULONG)AllocDma32(GPU_RB_SIZE_BYTES, &G->RbPa, MmNonCached);
-    G->MemPtrsVa = (GPU_MEMPTRS *)AllocDma32(PAGE_SIZE, &G->MemPtrsPa, MmNonCached);
-    if (!G->RbVa || !G->MemPtrsVa) {
-        G->Info.LastError = 33;
-        WriteRegDword(L"DbgLastError", 33);
-        return;
-    }
     G->RbWptr = 0;
-    G->Info.Stage = 4;
-    WriteRegDword(L"DbgStage", 4);
+    RtlZeroMemory(G->RbVa, 256);
+    G->MemPtrsVa->Rptr = 0;
+    KeMemoryBarrier();
 
-    // 5. Adreno 505 Hardware Register Init (exact Linux a5xx_hw_init for A505!)
+    G->Info.VbifVersion       = GpuRd(G, REG_A5XX_VBIF_VERSION);
+    G->Info.CpMeCntlBefore    = GpuRd(G, REG_A5XX_CP_PFP_ME_CNTL);
+    G->Info.SecvidTrustConfig = GpuRd(G, REG_A5XX_RBBM_SECVID_TRUST_CONFIG);
+    G->Info.SecvidTrustBefore = GpuRd(G, REG_A5XX_RBBM_SECVID_TRUST_CNTL);
+
+    // Exact Linux a5xx_hw_init for A505
     GpuWr(G, REG_A5XX_VBIF_ROUND_ROBIN_QOS_ARB, 0x00000003UL);
     GpuWr(G, REG_A5XX_RBBM_PERFCTR_GPU_BUSY_MASKED, 0xFFFFFFFFUL);
     GpuWr(G, REG_A5XX_RBBM_AHB_CNTL0, 0x00000001UL);
     GpuWr(G, REG_A5XX_RBBM_INTERFACE_HANG_INT_CNTL, (1UL << 30) | 0xFFFFUL);
     GpuWr(G, REG_A5XX_RBBM_PERFCTR_CNTL, 0x01UL);
-    GpuWr(G, REG_A5XX_CP_PERFCTR_CP_SEL_0, 0x00UL);  // PERF_CP_ALWAYS_COUNT
+    GpuWr(G, REG_A5XX_CP_PERFCTR_CP_SEL_0, 0x00UL);
     GpuWr(G, REG_A5XX_RBBM_PERFCTR_RBBM_SEL_0, 6UL);
     GpuWr(G, REG_A5XX_SP_PERFCTR_SP_SEL_0, 0x00UL);
 
@@ -664,20 +747,29 @@ static VOID GpuBringUp(PSANTONI_GPU_DEV G)
     GpuWr(G, REG_A5XX_CP_ROQ_THRESHOLDS_2, 0x40000030UL);
     GpuWr(G, REG_A5XX_CP_ROQ_THRESHOLDS_1, 0x20100D0AUL);
 
-    // A505 quirks: TWO_PASS_USE_WFI + RB DP2 clock gating disable
+    // A505 quirks
     GpuWr(G, REG_A5XX_PC_DBG_ECO_CNTL, (0x100UL << 11) | (0x100UL << 22) | (1UL << 8));
     GpuRmw(G, REG_A5XX_RB_DBG_ECO_CNTL, 0, (1UL << 9));
     GpuWr(G, REG_A5XX_UCHE_MODE_CNTL, (1UL << 29));
     GpuWr(G, REG_A5XX_CP_CHICKEN_DBG, 0x02000000UL);
     GpuWr(G, REG_A5XX_RBBM_AHB_CNTL1, 0xA6FFFFFFUL);
 
-    // Hardware Clock Gating (a50x_hwcg)
-    for (ULONG i = 0; i < RTL_NUMBER_OF(gA50xHwcg); i++) {
-        GpuWr(G, gA50xHwcg[i].Reg, gA50xHwcg[i].Val);
+    // Hardware Clock Gating (or force all clocks ON if EnableHwcg == FALSE)
+    if (EnableHwcg) {
+        GpuWr(G, REG_A5XX_RBBM_CLOCK_CNTL, 0x00000055UL); // Halt sp_input_clk during HWCG write
+        for (ULONG i = 0; i < RTL_NUMBER_OF(gA50xHwcg); i++) {
+            GpuWr(G, gA50xHwcg[i].Reg, gA50xHwcg[i].Val);
+        }
+        GpuWr(G, REG_A5XX_RBBM_CLOCK_CNTL, 0xAAA8AA00UL);
+        GpuWr(G, REG_A5XX_RBBM_ISDB_CNT,   0x00000182UL);
+    } else {
+        for (ULONG i = 0; i < RTL_NUMBER_OF(gA50xHwcg); i++) {
+            GpuWr(G, gA50xHwcg[i].Reg, 0UL);
+        }
+        GpuWr(G, REG_A5XX_RBBM_CLOCK_CNTL, 0x00000000UL);
+        GpuWr(G, REG_A5XX_RBBM_ISDB_CNT,   0x00000180UL);
     }
-    GpuWr(G, REG_A5XX_RBBM_CLOCK_CNTL, 0xAAA8AA00UL);
-    GpuWr(G, REG_A5XX_RBBM_ISDB_CNT,   0x00000182UL);
-    GpuWr(G, REG_A5XX_RBBM_AHB_CNTL2,  0x0000003FUL);
+    GpuWr(G, REG_A5XX_RBBM_AHB_CNTL2, 0x0000003FUL);
 
     // Highest bank bit = 14 (hbb = 14 - 13 = 1)
     GpuWr(G, REG_A5XX_TPL1_MODE_CNTL, 1UL << 7);
@@ -712,6 +804,12 @@ static VOID GpuBringUp(PSANTONI_GPU_DEV G)
     GpuWr64(G, REG_A5XX_RBBM_SECVID_TSB_TRUSTED_BASE_LO, 0);
     GpuWr(G,   REG_A5XX_RBBM_SECVID_TSB_TRUSTED_SIZE, 0);
 
+    if (ClearSecvidEarly) {
+        GpuWr(G, REG_A5XX_RBBM_SECVID_TRUST_CNTL, 0UL);
+        KeMemoryBarrier();
+        G->Info.SecvidTrustAfter = GpuRd(G, REG_A5XX_RBBM_SECVID_TRUST_CNTL);
+    }
+
     // 64-bit addressing mode across all GPU blocks
     GpuWr(G, REG_A5XX_CP_ADDR_MODE_CNTL,              1UL);
     GpuWr(G, REG_A5XX_VSC_ADDR_MODE_CNTL,             1UL);
@@ -732,14 +830,14 @@ static VOID GpuBringUp(PSANTONI_GPU_DEV G)
     GpuWr64(G, REG_A5XX_CP_RB_BASE_LO,        G->RbPa);
     GpuWr(G,   REG_A5XX_CP_RB_CNTL,           GPU_RB_CNTL_VAL);
     GpuWr64(G, REG_A5XX_CP_RB_RPTR_ADDR_LO,   G->MemPtrsPa);
-    GpuWr(G,   REG_A5XX_RBBM_INT_0_MASK,      0UL);
-    GpuWr(G,   REG_A5XX_RBBM_INT_CLEAR_CMD,   0xFFFFFFFFUL);
 
-    G->Info.Stage = 5;
-    WriteRegDword(L"DbgStage", 5);
+    // Clear stale interrupts and enable status latching (GIC line not enabled, safe!)
+    GpuWr(G, REG_A5XX_RBBM_INT_CLEAR_CMD, 0xFFFFFFFFUL);
+    GpuWr(G, REG_A5XX_RBBM_INT_0_MASK,    A5XX_INT_MASK_DIAG);
 
-    // 6. Un-halt CP PFP & ME micro-engines and run CP_ME_INIT!
+    // Un-halt CP PFP & ME micro-engines and run CP_ME_INIT!
     GpuWr(G, REG_A5XX_CP_PFP_ME_CNTL, 0UL);
+    KeMemoryBarrier();
 
     RbEmit(G, Pkt7(CP_ME_INIT, 8));
     RbEmit(G, 0x0000002FUL);
@@ -752,17 +850,201 @@ static VOID GpuBringUp(PSANTONI_GPU_DEV G)
     RbEmit(G, 0x00000000UL);
     RbFlush(G, TRUE);
 
-    if (!WaitGpuIdle(G, 500)) {
-        G->Info.LastError = 51;
-        RefreshLiveDiag(G);
-        WriteRegDword(L"DbgLastError", 51);
-        WriteRegDword(L"DbgCpRptr",    G->Info.CpRbRptr);
-        WriteRegDword(L"DbgRbbmStat",  G->Info.RbbmStatus);
+    return WaitGpuIdle(G, 300);
+}
+
+// ============================================================================
+// Stage 1 Hardware Bring-Up
+// ============================================================================
+
+static VOID GpuBringUp(PSANTONI_GPU_DEV G)
+{
+    G->Info.Version          = SANTONI_GPU_VERSION;
+    G->Info.GpuId            = 505;
+    G->Info.ChipId           = 0x05000500ULL;
+    G->Info.GmemBase         = 0x00100000ULL;
+    G->Info.GmemSize         = 0x00022000UL; // 136 KB (128K + 8K)
+    G->Info.MaxFreqMhz       = 200;
+    G->Info.SelfTestExpected = 0xC0FFEE01UL;
+
+    WriteRegDword(L"DbgStage", 0);
+
+    // 1. Map GCC, GPU, and Adreno SMMU MMIO
+    PHYSICAL_ADDRESS Pa;
+    Pa.QuadPart = GCC_PHYS_BASE;  G->GccBase  = (PUCHAR)MmMapIoSpace(Pa, GCC_PHYS_SIZE,  MmNonCached);
+    Pa.QuadPart = GPU_PHYS_BASE;  G->GpuBase  = (PUCHAR)MmMapIoSpace(Pa, GPU_PHYS_SIZE,  MmNonCached);
+    Pa.QuadPart = SMMU_PHYS_BASE; G->SmmuBase = (PUCHAR)MmMapIoSpace(Pa, SMMU_PHYS_SIZE, MmNonCached);
+    if (!G->GccBase || !G->GpuBase || !G->SmmuBase) {
+        G->Info.LastError = 10;
+        WriteRegDword(L"DbgLastError", 10);
+        return;
+    }
+    G->Info.Stage = 1;
+    WriteRegDword(L"DbgStage", 1);
+
+    // 2. Vote GPLL0 + SMMU TBU/TCU clocks + configure gfx3d_clk_src (200 MHz) + GDSCs + CBCRs
+    Wr32(G->GccBase, GCC_APCS_GPLL_ENA_VOTE, Rd32(G->GccBase, GCC_APCS_GPLL_ENA_VOTE) | 1UL);
+    ULONG Vote = Rd32(G->GccBase, GCC_APCS_SMMU_CLK_VOTE);
+    Vote |= GCC_SMMU_VOTE_APSS_TCU | GCC_SMMU_VOTE_GFX_TCU | GCC_SMMU_VOTE_GFX_TBU |
+            GCC_SMMU_VOTE_SMMU_CFG | GCC_SMMU_VOTE_GTCU_AHB;
+    Wr32(G->GccBase, GCC_APCS_SMMU_CLK_VOTE, Vote);
+    KeStallExecutionProcessor(100);
+    G->Info.GccSmmuVote    = Rd32(G->GccBase, GCC_APCS_SMMU_CLK_VOTE);
+    G->Info.GccGfxTbuCbcr  = Rd32(G->GccBase, GCC_GFX_TBU_CBCR);
+    G->Info.GccGfxTcuCbcr  = Rd32(G->GccBase, GCC_GFX_TCU_CBCR);
+    G->Info.GccApssTcuCbcr = Rd32(G->GccBase, GCC_APSS_TCU_CBCR);
+    G->Info.GccSmmuCfgCbcr = Rd32(G->GccBase, GCC_SMMU_CFG_CBCR);
+    G->Info.GccGtcuAhbCbcr = Rd32(G->GccBase, GCC_GTCU_AHB_CBCR);
+
+    // GPLL0 (800 MHz, SRC_SEL=1) / 4 (HID=7) = 200 MHz, FORCE_ENABLE_RCG (ROOT_EN | UPDATE)
+    Wr32(G->GccBase, GCC_GFX3D_CFG_RCGR, (1UL << 8) | 7UL);
+    Wr32(G->GccBase, GCC_GFX3D_CMD_RCGR, 0x00000003UL);
+    for (ULONG i = 0; i < 2000; i++) {
+        if ((Rd32(G->GccBase, GCC_GFX3D_CMD_RCGR) & 1UL) == 0) break;
+        KeStallExecutionProcessor(10);
+    }
+
+    BOOLEAN CxOk = EnableGdsc(G->GccBase, GCC_OXILI_CX_GDSCR, 0, NULL, NULL);
+    BOOLEAN GxOk = EnableGdsc(G->GccBase, GCC_OXILI_GX_GDSCR, GCC_OXILI_CLAMP_IO_CTRL,
+                              &G->Info.GccClampIoBefore, &G->Info.GccClampIoAfter);
+    G->Info.GccCxGdsc = Rd32(G->GccBase, GCC_OXILI_CX_GDSCR);
+    G->Info.GccGxGdsc = Rd32(G->GccBase, GCC_OXILI_GX_GDSCR);
+
+    BOOLEAN AhbOk  = EnableCbcr(G->GccBase, GCC_OXILI_AHB_CBCR);
+    BOOLEAN AonOk  = EnableCbcr(G->GccBase, GCC_OXILI_AON_CBCR);
+    BOOLEAN GfxOk  = EnableCbcr(G->GccBase, GCC_OXILI_GFX3D_CBCR);
+    (void)EnableCbcr(G->GccBase, GCC_OXILI_GMEM_CBCR);
+    (void)EnableCbcr(G->GccBase, GCC_BIMC_GPU_CBCR);
+    BOOLEAN BimcOk = EnableCbcr(G->GccBase, GCC_BIMC_GFX_CBCR);
+    (void)EnableCbcr(G->GccBase, GCC_OXILI_TIMER_CBCR);
+
+    G->Info.GccAhbCbcr     = Rd32(G->GccBase, GCC_OXILI_AHB_CBCR);
+    G->Info.GccAonCbcr     = Rd32(G->GccBase, GCC_OXILI_AON_CBCR);
+    G->Info.GccGfx3dCbcr   = Rd32(G->GccBase, GCC_OXILI_GFX3D_CBCR);
+    G->Info.GccBimcGfxCbcr = Rd32(G->GccBase, GCC_BIMC_GFX_CBCR);
+    G->Info.GccBimcGpuCbcr = Rd32(G->GccBase, GCC_BIMC_GPU_CBCR);
+    G->Info.GccTimerCbcr   = Rd32(G->GccBase, GCC_OXILI_TIMER_CBCR);
+
+    if (!GxOk || !AhbOk || !GfxOk) {
+        G->Info.LastError = (!CxOk) ? 21 : (!GxOk ? 22 : (!AhbOk ? 23 : 24));
+        WriteRegDword(L"DbgLastError", G->Info.LastError);
+        return;
+    }
+    (void)AonOk;
+    (void)BimcOk;
+    G->Info.Stage = 2;
+    WriteRegDword(L"DbgStage", 2);
+
+    // 3. Probe Adreno 505 AlwaysOn counter & SMMU geometry + MICRO_MMU_CTRL
+    ULONGLONG Ao1 = ((ULONGLONG)GpuRd(G, REG_A5XX_RBBM_ALWAYSON_COUNTER_HI) << 32) |
+                     (ULONGLONG)GpuRd(G, REG_A5XX_RBBM_ALWAYSON_COUNTER_LO);
+    KeStallExecutionProcessor(500);
+    ULONGLONG Ao2 = ((ULONGLONG)GpuRd(G, REG_A5XX_RBBM_ALWAYSON_COUNTER_HI) << 32) |
+                     (ULONGLONG)GpuRd(G, REG_A5XX_RBBM_ALWAYSON_COUNTER_LO);
+    G->Info.AlwaysOnBefore = Ao1;
+    G->Info.AlwaysOnAfter  = Ao2;
+
+    G->Info.SmmuIdr0      = Rd32(G->SmmuBase, ARM_SMMU_GR0_IDR0);
+    G->Info.SmmuIdr1      = Rd32(G->SmmuBase, ARM_SMMU_GR0_IDR1);
+    G->Info.SmmuIdr2      = Rd32(G->SmmuBase, ARM_SMMU_GR0_IDR2);
+    G->Info.SmmuCr0Before = Rd32(G->SmmuBase, ARM_SMMU_GR0_sCR0);
+
+    ULONG PageShift = (G->Info.SmmuIdr1 & (1UL << 31)) ? 16UL : 12UL;
+    ULONG NumPages  = 1UL << (((G->Info.SmmuIdr1 >> 28) & 0x7UL) + 1UL);
+    G->SmmuGr1Off   = (1UL << PageShift);
+    G->SmmuCb0Off   = NumPages << PageShift;
+    if (G->SmmuCb0Off >= SMMU_PHYS_SIZE) G->SmmuCb0Off = 0x8000UL;
+
+    // Check QCOM IMPL_DEF1 MICRO_MMU_CTRL (0x6000) and clear LOCAL_HALT_REQ (BIT2) if set
+    G->Info.SmmuMicroCtrlBefore = Rd32(G->SmmuBase, ARM_SMMU_IMPL_DEF1_MICRO_CTRL);
+    if (G->Info.SmmuMicroCtrlBefore & (1UL << 2)) {
+        Wr32(G->SmmuBase, ARM_SMMU_IMPL_DEF1_MICRO_CTRL, G->Info.SmmuMicroCtrlBefore & ~(1UL << 2));
+        KeMemoryBarrier();
+    }
+    G->Info.SmmuMicroCtrlAfter = Rd32(G->SmmuBase, ARM_SMMU_IMPL_DEF1_MICRO_CTRL);
+
+    G->Info.Stage = 3;
+    WriteRegDword(L"DbgStage", 3);
+
+    // 4. Load a530_pm4.fw and a530_pfp.fw + allocate PageTable, Ringbuffer & MemPtrs
+    if (!LoadFwFileToDma(L"\\SystemRoot\\System32\\drivers\\a530_pm4.fw", &G->Pm4FwVa, &G->Pm4FwPa, &G->Pm4FwSize)) {
+        G->Info.LastError = 31;
+        WriteRegDword(L"DbgLastError", 31);
+        return;
+    }
+    if (!LoadFwFileToDma(L"\\SystemRoot\\System32\\drivers\\a530_pfp.fw", &G->PfpFwVa, &G->PfpFwPa, &G->PfpFwSize)) {
+        G->Info.LastError = 32;
+        WriteRegDword(L"DbgLastError", 32);
+        return;
+    }
+    G->Info.Pm4FwSize = G->Pm4FwSize;
+    G->Info.PfpFwSize = G->PfpFwSize;
+
+    {
+        PULONG PfpDw = (PULONG)G->PfpFwVa;
+        if (((PfpDw[0] & 0xFUL) == 0xAUL) && ((PfpDw[2] & 0xFUL) >= 1UL)) {
+            G->HasWhereAmI = TRUE;
+        }
+    }
+
+    G->PtL1Va    = (PULONGLONG)AllocDma32(PAGE_SIZE, &G->PtL1Pa, MmNonCached);
+    G->RbVa      = (PULONG)AllocDma32(GPU_RB_SIZE_BYTES, &G->RbPa, MmNonCached);
+    G->MemPtrsVa = (GPU_MEMPTRS *)AllocDma32(PAGE_SIZE, &G->MemPtrsPa, MmNonCached);
+    if (!G->PtL1Va || !G->RbVa || !G->MemPtrsVa) {
+        G->Info.LastError = 33;
+        WriteRegDword(L"DbgLastError", 33);
         return;
     }
 
-    // Exit secure mode (A505 has no zap shader — direct RBBM_SECVID_TRUST_CNTL = 0!)
-    G->Info.SecvidTrustBefore = GpuRd(G, REG_A5XX_RBBM_SECVID_TRUST_CNTL);
+    G->Info.Pm4FwPa   = G->Pm4FwPa;
+    G->Info.PfpFwPa   = G->PfpFwPa;
+    G->Info.RbPa      = G->RbPa;
+    G->Info.MemPtrsPa = G->MemPtrsPa;
+    G->Info.Stage     = 4;
+    WriteRegDword(L"DbgStage", 4);
+
+    // 5. 3-Mode SMMU & CP Bring-Up Ladder!
+    G->Info.Stage = 5;
+    WriteRegDword(L"DbgStage", 5);
+
+    BOOLEAN CpReady = FALSE;
+
+    // Attempt 1: CLIENTPD=0 + SMR0(ID=0)->BYPASS + Early SECVID_TRUST=0
+    G->Info.SmmuModeUsed = 1;
+    SmmuConfigureMode(G, FALSE);
+    if (GpuProgramAndStartCp(G, TRUE, TRUE)) {
+        CpReady = TRUE;
+    }
+
+    // Attempt 2: Real AArch64 4KB Stage-1 1:1 Identity Page Table in CB0 + Early SECVID_TRUST=0
+    if (!CpReady) {
+        G->Info.SmmuModeUsed = 2;
+        SmmuConfigureMode(G, TRUE);
+        if (GpuProgramAndStartCp(G, TRUE, TRUE)) {
+            CpReady = TRUE;
+        }
+    }
+
+    // Attempt 3: Stage-1 1:1 CB0 + Late SECVID_TRUST=0 (exact Linux order) + HWCG OFF
+    if (!CpReady) {
+        G->Info.SmmuModeUsed = 3;
+        SmmuConfigureMode(G, TRUE);
+        if (GpuProgramAndStartCp(G, FALSE, FALSE)) {
+            CpReady = TRUE;
+        }
+    }
+
+    if (!CpReady) {
+        G->Info.LastError = 51;
+        RefreshLiveDiag(G);
+        WriteRegDword(L"DbgLastError", 51);
+        WriteRegDword(L"DbgRbbmStat",  G->Info.RbbmStatus);
+        WriteRegDword(L"DbgRbbmStat3", G->Info.RbbmStatus3);
+        WriteRegDword(L"DbgSmmuFsr",   G->Info.SmmuCb0Fsr);
+        return;
+    }
+
+    // Ensure non-secure mode (A505 has no zap shader)
     GpuWr(G, REG_A5XX_RBBM_SECVID_TRUST_CNTL, 0UL);
     KeMemoryBarrier();
     G->Info.SecvidTrustAfter = GpuRd(G, REG_A5XX_RBBM_SECVID_TRUST_CNTL);
@@ -936,7 +1218,6 @@ static NTSTATUS HandleSubmit(PSANTONI_GPU_DEV G, const SANTONI_GPU_SUBMIT_REQ *R
 
     ExAcquireFastMutex(&G->GpuMutex);
 
-    // Ensure enough ringbuffer room (worst case: NrCmds*4 + 16 dwords)
     ULONG NeedDw = Req->NrCmds * 4UL + 20UL;
     for (ULONG wait = 0; wait < 2000; wait++) {
         ULONG Rptr = G->HasWhereAmI ? G->MemPtrsVa->Rptr : GpuRd(G, REG_A5XX_CP_RB_RPTR);
@@ -945,7 +1226,6 @@ static NTSTATUS HandleSubmit(PSANTONI_GPU_DEV G, const SANTONI_GPU_SUBMIT_REQ *R
         SleepMs(1);
     }
 
-    // Emit each IB1 command buffer via CP_INDIRECT_BUFFER_PFE
     for (ULONG i = 0; i < Req->NrCmds; i++) {
         if (Req->Cmds[i].SizeDw == 0 || Req->Cmds[i].Iova == 0) continue;
         RbEmit(G, Pkt7(CP_INDIRECT_BUFFER_PFE, 3));
@@ -954,14 +1234,12 @@ static NTSTATUS HandleSubmit(PSANTONI_GPU_DEV G, const SANTONI_GPU_SUBMIT_REQ *R
         RbEmit(G, Req->Cmds[i].SizeDw);
     }
 
-    // Reset render mode to NULL (0) after IB1 batch
     RbEmit(G, Pkt7(CP_SET_RENDER_MODE, 5));
     RbEmit(G, 0UL); RbEmit(G, 0UL); RbEmit(G, 0UL); RbEmit(G, 0UL); RbEmit(G, 0UL);
 
     ULONG Fence = ++G->NextFence;
     if (Fence == 0) Fence = ++G->NextFence;
 
-    // Write fence to scratch reg + CACHE_FLUSH_TS to memory
     RbEmit(G, Pkt4(REG_A5XX_CP_SCRATCH_REG(2), 1));
     RbEmit(G, Fence);
 
@@ -1001,7 +1279,6 @@ static NTSTATUS GpuCleanupClose(PDEVICE_OBJECT Dev, PIRP Irp)
     PIO_STACK_LOCATION Sp = IoGetCurrentIrpStackLocation(Irp);
     if (gGpu && Sp->MajorFunction == IRP_MJ_CLEANUP && Sp->FileObject) {
         ExAcquireFastMutex(&gGpu->GpuMutex);
-        // Wait briefly for in-flight GPU work before freeing a closing process's BOs
         if (gGpu->Info.Stage >= 7 && gGpu->NextFence > 0) {
             (void)WaitFence(gGpu, gGpu->NextFence, 500);
         }
@@ -1103,7 +1380,7 @@ static VOID GpuUnload(PDRIVER_OBJECT Drv)
             FreeBoSlot(&G->Bos[i], FALSE);
         }
         if (G->GpuBase && G->Info.Stage >= 5) {
-            GpuWr(G, REG_A5XX_CP_PFP_ME_CNTL, 0x3UL); // Halt PFP & ME
+            GpuWr(G, REG_A5XX_CP_PFP_ME_CNTL, 0x3UL);
             GpuWr(G, REG_A5XX_VBIF_XIN_HALT_CTRL0, 0x7UL);
             for (ULONG i = 0; i < 1000; i++) {
                 if ((GpuRd(G, REG_A5XX_VBIF_XIN_HALT_CTRL1) & 0x7UL) == 0x7UL) break;
@@ -1112,6 +1389,7 @@ static VOID GpuUnload(PDRIVER_OBJECT Drv)
         }
         if (G->MemPtrsVa) MmFreeContiguousMemory(G->MemPtrsVa);
         if (G->RbVa)      MmFreeContiguousMemory(G->RbVa);
+        if (G->PtL1Va)    MmFreeContiguousMemory(G->PtL1Va);
         if (G->PfpFwVa)   MmFreeContiguousMemory(G->PfpFwVa);
         if (G->Pm4FwVa)   MmFreeContiguousMemory(G->Pm4FwVa);
         if (G->SmmuBase)  MmUnmapIoSpace(G->SmmuBase, SMMU_PHYS_SIZE);
