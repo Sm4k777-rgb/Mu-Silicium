@@ -119,13 +119,19 @@ jobs:
             /Fe:"$outDir\d3d11_diag.exe" ^
             /link /MACHINE:ARM64 /SUBSYSTEM:CONSOLE /LIBPATH:"$sdkUmLib" /LIBPATH:"$sdkUcLib" d3d11.lib dxgi.lib dxguid.lib kernel32.lib
           if errorlevel 1 exit /b 1
+          cl.exe /nologo /MT /O2 /W3 /D_ARM64_ /DARM64 ^
+            /I"$wdkUm" /I"$wdkShr" /I"$sdkUm" /I"$sdkShr" /I"$sdkUc" ^
+            "Drivers\SantoniDisplay\test_umd.c" ^
+            /Fe:"$outDir\test_umd.exe" ^
+            /link /MACHINE:ARM64 /SUBSYSTEM:CONSOLE /LIBPATH:"$sdkUmLib" /LIBPATH:"$sdkUcLib" kernel32.lib
+          if errorlevel 1 exit /b 1
           "@ | Set-Content -Path $buildBat -Encoding ASCII
 
           cmd.exe /c $buildBat
           if ($LASTEXITCODE -ne 0) { throw "Driver build failed!" }
 
           Remove-Item "$outDir\SantoniDisplay.obj", "$outDir\SantoniD3d11.obj", "$outDir\SantoniD3d11.res", "$outDir\SantoniD3d11.lib", "$outDir\SantoniD3d11.exp" -Force -ErrorAction SilentlyContinue
-          Remove-Item "SantoniFlashlight.obj", "d3d11_diag.obj" -Force -ErrorAction SilentlyContinue
+          Remove-Item "SantoniFlashlight.obj", "d3d11_diag.obj", "test_umd.obj" -Force -ErrorAction SilentlyContinue
           Copy-Item "Drivers\SantoniDisplay\SantoniDisplay.inf" $outDir
           Copy-Item "Drivers\SantoniDisplay\install_display.bat" $outDir
 
