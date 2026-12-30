@@ -8,8 +8,8 @@
 // Target: Xiaomi Redmi 4X (santoni / MSM8940 / Adreno 505) — Windows 11 ARM64
 //
 
-#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winternl.h>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
