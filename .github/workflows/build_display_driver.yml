@@ -52,9 +52,12 @@ jobs:
           $sdkUmLib = (Get-ChildItem $sdkArm -Recurse -Directory -Filter "arm64" | Where-Object { Test-Path (Join-Path $_.FullName "user32.lib") } | Select-Object -First 1).FullName
           $kmInc   = (Get-ChildItem $wdkPkg -Recurse -Directory -Filter "km"     | Where-Object { Test-Path (Join-Path $_.FullName "dispmprt.h") } | Select-Object -First 1).FullName
           $crtInc  = Join-Path $kmInc "crt"
+          $wdkUm   = (Get-ChildItem $wdkPkg -Recurse -Directory -Filter "um"     | Where-Object { Test-Path (Join-Path $_.FullName "d3d10umddi.h") } | Select-Object -First 1).FullName
           $wdkShr  = (Get-ChildItem $wdkPkg -Recurse -Directory -Filter "shared" | Select-Object -First 1).FullName
           $sdkShr  = (Get-ChildItem $sdkPkg -Recurse -Directory -Filter "shared" | Select-Object -First 1).FullName
           $sdkUm   = (Get-ChildItem $sdkPkg -Recurse -Directory -Filter "um"     | Select-Object -First 1).FullName
+          $sdkUc   = (Get-ChildItem $sdkPkg -Recurse -Directory -Filter "ucrt"   | Select-Object -First 1).FullName
+          $sdkUcLib = (Get-ChildItem $sdkArm -Recurse -Directory -Filter "arm64" | Where-Object { Test-Path (Join-Path $_.FullName "libucrt.lib") } | Select-Object -First 1).FullName
           $kmLib   = (Get-ChildItem $wdkPkg -Recurse -Directory -Filter "arm64"  | Where-Object { Test-Path (Join-Path $_.FullName "displib.lib") } | Select-Object -First 1).FullName
           $inf2cat = (Get-ChildItem packages -Recurse -Filter "inf2cat.exe"       | Select-Object -First 1).FullName
           $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*\x64\*" } | Select-Object -First 1).FullName
@@ -63,8 +66,10 @@ jobs:
           }
 
           Write-Host "KM Inc:   $kmInc"
+          Write-Host "WDK UM:   $wdkUm"
           Write-Host "WDK Shr:  $wdkShr"
           Write-Host "SDK Shr:  $sdkShr"
+          Write-Host "SDK UM:   $sdkUm"
           Write-Host "KM Lib:   $kmLib"
           Write-Host "Inf2Cat:  $inf2cat"
           Write-Host "SignTool: $signtool"
@@ -95,13 +100,32 @@ jobs:
             /Fe:"$outDir\4X Flashlight.exe" ^
             /link /MACHINE:ARM64 /SUBSYSTEM:WINDOWS /LIBPATH:"$sdkUmLib" user32.lib gdi32.lib kernel32.lib
           if errorlevel 1 exit /b 1
+          rc.exe /nologo /fo "$outDir\SantoniD3d11.res" "Drivers\SantoniDisplay\SantoniD3d11\SantoniD3d11.rc"
+          if errorlevel 1 exit /b 1
+          cl.exe /nologo /EHsc- /GR- /MT /O2 /W3 /std:c++17 ^
+            /D_ARM64_ /DARM64 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN ^
+            /I"$wdkUm" /I"$wdkShr" /I"$sdkUm" /I"$sdkShr" /I"$sdkUc" ^
+            /c /Fo"$outDir\SantoniD3d11.obj" "Drivers\SantoniDisplay\SantoniD3d11\SantoniD3d11.cpp"
+          if errorlevel 1 exit /b 1
+          link.exe /nologo /DLL /MACHINE:ARM64 /OPT:REF /OPT:ICF ^
+            /DEF:"Drivers\SantoniDisplay\SantoniD3d11\SantoniD3d11.def" ^
+            /LIBPATH:"$sdkUmLib" /LIBPATH:"$sdkUcLib" ^
+            kernel32.lib ^
+            /OUT:"$outDir\SantoniD3d11.dll" "$outDir\SantoniD3d11.obj" "$outDir\SantoniD3d11.res"
+          if errorlevel 1 exit /b 1
+          cl.exe /nologo /MT /O2 /W3 /D_ARM64_ /DARM64 ^
+            /I"$sdkUm" /I"$sdkShr" /I"$sdkUc" ^
+            "Drivers\SantoniDisplay\d3d11_diag.c" ^
+            /Fe:"$outDir\d3d11_diag.exe" ^
+            /link /MACHINE:ARM64 /SUBSYSTEM:CONSOLE /LIBPATH:"$sdkUmLib" /LIBPATH:"$sdkUcLib" d3d11.lib dxgi.lib dxguid.lib kernel32.lib
+          if errorlevel 1 exit /b 1
           "@ | Set-Content -Path $buildBat -Encoding ASCII
 
           cmd.exe /c $buildBat
           if ($LASTEXITCODE -ne 0) { throw "Driver build failed!" }
 
-          Remove-Item "$outDir\SantoniDisplay.obj" -Force
-          Remove-Item "SantoniFlashlight.obj" -Force -ErrorAction SilentlyContinue
+          Remove-Item "$outDir\SantoniDisplay.obj", "$outDir\SantoniD3d11.obj", "$outDir\SantoniD3d11.res", "$outDir\SantoniD3d11.lib", "$outDir\SantoniD3d11.exp" -Force -ErrorAction SilentlyContinue
+          Remove-Item "SantoniFlashlight.obj", "d3d11_diag.obj" -Force -ErrorAction SilentlyContinue
           Copy-Item "Drivers\SantoniDisplay\SantoniDisplay.inf" $outDir
           Copy-Item "Drivers\SantoniDisplay\install_display.bat" $outDir
 
@@ -111,11 +135,11 @@ jobs:
           $pfxPass = ConvertTo-SecureString -String "santoni" -Force -AsPlainText
           Export-PfxCertificate -Cert $cert -FilePath "$PWD\test.pfx" -Password $pfxPass | Out-Null
 
-          # Note: SantoniDisplay.inf references SantoniD3d10.dll & libgallium_wgl.dll
-          # (built by build_mesa_freedreno.yml), so catalog signing of the combined WDDM
-          # bundle is done by build_wddm_bundle.yml. Here we test-sign SantoniDisplay.sys directly.
+          # Note: SantoniDisplay.inf references SantoniD3d11.dll, SantoniD3d10.dll & libgallium_wgl.dll,
+          # so catalog signing of the combined WDDM bundle is done by build_wddm_bundle.yml.
           if ($signtool) {
             & $signtool sign /fd SHA256 /f "$PWD\test.pfx" /p "santoni" "$outDir\SantoniDisplay.sys"
+            & $signtool sign /fd SHA256 /f "$PWD\test.pfx" /p "santoni" "$outDir\SantoniD3d11.dll"
           }
 
           Get-ChildItem $outDir

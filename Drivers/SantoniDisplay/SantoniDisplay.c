@@ -92,6 +92,15 @@ int _fltused = 0;
 #define SANTONI_ESCAPE_FLASH_GET    1UL
 #define SANTONI_ESCAPE_FLASH_SET    2UL
 
+#define SANTONI_UMD_DIAG_MAGIC      0x554D4450UL  // "PMDU"
+
+typedef struct _SANTONI_UMD_DIAG_PING {
+    ULONG Magic;
+    ULONG Event;
+    ULONG Param1;
+    ULONG Param2;
+} SANTONI_UMD_DIAG_PING;
+
 typedef struct _SANTONI_FLASH_ESCAPE {
     ULONG Magic;
     ULONG Command;
@@ -263,6 +272,10 @@ typedef struct _SANTONI_DEVICE_CONTEXT {
     volatile LONG               DiagBltDstRc;
     volatile LONG               DiagSrcDim;
     volatile LONG               DiagDstDim;
+    volatile LONG               DiagUmdOpen;
+    volatile LONG               DiagUmdCaps;
+    volatile LONG               DiagUmdDev;
+    volatile LONG               DiagUmdPresent;
 
     // Adreno 505 GSIV 65 safety-net MMIO (only touched inside ISR if IRQ 65 fires)
     PUCHAR                      GccOxiliVa;
@@ -2218,6 +2231,55 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
     switch (pArg->Type) {
         case DXGKQAITYPE_UMDRIVERPRIVATE:
         {
+            SANTONI_UMD_DIAG_PING ping;
+            BOOLEAN isDiagPing = FALSE;
+            if (pArg->pInputData && pArg->InputDataSize >= sizeof(SANTONI_UMD_DIAG_PING)) {
+                RtlCopyMemory(&ping, pArg->pInputData, sizeof(ping));
+                if (ping.Magic == SANTONI_UMD_DIAG_MAGIC) isDiagPing = TRUE;
+            } else if (pArg->pOutputData && pArg->OutputDataSize >= sizeof(SANTONI_UMD_DIAG_PING)) {
+                RtlCopyMemory(&ping, pArg->pOutputData, sizeof(ping));
+                if (ping.Magic == SANTONI_UMD_DIAG_MAGIC) isDiagPing = TRUE;
+            }
+            if (isDiagPing) {
+                switch (ping.Event) {
+                    case 1: {
+                        LONG c = InterlockedIncrement(&ctx->DiagUmdOpen);
+                        SantoniDiagWriteDword(L"DiagUmdOpen", (ULONG)c);
+                        SantoniDiagWriteDword(L"DiagUmdOpenIf", ping.Param2);
+                        break;
+                    }
+                    case 2:
+                        SantoniDiagWriteDword(L"DiagUmdLoadErr", ping.Param2);
+                        break;
+                    case 3:
+                        SantoniDiagWriteDword(L"DiagUmdOpenHr", ping.Param2);
+                        break;
+                    case 4:
+                        SantoniDiagWriteDword(L"DiagUmdVers", (ping.Param1 << 16) | (ping.Param2 & 0xFFFFUL));
+                        break;
+                    case 5: {
+                        LONG c = InterlockedIncrement(&ctx->DiagUmdCaps);
+                        SantoniDiagWriteDword(L"DiagUmdCaps", (ULONG)c);
+                        break;
+                    }
+                    case 6: {
+                        LONG c = InterlockedIncrement(&ctx->DiagUmdDev);
+                        SantoniDiagWriteDword(L"DiagUmdDev", (ULONG)c);
+                        SantoniDiagWriteDword(L"DiagUmdDevIf", ping.Param1);
+                        SantoniDiagWriteDword(L"DiagUmdDevHr", ping.Param2);
+                        break;
+                    }
+                    case 7: {
+                        LONG c = InterlockedIncrement(&ctx->DiagUmdPresent);
+                        SantoniDiagWriteDword(L"DiagUmdPresent", (ULONG)c);
+                        SantoniDiagWriteDword(L"DiagUmdPresKind", ping.Param1);
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                return STATUS_SUCCESS;
+            }
             RtlZeroMemory(pArg->pOutputData, pArg->OutputDataSize);
             if (pArg->OutputDataSize >= sizeof(LUID)) {
                 RtlCopyMemory(pArg->pOutputData, &ctx->StartInfo.AdapterLuid, sizeof(LUID));
@@ -4096,7 +4158,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     // Arm boot-safe strike counter (flushed immediately to eMMC via ZwFlushKey;
     // cleared to 0 ONLY after 30 REAL NON-BLACK frames blit to 0x90000000!)
     SantoniWriteBootStrikes(bootStrikes + 1UL);
-    SantoniDiagWriteDword(L"DiagVer", 0x00020006UL);
+    SantoniDiagWriteDword(L"DiagVer", 0x00020007UL);
     SantoniDiagWriteDword(L"DiagStep", 0x0001UL);
     g_WddmMode = TRUE;
 

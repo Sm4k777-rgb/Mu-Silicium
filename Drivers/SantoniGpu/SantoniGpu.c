@@ -15,7 +15,7 @@
 #include "SantoniGpu.h"
 
 #define SANTONI_GPU_TAG                 'uGpS'
-#define SANTONI_GPU_VERSION             0x00010204UL
+#define SANTONI_GPU_VERSION             0x00010205UL
 
 // Dynamic 4 KB SMMU IOVA window at L1[1] (0x40000000..0x7FFFFFFF = 1 GB = 262,144 pages)
 #define SANTONI_IOVA_WIN_BASE           0x40000000ULL
@@ -790,12 +790,14 @@ static VOID RefreshLiveDiag(PSANTONI_GPU_DEV G)
 static BOOLEAN GpuProgramAndStartCp(PSANTONI_GPU_DEV G, BOOLEAN DoSwReset, BOOLEAN EnableHwcg, BOOLEAN UseNoUpdate)
 {
     if (DoSwReset) {
+        GpuWr(G, REG_A5XX_RBBM_INT_0_MASK, 0UL);
+        GpuWr(G, REG_A5XX_RBBM_INT_CLEAR_CMD, 0xFFFFFFFFUL);
         GpuWr(G, REG_A5XX_CP_PFP_ME_CNTL, 0x3UL);
         GpuWr(G, REG_A5XX_RBBM_SW_RESET_CMD, 1UL);
         (void)GpuRd(G, REG_A5XX_RBBM_SW_RESET_CMD);
-        KeStallExecutionProcessor(200);
+        SleepMs(2);
         GpuWr(G, REG_A5XX_RBBM_SW_RESET_CMD, 0UL);
-        KeStallExecutionProcessor(200);
+        SleepMs(2);
     }
 
     G->RbWptr = 0;
@@ -1161,8 +1163,10 @@ static VOID GpuBringUp(PSANTONI_GPU_DEV G)
 
     if (G->Info.SelfTestActual == 0xC0FFEE01UL && G->Info.SelfTestFence == 1UL) {
         G->Info.Stage = 7;
+        G->Info.LastError = 0;
         WriteRegDword(L"DbgStage", 7);
         WriteRegDword(L"DbgSelfTest", G->Info.SelfTestActual);
+        WriteRegDword(L"DbgLastError", 0);
     } else {
         G->Info.LastError = 61;
         WriteRegDword(L"DbgLastError", 61);
@@ -1567,8 +1571,10 @@ static NTSTATUS GpuIoctl(PDEVICE_OBJECT Dev, PIRP Irp)
         St = STATUS_DEVICE_NOT_READY;
     } else if (Code == IOCTL_SANTONI_GPU_GET_INFO) {
         if (Buf && OutL >= sizeof(SANTONI_GPU_INFO)) {
+            static volatile LONG sRetryCnt = 0;
             ExAcquireFastMutex(&G->GpuMutex);
-            if (G->Info.Stage < 7 && (G->Info.LastError == 31 || G->Info.LastError == 32)) {
+            if (G->Info.Stage < 7 &&
+                (G->Info.LastError == 31 || G->Info.LastError == 32 || InterlockedIncrement(&sRetryCnt) <= 2)) {
                 G->Info.LastError = 0;
                 GpuBringUp(G);
             }

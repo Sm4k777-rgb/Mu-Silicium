@@ -70,6 +70,7 @@ jobs:
           # Clean INF staging folder containing ONLY files declared in SantoniDisplay.inf
           Copy-Item "Drivers\SantoniDisplay\SantoniDisplay.inf" $stageInf
           Copy-Item "dl\display\SantoniDisplay.sys"             $stageInf
+          Copy-Item "dl\display\SantoniD3d11.dll"               $stageInf
           Copy-Item "dl\mesa\SantoniD3d10.dll"                  $stageInf
           Copy-Item "dl\mesa\libgallium_wgl.dll"                $stageInf
 
@@ -83,6 +84,7 @@ jobs:
           Copy-Item "dl\gpu\SantoniGpu.sys" $outDir
           foreach ($bin in @(
             "$stageInf\SantoniDisplay.sys",
+            "$stageInf\SantoniD3d11.dll",
             "$stageInf\SantoniD3d10.dll",
             "$stageInf\libgallium_wgl.dll",
             "$outDir\SantoniGpu.sys"
@@ -101,6 +103,7 @@ jobs:
           # Assemble final flat user-ready folder
           Copy-Item "$stageInf\*"                           $outDir
           Copy-Item "dl\display\4X Flashlight.exe"          $outDir
+          Copy-Item "dl\display\d3d11_diag.exe"             $outDir
           Copy-Item "dl\gpu\gpu_test.exe"                   $outDir
           Copy-Item "dl\gpu\gl_cube_test.exe"               $outDir
           Copy-Item "Drivers\SantoniGpu\firmware\a530_pm4.fw" $outDir
