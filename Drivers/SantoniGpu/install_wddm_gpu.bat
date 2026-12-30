@@ -20,7 +20,7 @@ certutil -addstore -f Root "%~dp0SantoniTestCert.cer" >nul
 certutil -addstore -f TrustedPublisher "%~dp0SantoniTestCert.cer" >nul
 echo       Certificate installed.
 
-echo [2/6] Copying SantoniGpu.sys v1.2.0 and Adreno 505 microcode...
+echo [2/6] Copying SantoniGpu.sys v1.2.3 and Adreno 505 microcode...
 sc stop SantoniGpu >nul 2>&1
 timeout /t 1 /nobreak >nul
 copy /y "%~dp0SantoniGpu.sys" "%SystemRoot%\System32\drivers\SantoniGpu.sys" >nul

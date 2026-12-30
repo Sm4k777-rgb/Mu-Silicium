@@ -15,7 +15,7 @@
 #include "SantoniGpu.h"
 
 #define SANTONI_GPU_TAG                 'uGpS'
-#define SANTONI_GPU_VERSION             0x00010202UL
+#define SANTONI_GPU_VERSION             0x00010203UL
 
 // Dynamic 4 KB SMMU IOVA window at L1[1] (0x40000000..0x7FFFFFFF = 1 GB = 262,144 pages)
 #define SANTONI_IOVA_WIN_BASE           0x40000000ULL
@@ -419,7 +419,7 @@ static VOID RbFlush(PSANTONI_GPU_DEV G, BOOLEAN SyncWhereAmI)
 
 static BOOLEAN WaitGpuIdle(PSANTONI_GPU_DEV G, ULONG TimeoutMs)
 {
-    for (ULONG t = 0; t < TimeoutMs * 10UL; t++) {
+    for (ULONG t = 0; t < 50; t++) {
         ULONG Rptr = G->HasWhereAmI ? G->MemPtrsVa->Rptr : GpuRd(G, REG_A5XX_CP_RB_RPTR);
         ULONG Stat = GpuRd(G, REG_A5XX_RBBM_STATUS);
         if (Rptr == G->RbWptr && (Stat & 0xFFFFFFFEUL) == 0) {
@@ -427,7 +427,19 @@ static BOOLEAN WaitGpuIdle(PSANTONI_GPU_DEV G, ULONG TimeoutMs)
         }
         KeStallExecutionProcessor(100);
     }
-    return FALSE;
+    ULONGLONG Start = KeQueryInterruptTime();
+    ULONGLONG Limit = (ULONGLONG)TimeoutMs * 10000ULL;
+    for (;;) {
+        ULONG Rptr = G->HasWhereAmI ? G->MemPtrsVa->Rptr : GpuRd(G, REG_A5XX_CP_RB_RPTR);
+        ULONG Stat = GpuRd(G, REG_A5XX_RBBM_STATUS);
+        if (Rptr == G->RbWptr && (Stat & 0xFFFFFFFEUL) == 0) {
+            return TRUE;
+        }
+        if ((KeQueryInterruptTime() - Start) >= Limit) {
+            return FALSE;
+        }
+        SleepMs(1);
+    }
 }
 
 static BOOLEAN WaitFence(PSANTONI_GPU_DEV G, ULONG TargetFence, ULONG TimeoutMs)
@@ -488,32 +500,6 @@ static BOOLEAN EnableCbcr(PUCHAR Gcc, ULONG Off)
         KeStallExecutionProcessor(10);
     }
     return FALSE;
-}
-
-static VOID DisableCbcr(PUCHAR Gcc, ULONG Off)
-{
-    ULONG v = Rd32(Gcc, Off);
-    Wr32(Gcc, Off, v & ~1UL);
-    for (ULONG i = 0; i < 1000; i++) {
-        if ((Rd32(Gcc, Off) & 0x80000000UL) != 0) break;
-        KeStallExecutionProcessor(5);
-    }
-}
-
-static VOID DisableGdsc(PUCHAR Gcc, ULONG GdscrOff, ULONG ClampOff)
-{
-    if (ClampOff != 0) {
-        ULONG c = Rd32(Gcc, ClampOff);
-        Wr32(Gcc, ClampOff, c | 1UL);
-        KeStallExecutionProcessor(20);
-    }
-    ULONG v = Rd32(Gcc, GdscrOff);
-    Wr32(Gcc, GdscrOff, v | 1UL);
-    for (ULONG i = 0; i < 5000; i++) {
-        if ((Rd32(Gcc, GdscrOff) & 0x80000000UL) == 0) break;
-        KeStallExecutionProcessor(10);
-    }
-    KeStallExecutionProcessor(50);
 }
 
 static BOOLEAN EnableGdsc(PUCHAR Gcc, ULONG GdscrOff, ULONG ClampOff)
@@ -947,7 +933,7 @@ static BOOLEAN GpuProgramAndStartCp(PSANTONI_GPU_DEV G, BOOLEAN DoSwReset, BOOLE
     RbEmit(G, 0x00000000UL);
     RbFlush(G, TRUE);
 
-    return WaitGpuIdle(G, DoSwReset ? 1000 : 400);
+    return WaitGpuIdle(G, DoSwReset ? 2000 : 500);
 }
 
 // ============================================================================
@@ -990,15 +976,10 @@ static VOID GpuBringUp(PSANTONI_GPU_DEV G)
     SetGfx3dRcg(G->GccBase, (1UL << 8) | 7UL);
 
     BOOLEAN CxOk = EnableGdsc(G->GccBase, GCC_OXILI_CX_GDSCR, 0);
-    // Warm-restart safety: if GX_GDSC is already powered on (e.g. sc stop + sc start),
-    // cleanly gate GX clocks and power-cycle GX_GDSC so CP PFP/ME/RB start from cold state!
-    if ((Rd32(G->GccBase, GCC_OXILI_GX_GDSCR) & 0x80000000UL) != 0) {
-        DisableCbcr(G->GccBase, GCC_OXILI_GFX3D_CBCR);
-        DisableCbcr(G->GccBase, GCC_OXILI_GMEM_CBCR);
-        DisableCbcr(G->GccBase, GCC_OXILI_TIMER_CBCR);
-        DisableCbcr(G->GccBase, GCC_OXILI_AHB_CBCR);
-        DisableGdsc(G->GccBase, GCC_OXILI_GX_GDSCR, GCC_OXILI_CLAMP_IO_CTRL);
-    }
+    // NEVER collapse OXILI_GX_GDSC / assert CLAMP_IO_CTRL live on warm restart — on MSM8940
+    // clamping GX_GDSC while BIMC/SMMU are active stalls subsequent AHB accesses (BSOD 0x133)!
+    // Instead detect warm restart and use clean RBBM_SW_RESET_CMD in Attempt 1.
+    BOOLEAN GxAlreadyOn = ((Rd32(G->GccBase, GCC_OXILI_GX_GDSCR) & 0x80000000UL) != 0);
     BOOLEAN GxOk = EnableGdsc(G->GccBase, GCC_OXILI_GX_GDSCR, GCC_OXILI_CLAMP_IO_CTRL);
     G->Info.GccCxGdsc = Rd32(G->GccBase, GCC_OXILI_CX_GDSCR);
     G->Info.GccGxGdsc = Rd32(G->GccBase, GCC_OXILI_GX_GDSCR);
@@ -1100,19 +1081,19 @@ static VOID GpuBringUp(PSANTONI_GPU_DEV G)
     G->Info.Stage = 5;
     BOOLEAN CpReady = FALSE;
 
-    // Attempt 1: 200 MHz, NO SW_RESET, HWCG ON, NO_UPDATE=0 (exact KGSL cold start!)
+    // Attempt 1: 200 MHz, NO SW_RESET on cold boot (or clean SW_RESET on warm restart), HWCG ON
     G->Info.AttemptUsed = 1;
     G->Info.MaxFreqMhz  = 200;
-    if (GpuProgramAndStartCp(G, FALSE, TRUE, FALSE)) {
+    if (GpuProgramAndStartCp(G, GxAlreadyOn, TRUE, FALSE)) {
         CpReady = TRUE;
     }
 
-    // Attempt 2: 50 MHz (GPLL0 / 16: SRC_SEL=1, HID=31), SW_RESET, HWCG ON, NO_UPDATE=1
+    // Attempt 2: 50 MHz (GPLL0 / 16: SRC_SEL=1, HID=31), SW_RESET, HWCG ON
     if (!CpReady) {
         G->Info.AttemptUsed = 2;
         G->Info.MaxFreqMhz  = 50;
         SetGfx3dRcg(G->GccBase, (1UL << 8) | 31UL);
-        if (GpuProgramAndStartCp(G, TRUE, TRUE, TRUE)) {
+        if (GpuProgramAndStartCp(G, TRUE, TRUE, FALSE)) {
             CpReady = TRUE;
         }
     }
