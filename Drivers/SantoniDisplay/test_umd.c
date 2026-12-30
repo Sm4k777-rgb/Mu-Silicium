@@ -107,6 +107,101 @@ static void APIENTRY MockSetError(D3D10DDI_HRTCORELAYER hCore, HRESULT hr)
     fflush(stdout);
 }
 
+static UINT64 g_MockPagingFence = 1;
+static void  *g_MockLock2Buf = NULL;
+static SIZE_T g_MockLock2Bytes = 0;
+static UINT   g_MockLock2Pitch = 0;
+static BOOL   g_MockLock2Wc = FALSE;
+static D3DKMT_HANDLE g_MockNextAlloc = 0x9001;
+
+static HRESULT APIENTRY MockCreatePagingQueue(HANDLE hDevice, D3DDDICB_CREATEPAGINGQUEUE *pData)
+{
+    (void)hDevice;
+    if (!pData) return E_INVALIDARG;
+    pData->hPagingQueue = 0x8001;
+    pData->hSyncObject = 0x8002;
+    pData->FenceValueCPUVirtualAddress = &g_MockPagingFence;
+    printf("  [KT] pfnCreatePagingQueueCb ok\n");
+    fflush(stdout);
+    return S_OK;
+}
+
+static HRESULT APIENTRY MockDestroyPagingQueue(HANDLE hDevice, D3DDDI_DESTROYPAGINGQUEUE *pData)
+{
+    (void)hDevice; (void)pData;
+    return S_OK;
+}
+
+static HRESULT APIENTRY MockAllocate(HANDLE hDevice, D3DDDICB_ALLOCATE *pData)
+{
+    (void)hDevice;
+    if (!pData || pData->NumAllocations == 0 || !pData->pAllocationInfo2) return E_INVALIDARG;
+    struct { UINT magic, ver, w, h, pitch, fmt; UINT64 size; } surf;
+    ZeroMemory(&surf, sizeof(surf));
+    if (pData->pAllocationInfo2[0].pPrivateDriverData &&
+        pData->pAllocationInfo2[0].PrivateDriverDataSize >= sizeof(surf)) {
+        memcpy(&surf, pData->pAllocationInfo2[0].pPrivateDriverData, sizeof(surf));
+    }
+    SIZE_T bytes = (SIZE_T)((surf.size ? surf.size : 65536ULL) + 4095ULL) & ~4095ULL;
+    if (g_MockLock2Buf) { VirtualFree(g_MockLock2Buf, 0, MEM_RELEASE); g_MockLock2Buf = NULL; }
+    // Try PAGE_WRITECOMBINE first (exact match for WDDM Cached=0 + Adreno 505 SMMU Normal-NC!)
+    g_MockLock2Buf = VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_WRITECOMBINE);
+    g_MockLock2Wc = (g_MockLock2Buf != NULL);
+    if (!g_MockLock2Buf) {
+        g_MockLock2Buf = VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    }
+    if (!g_MockLock2Buf) return E_OUTOFMEMORY;
+    memset(g_MockLock2Buf, 0, bytes);
+    g_MockLock2Bytes = bytes;
+    g_MockLock2Pitch = surf.pitch ? surf.pitch : 256u;
+    pData->pAllocationInfo2[0].hAllocation = g_MockNextAlloc++;
+    pData->hKMResource = 0x9500;
+    printf("  [KT] pfnAllocateCb %ux%u pitch=%u bytes=%llu buf=%p wc=%d\n",
+           surf.w, surf.h, g_MockLock2Pitch, (unsigned long long)bytes, g_MockLock2Buf, g_MockLock2Wc);
+    fflush(stdout);
+    return S_OK;
+}
+
+static HRESULT APIENTRY MockMapGpuVa(HANDLE hDevice, D3DDDI_MAPGPUVIRTUALADDRESS *pData)
+{
+    (void)hDevice;
+    if (!pData) return E_INVALIDARG;
+    pData->VirtualAddress = 0x0000000100000000ULL;
+    pData->PagingFenceValue = ++g_MockPagingFence;
+    return S_OK;
+}
+
+static HRESULT APIENTRY MockMakeResident(HANDLE hDevice, D3DDDI_MAKERESIDENT *pData)
+{
+    (void)hDevice;
+    if (!pData) return E_INVALIDARG;
+    pData->PagingFenceValue = ++g_MockPagingFence;
+    return S_OK;
+}
+
+static HRESULT APIENTRY MockLock2(HANDLE hDevice, D3DDDICB_LOCK2 *pData)
+{
+    (void)hDevice;
+    if (!pData || !g_MockLock2Buf) return E_INVALIDARG;
+    pData->pData = g_MockLock2Buf;
+    printf("  [KT] pfnLock2Cb hAlloc=0x%X -> pData=%p\n", pData->hAllocation, pData->pData);
+    fflush(stdout);
+    return S_OK;
+}
+
+static HRESULT APIENTRY MockUnlock2(HANDLE hDevice, CONST D3DDDICB_UNLOCK2 *pData)
+{
+    (void)hDevice; (void)pData;
+    return S_OK;
+}
+
+static HRESULT APIENTRY MockDeallocate2(HANDLE hDevice, CONST D3DDDICB_DEALLOCATE2 *pData)
+{
+    (void)hDevice; (void)pData;
+    if (g_MockLock2Buf) { VirtualFree(g_MockLock2Buf, 0, MEM_RELEASE); g_MockLock2Buf = NULL; }
+    return S_OK;
+}
+
 static HRESULT APIENTRY MockPresentCb(DXGI_DDI_HDEVICE hDev, DXGIDDICB_PRESENT *pData)
 {
     (void)hDev; (void)pData;
@@ -396,6 +491,92 @@ static int Run3DPipelineTest(D3D10DDI_HDEVICE hDev, const D3D11_1DDI_DEVICEFUNCS
     }
     fflush(stdout);
 
+    // [12b] ZERO-REBOOT PROOF OF LIVE DWM PATH:
+    //       CreateResource(BIND_PRESENT | BIND_RENDER_TARGET) -> Bc250EnsureSurface ->
+    //       pfnLock2Cb -> WINSYS_HANDLE_TYPE_USER_MEMORY -> IOCTL_SANTONI_GPU_BO_IMPORT_UVA
+    //       (Adreno 505 SMMU CB0 L3 4KB PTEs at 0x4000xxxx!) -> Clear + Textured Draw + Flush
+    //       -> Direct CPU read of the Lock2 linear buffer!
+    printf("[12b] Testing IMPORT_UVA (SMMU L3) Linear Presentable RT (exact DWM path)...\n");
+    fflush(stdout);
+    {
+        D3D11DDIARG_CREATERESOURCE presArg;
+        ZeroMemory(&presArg, sizeof(presArg));
+        presArg.pMipInfoList = &mip2d;
+        presArg.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
+        presArg.Usage = D3D10_DDI_USAGE_DEFAULT;
+        presArg.BindFlags = D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_PRESENT;
+        presArg.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        presArg.SampleDesc.Count = 1;
+        presArg.MipLevels = 1;
+        presArg.ArraySize = 1;
+
+        D3D10DDI_HRESOURCE hPresRes = { calloc(1, resSz + 64) };
+        D3D10DDI_HRTRESOURCE rtPresRes = { (HANDLE)(ULONG_PTR)0x6010 };
+        g_LastUmError = S_OK;
+        f->pfnCreateResource(hDev, &presArg, hPresRes, rtPresRes);
+        printf("    CreateResource(BIND_PRESENT) done (lastUmErr=0x%08lX)\n", (unsigned long)g_LastUmError);
+        fflush(stdout);
+
+        if (SUCCEEDED(g_LastUmError) && g_MockLock2Buf) {
+            D3D10DDIARG_CREATERENDERTARGETVIEW prtvArg;
+            ZeroMemory(&prtvArg, sizeof(prtvArg));
+            prtvArg.hDrvResource = hPresRes;
+            prtvArg.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            prtvArg.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
+            D3D10DDI_HRENDERTARGETVIEW hPrtv = { calloc(1, rtvSz + 64) };
+            D3D10DDI_HRTRENDERTARGETVIEW rtPrtv = { (HANDLE)(ULONG_PTR)0x7010 };
+            f->pfnCreateRenderTargetView(hDev, &prtvArg, hPrtv, rtPrtv);
+
+            FLOAT clearCol2[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+            f->pfnClearRenderTargetView(hDev, hPrtv, clearCol2);
+            f->pfnSetRenderTargets(hDev, &hPrtv, 1, 0, nullDsv, NULL, NULL, 0, 0, 0, 0);
+            f->pfnSetViewports(hDev, 1, 0, &vp);
+            f->pfnSetBlendState(hDev, hBs, blendFactor, 0xFFFFFFFFu);
+            f->pfnSetRasterizerState(hDev, hRs);
+            f->pfnIaSetInputLayout(hDev, hIl);
+            f->pfnIaSetTopology(hDev, D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            f->pfnIaSetVertexBuffers(hDev, 0, 1, &hVb, &stride, &offset);
+            f->pfnVsSetShader(hDev, hVs);
+            f->pfnPsSetShader(hDev, hPs);
+            f->pfnPsSetShaderResources(hDev, 0, 1, &hSrv);
+            f->pfnPsSetSamplers(hDev, 0, 1, &hSmp);
+            f->pfnPsSetConstantBuffers(hDev, 0, 1, &hCb, NULL, NULL);
+
+            f->pfnDraw(hDev, 3, 0);
+            // Copy to staging too so we can compare GPU-side copy vs direct CPU read of Lock2 VA!
+            f->pfnResourceCopy(hDev, hStgRes, hPresRes);
+            f->pfnFlush(hDev, 0);
+            MemoryBarrier();
+
+            // Force GPU fence completion by mapping staging
+            D3D10DDI_MAPPED_SUBRESOURCE m2;
+            ZeroMemory(&m2, sizeof(m2));
+            f->pfnStagingResourceMap(hDev, hStgRes, 0, D3D10_DDI_MAP_READ, 0, &m2);
+            UINT32 stgPx = 0;
+            if (m2.pData) {
+                stgPx = *(const UINT32 *)((const BYTE *)m2.pData + (H / 2) * m2.RowPitch + (W / 2) * 4);
+                f->pfnStagingResourceUnmap(hDev, hStgRes, 0);
+            }
+
+            const BYTE *lbase = (const BYTE *)g_MockLock2Buf;
+            UINT32 lpx0 = *(const UINT32 *)(lbase + 0);
+            UINT32 lpxC = *(const UINT32 *)(lbase + (H / 2) * g_MockLock2Pitch + (W / 2) * 4);
+            printf("    Lock2(wc=%d) px[0,0]=0x%08X px[32,32]=0x%08X | StagingCopy=0x%08X (expected ~0xFF806040)\n",
+                   g_MockLock2Wc, lpx0, lpxC, stgPx);
+            if ((lpxC & 0xF0F0F0F0u) == 0xF0806040u) {
+                printf("    >>> IMPORT_UVA SMMU L3 LINEAR RENDER VERIFIED 100%%! <<<\n");
+            } else {
+                printf("    [WARN] IMPORT_UVA mismatch (Lock2 vs Staging)!\n");
+            }
+            fflush(stdout);
+
+            f->pfnDestroyRenderTargetView(hDev, hPrtv);
+            free(hPrtv.pDrvPrivate);
+        }
+        f->pfnDestroyResource(hDev, hPresRes);
+        free(hPresRes.pDrvPrivate);
+    }
+
     // [13] Cleanup
     D3D10DDI_HSHADER nullSh = { NULL };
     f->pfnVsSetShader(hDev, nullSh);
@@ -525,9 +706,17 @@ int main(void)
 
     D3DDDI_DEVICECALLBACKS ktCbs;
     ZeroMemory(&ktCbs, sizeof(ktCbs));
-    ktCbs.pfnCreateContextVirtualCb = MockCreateContextVirtual;
-    ktCbs.pfnDestroyContextCb       = MockDestroyContext;
-    ktCbs.pfnEscapeCb               = MockEscape;
+    ktCbs.pfnCreateContextVirtualCb  = MockCreateContextVirtual;
+    ktCbs.pfnDestroyContextCb        = MockDestroyContext;
+    ktCbs.pfnEscapeCb                = MockEscape;
+    ktCbs.pfnCreatePagingQueueCb     = MockCreatePagingQueue;
+    ktCbs.pfnDestroyPagingQueueCb    = MockDestroyPagingQueue;
+    ktCbs.pfnAllocateCb              = MockAllocate;
+    ktCbs.pfnMapGpuVirtualAddressCb  = MockMapGpuVa;
+    ktCbs.pfnMakeResidentCb          = MockMakeResident;
+    ktCbs.pfnLock2Cb                 = MockLock2;
+    ktCbs.pfnUnlock2Cb               = MockUnlock2;
+    ktCbs.pfnDeallocate2Cb           = MockDeallocate2;
 
     D3D10DDI_CORELAYER_DEVICECALLBACKS umCbs;
     ZeroMemory(&umCbs, sizeof(umCbs));

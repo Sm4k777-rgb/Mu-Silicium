@@ -594,13 +594,19 @@ static VOID APIENTRY WrapSetErrorCb(D3D10DDI_HRTCORELAYER hCore, HRESULT hr)
     if (dev && dev->um && dev->um->pfnSetErrorCb) dev->um->pfnSetErrorCb(hCore, hr);
 }
 
+static volatile LONG g_AllocEscSent = 0;
+static volatile LONG g_LockOkEscSent = 0;
+static volatile LONG g_LockFailEscSent = 0;
+
 static HRESULT APIENTRY WrapAllocateCb(HANDLE hDev, D3DDDICB_ALLOCATE *pData)
 {
     Device *dev = FindDevByKmt(hDev);
     HRESULT hr = (dev && dev->kt.pfnAllocateCb) ? dev->kt.pfnAllocateCb(hDev, pData) : E_FAIL;
     if (dev && dev->adapter) {
         SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2AllocCb);
-        SendDiagEscape(dev->adapter->rt_adapter.handle, dev->hKmtDevice, dev->kt.pfnEscapeCb, 9, 0, (UINT32)hr);
+        if (FAILED(hr) || InterlockedCompareExchange(&g_AllocEscSent, 1, 0) == 0) {
+            SendDiagEscape(dev->adapter->rt_adapter.handle, dev->hKmtDevice, dev->kt.pfnEscapeCb, 9, 0, (UINT32)hr);
+        }
     }
     return hr;
 }
@@ -611,7 +617,16 @@ static HRESULT APIENTRY WrapLock2Cb(HANDLE hDev, D3DDDICB_LOCK2 *pData)
     HRESULT hr = (dev && dev->kt.pfnLock2Cb) ? dev->kt.pfnLock2Cb(hDev, pData) : E_FAIL;
     if (dev && dev->adapter) {
         SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2Lock2Cb);
-        SendDiagEscape(dev->adapter->rt_adapter.handle, dev->hKmtDevice, dev->kt.pfnEscapeCb, 10, 0, (UINT32)hr);
+        UINT32 hAlloc = pData ? (UINT32)pData->hAllocation : 0u;
+        if (FAILED(hr)) {
+            if (InterlockedIncrement(&g_LockFailEscSent) <= 16) {
+                SendDiagEscape(dev->adapter->rt_adapter.handle, dev->hKmtDevice, dev->kt.pfnEscapeCb, 10, hAlloc, (UINT32)hr);
+            }
+        } else {
+            if (InterlockedIncrement(&g_LockOkEscSent) <= 64) {
+                SendDiagEscape(dev->adapter->rt_adapter.handle, dev->hKmtDevice, dev->kt.pfnEscapeCb, 10, hAlloc, (UINT32)hr);
+            }
+        }
     }
     return hr;
 }
