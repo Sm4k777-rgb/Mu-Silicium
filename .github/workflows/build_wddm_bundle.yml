@@ -104,6 +104,7 @@ jobs:
           Copy-Item "$stageInf\*"                           $outDir
           Copy-Item "dl\display\4X Flashlight.exe"          $outDir
           Copy-Item "dl\display\d3d11_diag.exe"             $outDir
+          Copy-Item "dl\display\test_umd.exe"               $outDir
           Copy-Item "dl\gpu\gpu_test.exe"                   $outDir
           Copy-Item "dl\gpu\gl_cube_test.exe"               $outDir
           Copy-Item "Drivers\SantoniGpu\firmware\a530_pm4.fw" $outDir

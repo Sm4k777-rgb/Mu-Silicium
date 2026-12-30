@@ -361,6 +361,33 @@ HRESULT Bc250WaitPresentIdle(Device *) { return S_OK; }
     )
     replace_exact(
         device_cpp,
+        """   for (auto stage : {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_GEOMETRY}) {
+      for (unsigned i = 0; i < PIPE_MAX_SAMPLERS; ++i)
+         pDevice->samplers[stage][i] = pDevice->default_sampler;
+      pipe->bind_sampler_states(pipe, stage, 0, PIPE_MAX_SAMPLERS, pDevice->samplers[stage]);
+   }""",
+        """   for (auto stage : {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_GEOMETRY}) {
+      const unsigned max_samplers = MIN2((unsigned)PIPE_MAX_SAMPLERS,
+                                         (unsigned)screen->shader_caps[stage].max_texture_samplers);
+      for (unsigned i = 0; i < PIPE_MAX_SAMPLERS; ++i)
+         pDevice->samplers[stage][i] = pDevice->default_sampler;
+      if (max_samplers > 0)
+         pipe->bind_sampler_states(pipe, stage, 0, max_samplers, pDevice->samplers[stage]);
+   }""",
+        "Device.cpp clamp default sampler bind to hardware max_texture_samplers (FD505)",
+    )
+    shader_cpp = mesa / "src/gallium/frontends/d3d10umd/Shader.cpp"
+    replace_exact(
+        shader_cpp,
+        """   pipe->bind_sampler_states(pipe, shader_type, 0, PIPE_MAX_SAMPLERS, samplers);""",
+        """   const unsigned max_samplers = MIN2((unsigned)PIPE_MAX_SAMPLERS,
+                                      (unsigned)pipe->screen->shader_caps[shader_type].max_texture_samplers);
+   if (max_samplers > 0)
+      pipe->bind_sampler_states(pipe, shader_type, 0, max_samplers, samplers);""",
+        "Shader.cpp clamp SetSamplers to hardware max_texture_samplers (FD505)",
+    )
+    replace_exact(
+        device_cpp,
         """   auto *hosted=(Bc250HostProbeState *)pDevice->hosted_state;
    if (hosted && hosted->present_sync) {
       HRESULT hr=Bc250WaitPresentIdle(pDevice);
@@ -698,8 +725,19 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
 #include <stdint.h>
 
 #include "pipe/p_screen.h"
+#include "compiler/glsl_types.h"
 #include "freedreno/d3dkmt/fd_d3dkmt_public.h"
 #include "SantoniGpu.h"
+
+static INIT_ONCE g_glsl_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK
+init_glsl_singletons(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+   (void)once; (void)param; (void)ctx;
+   glsl_type_singleton_init_or_ref();
+   return TRUE;
+}
 
 bool
 santoni_gpu_is_ready(void)
@@ -724,16 +762,21 @@ santoni_gpu_is_ready(void)
 struct pipe_screen *
 d3d10_create_screen(void)
 {
+   /* CRITICAL: d3d10umd does not run st/mesa, so we MUST initialize Mesa's
+    * global GLSL/NIR type singleton allocator BEFORE fd_d3dkmt_screen_create /
+    * fd5_context_create compiles any internal Freedreno NIR blit/clear shader!
+    */
+   InitOnceExecuteOnce(&g_glsl_once, init_glsl_singletons, NULL, NULL);
    return fd_d3dkmt_screen_create(NULL);
 }
 ''', encoding="utf-8")
-    print(f"Patched {d3d10_gdi} (direct Freedreno FD505 screen)")
+    print(f"Patched {d3d10_gdi} (direct Freedreno FD505 screen + glsl_type_singleton_init_or_ref)")
 
-    # 14. Add Windows version resource (VS_VERSION_INFO 2.0.0.0) & clean targets/d3d10umd/meson.build
+    # 14. Add Windows version resource (VS_VERSION_INFO 2.0.1.0) & clean targets/d3d10umd/meson.build
     rc_file = mesa / "src/gallium/targets/d3d10umd/SantoniD3d10.rc"
     rc_file.write_text(r'''1 VERSIONINFO
- FILEVERSION 2,0,0,0
- PRODUCTVERSION 2,0,0,0
+ FILEVERSION 2,0,1,0
+ PRODUCTVERSION 2,0,1,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x00040004L
