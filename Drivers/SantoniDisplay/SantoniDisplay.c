@@ -247,6 +247,16 @@ typedef struct _SANTONI_DEVICE_CONTEXT {
     volatile LONG               DiagPresent;
     volatile LONG               DiagVsync;
     volatile LONG               DiagIrqCnt;
+    volatile LONG               DiagNonBlack;
+    volatile LONG               DiagLastPx;
+    volatile LONG               DiagMapCache;
+    volatile LONG               DiagBltCall;
+    volatile LONG               DiagBltSrcNull;
+    volatile LONG               DiagBltDstNull;
+    volatile LONG               DiagBltCopyOk;
+    volatile LONG               DiagBltPx;
+    volatile LONG               DiagSrcDim;
+    volatile LONG               DiagDstDim;
 
     // Adreno 505 GSIV 65 safety-net MMIO (only touched inside ISR if IRQ 65 fires)
     PUCHAR                      GccOxiliVa;
@@ -358,9 +368,24 @@ static VOID SantoniDiagMark(PSANTONI_DEVICE_CONTEXT Ctx, ULONG Bit)
     }
 }
 
+static VOID SantoniFlushParamsKey(VOID)
+{
+    UNICODE_STRING keyName;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hKey = NULL;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    RtlInitUnicodeString(&keyName, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\SantoniDisplay\\Parameters");
+    InitializeObjectAttributes(&oa, &keyName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ZwOpenKey(&hKey, KEY_ALL_ACCESS, &oa)) && hKey) {
+        (VOID)ZwFlushKey(hKey);
+        ZwClose(hKey);
+    }
+}
+
 static VOID SantoniWriteBootStrikes(ULONG Strikes)
 {
     SantoniDiagWriteDword(L"BootStrikes", Strikes);
+    SantoniFlushParamsKey();
 }
 
 // ============================================================================
@@ -1092,11 +1117,15 @@ static PUCHAR SantoniAllocMapKernelVa(PSANTONI_ALLOCATION Alloc)
         __try {
             va = (PUCHAR)MmMapLockedPagesSpecifyCache(
                 mdl, KernelMode, MmWriteCombined, NULL, FALSE, NormalPagePriority);
-            if (!va) {
+            if (va) {
+                if (Alloc->Adapter) InterlockedOr(&Alloc->Adapter->DiagMapCache, 1L);
+            } else {
                 va = (PUCHAR)MmMapLockedPagesSpecifyCache(
                     mdl, KernelMode, MmCached, NULL, FALSE, NormalPagePriority);
+                if (Alloc->Adapter) InterlockedOr(&Alloc->Adapter->DiagMapCache, va ? 2L : 4L);
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (Alloc->Adapter) InterlockedOr(&Alloc->Adapter->DiagMapCache, 8L);
             va = NULL;
         }
         if (va) {
@@ -1572,10 +1601,44 @@ static VOID SantoniScanoutPrimary(PSANTONI_DEVICE_CONTEXT Ctx)
             if (rot != D3DKMDT_VPPR_IDENTITY) useNeon = TRUE;
 #endif
             __try {
+                // Sample a 4x4 grid inside the primary surface to verify real non-black pixels!
+                ULONG samplePx = 0;
+                LONG gx, gy;
+                LONG sw = fullRect.right;
+                LONG sh = fullRect.bottom;
+                if (sw >= 16 && sh >= 16) {
+                    for (gy = 1; gy <= 4 && samplePx == 0; gy++) {
+                        LONG sy = (sh * gy) / 5;
+                        const ULONG *row = (const ULONG *)(srcVa + (SIZE_T)sy * (SIZE_T)alloc->Pitch);
+                        for (gx = 1; gx <= 4; gx++) {
+                            LONG sx = (sw * gx) / 5;
+                            ULONG px = row[sx];
+                            if ((px & 0x00FFFFFFUL) != 0) {
+                                samplePx = px;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (samplePx != 0) {
+                    InterlockedExchange(&Ctx->DiagLastPx, (LONG)samplePx);
+                    InterlockedIncrement(&Ctx->DiagNonBlack);
+                }
+
                 if (rot == D3DKMDT_VPPR_IDENTITY) {
                     BltRectUnrotated(Ctx, srcVa, (INT)alloc->Pitch, &fullRect);
                 } else {
                     BltRectRotated(Ctx, srcVa, (INT)alloc->Pitch, &fullRect, rot, useNeon);
+                }
+
+                // While frames are still all-black, paint a tiny 16x16 cyan probe square at (0,0)
+                // on FbVa to prove physical scanout to 0x90000000 + LCD backlight are alive!
+                if (InterlockedOr(&Ctx->DiagNonBlack, 0) == 0 && Ctx->FbWidth >= 16 && Ctx->FbHeight >= 16) {
+                    ULONG py, px2;
+                    for (py = 0; py < 16; py++) {
+                        ULONG *dst = (ULONG *)(Ctx->FbVa + (SIZE_T)py * (SIZE_T)Ctx->FbPitch);
+                        for (px2 = 0; px2 < 16; px2++) dst[px2] = 0xFF00AAFFUL;
+                    }
                 }
                 blitted = TRUE;
             } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1646,8 +1709,8 @@ static VOID SantoniFlipThreadProc(PVOID Context)
                 SantoniDispatchNotify(ctx, &n);
                 InterlockedIncrement(&ctx->DiagVsync);
 
-                // Boot-Safe Guard: ONLY clear BootStrikes once REAL frames have blitted to 0x90000000!
-                if (!ctx->BootStrikesCleared && InterlockedOr(&ctx->DiagBlitOk, 0) >= 30) {
+                // Boot-Safe Guard: ONLY clear BootStrikes once 30 REAL NON-BLACK frames have blitted!
+                if (!ctx->BootStrikesCleared && InterlockedOr(&ctx->DiagNonBlack, 0) >= 30) {
                     ctx->BootStrikesCleared = TRUE;
                     SantoniWriteBootStrikes(0);
                 }
@@ -1655,16 +1718,30 @@ static VOID SantoniFlipThreadProc(PVOID Context)
 
             // Periodically flush live diagnostic counters (every ~1 sec)
             if ((++diagFlushDiv % 60UL) == 0 && ctx->Started) {
-                SantoniDiagWriteDword(L"DiagAptMap",    (ULONG)ctx->DiagAptMap);
-                SantoniDiagWriteDword(L"DiagPteSeg0",   (ULONG)ctx->DiagPteSeg0);
-                SantoniDiagWriteDword(L"DiagPteSeg1",   (ULONG)ctx->DiagPteSeg1);
-                SantoniDiagWriteDword(L"DiagFlip",      (ULONG)ctx->DiagFlip);
-                SantoniDiagWriteDword(L"DiagBlitOk",    (ULONG)ctx->DiagBlitOk);
-                SantoniDiagWriteDword(L"DiagBlitNull",  (ULONG)ctx->DiagBlitNull);
-                SantoniDiagWriteDword(L"DiagCreateDev", (ULONG)ctx->DiagCreateDev);
-                SantoniDiagWriteDword(L"DiagPresent",   (ULONG)ctx->DiagPresent);
-                SantoniDiagWriteDword(L"DiagVsync",     (ULONG)ctx->DiagVsync);
-                SantoniDiagWriteDword(L"DiagIrqCnt",    (ULONG)ctx->DiagIrqCnt);
+                SantoniDiagWriteDword(L"DiagAptMap",     (ULONG)ctx->DiagAptMap);
+                SantoniDiagWriteDword(L"DiagPteSeg0",    (ULONG)ctx->DiagPteSeg0);
+                SantoniDiagWriteDword(L"DiagPteSeg1",    (ULONG)ctx->DiagPteSeg1);
+                SantoniDiagWriteDword(L"DiagFlip",       (ULONG)ctx->DiagFlip);
+                SantoniDiagWriteDword(L"DiagBlitOk",     (ULONG)ctx->DiagBlitOk);
+                SantoniDiagWriteDword(L"DiagBlitNull",   (ULONG)ctx->DiagBlitNull);
+                SantoniDiagWriteDword(L"DiagNonBlack",   (ULONG)ctx->DiagNonBlack);
+                SantoniDiagWriteDword(L"DiagLastPx",     (ULONG)ctx->DiagLastPx);
+                SantoniDiagWriteDword(L"DiagMapCache",   (ULONG)ctx->DiagMapCache);
+                SantoniDiagWriteDword(L"DiagBltCall",    (ULONG)ctx->DiagBltCall);
+                SantoniDiagWriteDword(L"DiagBltSrcNull", (ULONG)ctx->DiagBltSrcNull);
+                SantoniDiagWriteDword(L"DiagBltDstNull", (ULONG)ctx->DiagBltDstNull);
+                SantoniDiagWriteDword(L"DiagBltCopyOk",  (ULONG)ctx->DiagBltCopyOk);
+                SantoniDiagWriteDword(L"DiagBltPx",      (ULONG)ctx->DiagBltPx);
+                SantoniDiagWriteDword(L"DiagSrcDim",     (ULONG)ctx->DiagSrcDim);
+                SantoniDiagWriteDword(L"DiagDstDim",     (ULONG)ctx->DiagDstDim);
+                SantoniDiagWriteDword(L"DiagFbPhys",     (ULONG)ctx->FbPhys.QuadPart);
+                SantoniDiagWriteDword(L"DiagCreateDev",  (ULONG)ctx->DiagCreateDev);
+                SantoniDiagWriteDword(L"DiagPresent",    (ULONG)ctx->DiagPresent);
+                SantoniDiagWriteDword(L"DiagVsync",      (ULONG)ctx->DiagVsync);
+                SantoniDiagWriteDword(L"DiagIrqCnt",     (ULONG)ctx->DiagIrqCnt);
+                if (diagFlushDiv == 60UL || diagFlushDiv == 300UL) {
+                    SantoniFlushParamsKey();
+                }
             }
         } else {
             SantoniScanoutPrimary(ctx);
@@ -2956,16 +3033,53 @@ static NTSTATUS APIENTRY SantoniPresent(_In_ CONST HANDLE hContext, _Inout_ DXGK
     }
 
     if (pArg->Flags.Blt) {
+        InterlockedIncrement(&ctx->DiagBltCall);
+        if (srcAlloc) InterlockedExchange(&ctx->DiagSrcDim, (LONG)((srcAlloc->Width << 16) | (srcAlloc->Height & 0xFFFFU)));
+        if (dstAlloc) InterlockedExchange(&ctx->DiagDstDim, (LONG)((dstAlloc->Width << 16) | (dstAlloc->Height & 0xFFFFU)));
         if (srcAlloc && dstAlloc) {
             PUCHAR srcVa = SantoniAllocMapKernelVa(srcAlloc);
             PUCHAR dstVa = SantoniAllocMapKernelVa(dstAlloc);
+            if (!srcVa) InterlockedIncrement(&ctx->DiagBltSrcNull);
+            if (!dstVa) InterlockedIncrement(&ctx->DiagBltDstNull);
             if (srcVa && dstVa && srcAlloc->Bpp == dstAlloc->Bpp && srcAlloc->Bpp > 0) {
                 LONG dx = pArg->SrcRect.left - pArg->DstRect.left;
                 LONG dy = pArg->SrcRect.top  - pArg->DstRect.top;
-                UINT r;
+                UINT r, rectCnt = pArg->SubRectCnt;
+                RECT fallbackRect;
+                const RECT *rectList = pArg->pDstSubRects;
+                BOOLEAN copiedAny = FALSE;
+
+                if (rectCnt == 0 || !rectList) {
+                    if (pArg->DstRect.right > pArg->DstRect.left && pArg->DstRect.bottom > pArg->DstRect.top) {
+                        fallbackRect = pArg->DstRect;
+                    } else {
+                        fallbackRect.left = 0; fallbackRect.top = 0;
+                        fallbackRect.right = (LONG)dstAlloc->Width;
+                        fallbackRect.bottom = (LONG)dstAlloc->Height;
+                        dx = 0; dy = 0;
+                    }
+                    rectList = &fallbackRect;
+                    rectCnt = 1;
+                }
+
                 __try {
-                    for (r = 0; r < pArg->SubRectCnt; r++) {
-                        RECT rc = pArg->pDstSubRects[r];
+                    if (srcAlloc->Bpp == 4 && srcAlloc->Width >= 16 && srcAlloc->Height >= 16 &&
+                        InterlockedOr(&ctx->DiagBltPx, 0) == 0) {
+                        ULONG gy, gx;
+                        for (gy = 1; gy <= 4; gy++) {
+                            const ULONG *srow = (const ULONG *)(srcVa + (SIZE_T)((srcAlloc->Height * gy) / 5) * srcAlloc->Pitch);
+                            for (gx = 1; gx <= 4; gx++) {
+                                ULONG px = srow[(srcAlloc->Width * gx) / 5];
+                                if ((px & 0x00FFFFFFUL) != 0) {
+                                    InterlockedExchange(&ctx->DiagBltPx, (LONG)px);
+                                    gy = 5;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    for (r = 0; r < rectCnt; r++) {
+                        RECT rc = rectList[r];
                         LONG y, copyW;
                         if (rc.left < 0) rc.left = 0;
                         if (rc.top  < 0) rc.top  = 0;
@@ -2983,7 +3097,9 @@ static NTSTATUS APIENTRY SantoniPresent(_In_ CONST HANDLE hContext, _Inout_ DXGK
                                 srcVa + (SIZE_T)(y + dy) * srcAlloc->Pitch + (SIZE_T)(rc.left + dx) * srcAlloc->Bpp,
                                 (SIZE_T)copyW);
                         }
+                        copiedAny = TRUE;
                     }
+                    if (copiedAny) InterlockedIncrement(&ctx->DiagBltCopyOk);
                 } __except (EXCEPTION_EXECUTE_HANDLER) {
                 }
             }
@@ -2999,6 +3115,9 @@ static NTSTATUS APIENTRY SantoniPresent(_In_ CONST HANDLE hContext, _Inout_ DXGK
                     KeSetEvent(&ctx->FlipReadyEvent, IO_NO_INCREMENT, FALSE);
                 }
             }
+        } else {
+            if (!srcAlloc) InterlockedIncrement(&ctx->DiagBltSrcNull);
+            if (!dstAlloc) InterlockedIncrement(&ctx->DiagBltDstNull);
         }
         return STATUS_SUCCESS;
     }
@@ -3898,9 +4017,10 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         return DxgkInitializeDisplayOnlyDriver(DriverObject, RegistryPath, &dodInit);
     }
 
-    // Arm boot-safe strike counter (cleared to 0 automatically once 30 real frames blit to 0x90000000)
+    // Arm boot-safe strike counter (flushed immediately to eMMC via ZwFlushKey;
+    // cleared to 0 ONLY after 30 REAL NON-BLACK frames blit to 0x90000000!)
     SantoniWriteBootStrikes(bootStrikes + 1UL);
-    SantoniDiagWriteDword(L"DiagVer", 0x00020004UL);
+    SantoniDiagWriteDword(L"DiagVer", 0x00020005UL);
     SantoniDiagWriteDword(L"DiagStep", 0x0001UL);
     g_WddmMode = TRUE;
 
