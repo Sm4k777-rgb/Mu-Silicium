@@ -1027,6 +1027,56 @@ Bc250DeleteDefaultSampler(Device *device)
         "fd5_emit.c disable depth HW when no zsbuf is bound",
     )
 
+    # 8g. Guard fd_depth_enabled / fd_depth_write_enabled / fd_stencil_enabled when
+    #     no depth/stencil buffer is bound (D3D10/11 allows DepthEnable=TRUE with DSV=NULL,
+    #     otherwise batch_draw_tracking_for_dirty_bits dereferences pfb->zsbuf.texture==NULL!).
+    fd_state_h = mesa / "src/gallium/drivers/freedreno/freedreno_state.h"
+    replace_exact(
+        fd_state_h,
+        """static inline bool
+fd_depth_enabled(struct fd_context *ctx) assert_dt
+{
+   return ctx->zsa && ctx->zsa->depth_enabled;
+}
+
+static inline bool
+fd_depth_write_enabled(struct fd_context *ctx) assert_dt
+{
+   return ctx->zsa && ctx->zsa->depth_writemask;
+}
+
+static inline bool
+fd_stencil_enabled(struct fd_context *ctx) assert_dt
+{
+   return ctx->zsa && ctx->zsa->stencil[0].enabled;
+}""",
+        """static inline bool
+fd_depth_enabled(struct fd_context *ctx) assert_dt
+{
+   return ctx->framebuffer.zsbuf.texture && ctx->zsa && ctx->zsa->depth_enabled;
+}
+
+static inline bool
+fd_depth_write_enabled(struct fd_context *ctx) assert_dt
+{
+   return ctx->framebuffer.zsbuf.texture && ctx->zsa && ctx->zsa->depth_writemask;
+}
+
+static inline bool
+fd_stencil_enabled(struct fd_context *ctx) assert_dt
+{
+   return ctx->framebuffer.zsbuf.texture && ctx->zsa && ctx->zsa->stencil[0].enabled;
+}""",
+        "freedreno_state.h require zsbuf.texture for depth/stencil enabled",
+    )
+    fd_draw_c = mesa / "src/gallium/drivers/freedreno/freedreno_draw.c"
+    replace_exact(
+        fd_draw_c,
+        "   if (buffers & (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)) {",
+        "   if (pfb->zsbuf.texture && (buffers & (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL))) {",
+        "freedreno_draw.c guard clear zsbuf.texture",
+    )
+
     # 8c. Fix Freedreno ir3 separate texture/sampler prefetch typo (texture_index -> sampler_index)
     ir3_nir_c = mesa / "src/freedreno/ir3/ir3_compiler_nir.c"
     replace_exact(
