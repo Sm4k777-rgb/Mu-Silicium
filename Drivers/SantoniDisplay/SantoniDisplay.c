@@ -255,6 +255,12 @@ typedef struct _SANTONI_DEVICE_CONTEXT {
     volatile LONG               DiagBltDstNull;
     volatile LONG               DiagBltCopyOk;
     volatile LONG               DiagBltPx;
+    volatile LONG               DiagBltFlags;
+    volatile LONG               DiagBltExc;
+    volatile LONG               DiagBltBpp;
+    volatile LONG               DiagBltSubCnt;
+    volatile LONG               DiagBltSrcRc;
+    volatile LONG               DiagBltDstRc;
     volatile LONG               DiagSrcDim;
     volatile LONG               DiagDstDim;
 
@@ -1732,6 +1738,13 @@ static VOID SantoniFlipThreadProc(PVOID Context)
                 SantoniDiagWriteDword(L"DiagBltDstNull", (ULONG)ctx->DiagBltDstNull);
                 SantoniDiagWriteDword(L"DiagBltCopyOk",  (ULONG)ctx->DiagBltCopyOk);
                 SantoniDiagWriteDword(L"DiagBltPx",      (ULONG)ctx->DiagBltPx);
+                SantoniDiagWriteDword(L"DiagBltFlags",   (ULONG)ctx->DiagBltFlags);
+                SantoniDiagWriteDword(L"DiagBltExc",     (ULONG)ctx->DiagBltExc);
+                SantoniDiagWriteDword(L"DiagBltBpp",     (ULONG)ctx->DiagBltBpp);
+                SantoniDiagWriteDword(L"DiagBltSubCnt",  (ULONG)ctx->DiagBltSubCnt);
+                SantoniDiagWriteDword(L"DiagBltSrcRc",   (ULONG)ctx->DiagBltSrcRc);
+                SantoniDiagWriteDword(L"DiagBltDstRc",   (ULONG)ctx->DiagBltDstRc);
+                SantoniDiagWriteDword(L"DiagRot",        (ULONG)ctx->CurrentRotation);
                 SantoniDiagWriteDword(L"DiagSrcDim",     (ULONG)ctx->DiagSrcDim);
                 SantoniDiagWriteDword(L"DiagDstDim",     (ULONG)ctx->DiagDstDim);
                 SantoniDiagWriteDword(L"DiagFbPhys",     (ULONG)ctx->FbPhys.QuadPart);
@@ -3034,33 +3047,23 @@ static NTSTATUS APIENTRY SantoniPresent(_In_ CONST HANDLE hContext, _Inout_ DXGK
 
     if (pArg->Flags.Blt) {
         InterlockedIncrement(&ctx->DiagBltCall);
+        InterlockedExchange(&ctx->DiagBltFlags,  (LONG)pArg->Flags.Value);
+        InterlockedExchange(&ctx->DiagBltSubCnt, (LONG)pArg->SubRectCnt);
+        InterlockedExchange(&ctx->DiagBltSrcRc,  (LONG)(((pArg->SrcRect.right & 0xFFFF) << 16) | (pArg->SrcRect.bottom & 0xFFFF)));
+        InterlockedExchange(&ctx->DiagBltDstRc,  (LONG)(((pArg->DstRect.right & 0xFFFF) << 16) | (pArg->DstRect.bottom & 0xFFFF)));
         if (srcAlloc) InterlockedExchange(&ctx->DiagSrcDim, (LONG)((srcAlloc->Width << 16) | (srcAlloc->Height & 0xFFFFU)));
         if (dstAlloc) InterlockedExchange(&ctx->DiagDstDim, (LONG)((dstAlloc->Width << 16) | (dstAlloc->Height & 0xFFFFU)));
         if (srcAlloc && dstAlloc) {
             PUCHAR srcVa = SantoniAllocMapKernelVa(srcAlloc);
             PUCHAR dstVa = SantoniAllocMapKernelVa(dstAlloc);
+            InterlockedExchange(&ctx->DiagBltBpp, (LONG)((srcAlloc->Bpp << 16) | (dstAlloc->Bpp & 0xFFFFU)));
             if (!srcVa) InterlockedIncrement(&ctx->DiagBltSrcNull);
             if (!dstVa) InterlockedIncrement(&ctx->DiagBltDstNull);
             if (srcVa && dstVa && srcAlloc->Bpp == dstAlloc->Bpp && srcAlloc->Bpp > 0) {
-                LONG dx = pArg->SrcRect.left - pArg->DstRect.left;
-                LONG dy = pArg->SrcRect.top  - pArg->DstRect.top;
-                UINT r, rectCnt = pArg->SubRectCnt;
-                RECT fallbackRect;
-                const RECT *rectList = pArg->pDstSubRects;
+                BOOLEAN needRot90 = (pArg->Flags.Rotate != 0) ||
+                    (srcAlloc->Width == dstAlloc->Height && srcAlloc->Height == dstAlloc->Width &&
+                     srcAlloc->Width != srcAlloc->Height);
                 BOOLEAN copiedAny = FALSE;
-
-                if (rectCnt == 0 || !rectList) {
-                    if (pArg->DstRect.right > pArg->DstRect.left && pArg->DstRect.bottom > pArg->DstRect.top) {
-                        fallbackRect = pArg->DstRect;
-                    } else {
-                        fallbackRect.left = 0; fallbackRect.top = 0;
-                        fallbackRect.right = (LONG)dstAlloc->Width;
-                        fallbackRect.bottom = (LONG)dstAlloc->Height;
-                        dx = 0; dy = 0;
-                    }
-                    rectList = &fallbackRect;
-                    rectCnt = 1;
-                }
 
                 __try {
                     if (srcAlloc->Bpp == 4 && srcAlloc->Width >= 16 && srcAlloc->Height >= 16 &&
@@ -3078,29 +3081,102 @@ static NTSTATUS APIENTRY SantoniPresent(_In_ CONST HANDLE hContext, _Inout_ DXGK
                             }
                         }
                     }
-                    for (r = 0; r < rectCnt; r++) {
-                        RECT rc = rectList[r];
-                        LONG y, copyW;
-                        if (rc.left < 0) rc.left = 0;
-                        if (rc.top  < 0) rc.top  = 0;
-                        if (rc.right  > (LONG)dstAlloc->Width)  rc.right  = (LONG)dstAlloc->Width;
-                        if (rc.bottom > (LONG)dstAlloc->Height) rc.bottom = (LONG)dstAlloc->Height;
-                        if (rc.left + dx < 0) rc.left = -dx;
-                        if (rc.top  + dy < 0) rc.top  = -dy;
-                        if (rc.right  + dx > (LONG)srcAlloc->Width)  rc.right  = (LONG)srcAlloc->Width - dx;
-                        if (rc.bottom + dy > (LONG)srcAlloc->Height) rc.bottom = (LONG)srcAlloc->Height - dy;
-                        if (rc.left >= rc.right || rc.top >= rc.bottom) continue;
-                        copyW = (rc.right - rc.left) * (LONG)dstAlloc->Bpp;
-                        for (y = rc.top; y < rc.bottom; y++) {
-                            RtlCopyMemory(
-                                dstVa + (SIZE_T)y * dstAlloc->Pitch + (SIZE_T)rc.left * dstAlloc->Bpp,
-                                srcVa + (SIZE_T)(y + dy) * srcAlloc->Pitch + (SIZE_T)(rc.left + dx) * srcAlloc->Bpp,
-                                (SIZE_T)copyW);
+
+                    if (needRot90 && srcAlloc->Bpp == 4 &&
+                        srcAlloc->Width == dstAlloc->Height && srcAlloc->Height == dstAlloc->Width) {
+                        // Rotated Present(Blt): e.g. 1280x720 Landscape DWM backbuffer -> 720x1280 Portrait Primary
+                        D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot = ctx->CurrentRotation;
+                        LONG srcW = (LONG)srcAlloc->Width;
+                        LONG srcH = (LONG)srcAlloc->Height;
+                        LONG dstW = (LONG)dstAlloc->Width;
+                        LONG dstH = (LONG)dstAlloc->Height;
+                        LONG ty, tx, ly, lx;
+                        ULONG tile[16][16];
+                        if (rot != D3DKMDT_VPPR_ROTATE90 && rot != D3DKMDT_VPPR_ROTATE270) {
+                            rot = D3DKMDT_VPPR_ROTATE270;
+                        }
+                        if (rot == D3DKMDT_VPPR_ROTATE90) {
+                            for (ty = 0; ty < srcH; ty += 16) {
+                                LONG th = (ty + 16 <= srcH) ? 16 : (srcH - ty);
+                                SIZE_T rowBytes = (SIZE_T)th * 4;
+                                for (tx = 0; tx < srcW; tx += 16) {
+                                    LONG tw = (tx + 16 <= srcW) ? 16 : (srcW - tx);
+                                    LONG dstY0 = dstH - (tx + tw);
+                                    for (ly = 0; ly < th; ly++) {
+                                        const ULONG *sr = (const ULONG *)(srcVa + (SIZE_T)(ty + ly) * srcAlloc->Pitch) + tx;
+                                        for (lx = 0; lx < tw; lx++) tile[(tw - 1) - lx][ly] = sr[lx];
+                                    }
+                                    for (lx = 0; lx < tw; lx++) {
+                                        RtlCopyMemory(dstVa + (SIZE_T)(dstY0 + lx) * dstAlloc->Pitch + (SIZE_T)ty * 4,
+                                                      &tile[lx][0], rowBytes);
+                                    }
+                                }
+                            }
+                        } else {
+                            for (ty = 0; ty < srcH; ty += 16) {
+                                LONG th = (ty + 16 <= srcH) ? 16 : (srcH - ty);
+                                LONG dstX0 = dstW - (ty + th);
+                                SIZE_T rowBytes = (SIZE_T)th * 4;
+                                for (tx = 0; tx < srcW; tx += 16) {
+                                    LONG tw = (tx + 16 <= srcW) ? 16 : (srcW - tx);
+                                    for (ly = 0; ly < th; ly++) {
+                                        const ULONG *sr = (const ULONG *)(srcVa + (SIZE_T)(ty + ly) * srcAlloc->Pitch) + tx;
+                                        LONG dxLocal = (th - 1) - ly;
+                                        for (lx = 0; lx < tw; lx++) tile[lx][dxLocal] = sr[lx];
+                                    }
+                                    for (lx = 0; lx < tw; lx++) {
+                                        RtlCopyMemory(dstVa + (SIZE_T)(tx + lx) * dstAlloc->Pitch + (SIZE_T)dstX0 * 4,
+                                                      &tile[lx][0], rowBytes);
+                                    }
+                                }
+                            }
                         }
                         copiedAny = TRUE;
+                    } else {
+                        LONG dx = pArg->SrcRect.left - pArg->DstRect.left;
+                        LONG dy = pArg->SrcRect.top  - pArg->DstRect.top;
+                        UINT r, rectCnt = pArg->SubRectCnt;
+                        RECT fallbackRect;
+                        const RECT *rectList = pArg->pDstSubRects;
+
+                        if (rectCnt == 0 || !rectList) {
+                            if (pArg->DstRect.right > pArg->DstRect.left && pArg->DstRect.bottom > pArg->DstRect.top) {
+                                fallbackRect = pArg->DstRect;
+                            } else {
+                                fallbackRect.left = 0; fallbackRect.top = 0;
+                                fallbackRect.right = (LONG)dstAlloc->Width;
+                                fallbackRect.bottom = (LONG)dstAlloc->Height;
+                                dx = 0; dy = 0;
+                            }
+                            rectList = &fallbackRect;
+                            rectCnt = 1;
+                        }
+
+                        for (r = 0; r < rectCnt; r++) {
+                            RECT rc = rectList[r];
+                            LONG y, copyW;
+                            if (rc.left < 0) rc.left = 0;
+                            if (rc.top  < 0) rc.top  = 0;
+                            if (rc.right  > (LONG)dstAlloc->Width)  rc.right  = (LONG)dstAlloc->Width;
+                            if (rc.bottom > (LONG)dstAlloc->Height) rc.bottom = (LONG)dstAlloc->Height;
+                            if (rc.left + dx < 0) rc.left = -dx;
+                            if (rc.top  + dy < 0) rc.top  = -dy;
+                            if (rc.right  + dx > (LONG)srcAlloc->Width)  rc.right  = (LONG)srcAlloc->Width - dx;
+                            if (rc.bottom + dy > (LONG)srcAlloc->Height) rc.bottom = (LONG)srcAlloc->Height - dy;
+                            if (rc.left >= rc.right || rc.top >= rc.bottom) continue;
+                            copyW = (rc.right - rc.left) * (LONG)dstAlloc->Bpp;
+                            for (y = rc.top; y < rc.bottom; y++) {
+                                RtlCopyMemory(
+                                    dstVa + (SIZE_T)y * dstAlloc->Pitch + (SIZE_T)rc.left * dstAlloc->Bpp,
+                                    srcVa + (SIZE_T)(y + dy) * srcAlloc->Pitch + (SIZE_T)(rc.left + dx) * srcAlloc->Bpp,
+                                    (SIZE_T)copyW);
+                            }
+                            copiedAny = TRUE;
+                        }
                     }
                     if (copiedAny) InterlockedIncrement(&ctx->DiagBltCopyOk);
                 } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    InterlockedExchange(&ctx->DiagBltExc, (LONG)GetExceptionCode());
                 }
             }
             // If Blt wrote into active scanout primary (GDI/CDD path), trigger scanout!
@@ -4020,7 +4096,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     // Arm boot-safe strike counter (flushed immediately to eMMC via ZwFlushKey;
     // cleared to 0 ONLY after 30 REAL NON-BLACK frames blit to 0x90000000!)
     SantoniWriteBootStrikes(bootStrikes + 1UL);
-    SantoniDiagWriteDword(L"DiagVer", 0x00020005UL);
+    SantoniDiagWriteDword(L"DiagVer", 0x00020006UL);
     SantoniDiagWriteDword(L"DiagStep", 0x0001UL);
     g_WddmMode = TRUE;
 

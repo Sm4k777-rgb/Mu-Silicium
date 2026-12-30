@@ -15,7 +15,7 @@
 #include "SantoniGpu.h"
 
 #define SANTONI_GPU_TAG                 'uGpS'
-#define SANTONI_GPU_VERSION             0x00010203UL
+#define SANTONI_GPU_VERSION             0x00010204UL
 
 // Dynamic 4 KB SMMU IOVA window at L1[1] (0x40000000..0x7FFFFFFF = 1 GB = 262,144 pages)
 #define SANTONI_IOVA_WIN_BASE           0x40000000ULL
@@ -279,6 +279,10 @@ typedef struct _SANTONI_GPU_DEV {
 
     FAST_MUTEX     GpuMutex;
     volatile LONG  Faults;
+    volatile LONG  ImportOkCnt;
+    volatile LONG  ImportFallbackCnt;
+    volatile LONG  ImportFailCnt;
+    volatile LONG  SubmitCnt;
     ULONG          NextFence;
     ULONG          NextBoHandle;
     GPU_BO         Bos[MAX_GPU_BOS];
@@ -468,7 +472,13 @@ static BOOLEAN WaitFence(PSANTONI_GPU_DEV G, ULONG TargetFence, ULONG TimeoutMs)
                 ULONG HwFlt = GpuRd(G, REG_A5XX_CP_HW_FAULT);
                 ULONG Fsr   = Rd32(G->SmmuBase + G->SmmuCb0Off, ARM_SMMU_CB_FSR);
                 if ((Int0 & 0x00800000UL) || HwFlt != 0 || (Fsr & 0xFFUL) != 0) {
-                    InterlockedIncrement(&G->Faults);
+                    LONG fc = InterlockedIncrement(&G->Faults);
+                    if (fc <= 3) {
+                        WriteRegDword(L"DbgFaults",  (ULONG)fc);
+                        WriteRegDword(L"DbgSmmuFsr", Fsr);
+                        WriteRegDword(L"DbgHwFault", HwFlt);
+                        WriteRegDword(L"DbgInt0",    Int0);
+                    }
                 }
             }
             return FALSE;
@@ -1224,25 +1234,70 @@ static NTSTATUS HandleBoImportUva(PSANTONI_GPU_DEV G, PFILE_OBJECT FileObj,
     if (!Mdl) return STATUS_INSUFFICIENT_RESOURCES;
 
     BOOLEAN Locked = FALSE;
+    BOOLEAN UsedFallback = FALSE;
+    NTSTATUS LockExc = STATUS_SUCCESS;
+    PFN_NUMBER *FallbackPfns = NULL;
+    PPFN_NUMBER Pfns = NULL;
+
     __try {
         MmProbeAndLockPages(Mdl, UserMode, IoModifyAccess);
         Locked = TRUE;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        LockExc = GetExceptionCode();
         Locked = FALSE;
     }
-    if (!Locked) {
-        IoFreeMdl(Mdl);
-        return STATUS_ACCESS_VIOLATION;
-    }
 
-    // Verify all backing physical pages fit inside Adreno 505 32-bit SMMU OAS (< 4 GB)
-    PPFN_NUMBER Pfns = MmGetMdlPfnArray(Mdl);
-    for (ULONG i = 0; i < NumPages; i++) {
-        if ((ULONGLONG)Pfns[i] >= 0x100000ULL) {
-            MmUnlockPages(Mdl);
-            IoFreeMdl(Mdl);
-            return STATUS_INVALID_ADDRESS;
+    if (Locked) {
+        Pfns = MmGetMdlPfnArray(Mdl);
+        for (ULONG i = 0; i < NumPages; i++) {
+            if ((ULONGLONG)Pfns[i] >= 0x100000ULL) {
+                MmUnlockPages(Mdl);
+                IoFreeMdl(Mdl);
+                WriteRegDword(L"DbgImportHighPfn", (ULONG)Pfns[i]);
+                return STATUS_INVALID_ADDRESS;
+            }
         }
+    } else {
+        // Fallback for WDDM dxgmms2 Lock2 direct-mapped / rotated physical views where
+        // MmProbeAndLockPages throws STATUS_ACCESS_VIOLATION even though pages are already
+        // resident and locked by dxgmms2 until Unlock2Cb!
+        IoFreeMdl(Mdl);
+        Mdl = NULL;
+        FallbackPfns = (PFN_NUMBER *)ExAllocatePoolWithTag(
+            NonPagedPoolNx, (SIZE_T)NumPages * sizeof(PFN_NUMBER), SANTONI_GPU_TAG);
+        if (!FallbackPfns) return STATUS_INSUFFICIENT_RESOURCES;
+
+        BOOLEAN WalkOk = TRUE;
+        __try {
+            ProbeForRead((PVOID)(ULONG_PTR)Req->UserVa, (SIZE_T)AlignedSz, PAGE_SIZE);
+            for (ULONG i = 0; i < NumPages; i++) {
+                PUCHAR va = (PUCHAR)(ULONG_PTR)(Req->UserVa + ((ULONGLONG)i << PAGE_SHIFT));
+                volatile UCHAR touch = *va;
+                (void)touch;
+                PHYSICAL_ADDRESS pa = MmGetPhysicalAddress(va);
+                ULONGLONG pfn = (ULONGLONG)(pa.QuadPart >> PAGE_SHIFT);
+                if (pa.QuadPart == 0 || pfn >= 0x100000ULL) {
+                    WalkOk = FALSE;
+                    break;
+                }
+                FallbackPfns[i] = (PFN_NUMBER)pfn;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            LockExc = GetExceptionCode();
+            WalkOk = FALSE;
+        }
+
+        if (!WalkOk) {
+            ExFreePoolWithTag(FallbackPfns, SANTONI_GPU_TAG);
+            LONG fc = InterlockedIncrement(&G->ImportFailCnt);
+            if (fc <= 3) {
+                WriteRegDword(L"DbgImportFail", (ULONG)fc);
+                WriteRegDword(L"DbgImportExc",  (ULONG)LockExc);
+            }
+            return STATUS_ACCESS_VIOLATION;
+        }
+        Pfns = FallbackPfns;
+        UsedFallback = TRUE;
     }
 
     ExAcquireFastMutex(&G->GpuMutex);
@@ -1252,16 +1307,16 @@ static NTSTATUS HandleBoImportUva(PSANTONI_GPU_DEV G, PFILE_OBJECT FileObj,
     }
     if (Slot == MAX_GPU_BOS) {
         ExReleaseFastMutex(&G->GpuMutex);
-        MmUnlockPages(Mdl);
-        IoFreeMdl(Mdl);
+        if (Mdl) { MmUnlockPages(Mdl); IoFreeMdl(Mdl); }
+        if (FallbackPfns) ExFreePoolWithTag(FallbackPfns, SANTONI_GPU_TAG);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     ULONG StartPage = RtlFindClearBitsAndSet(&G->IovaBitmap, NumPages, 1);
     if (StartPage == 0xFFFFFFFFUL) {
         ExReleaseFastMutex(&G->GpuMutex);
-        MmUnlockPages(Mdl);
-        IoFreeMdl(Mdl);
+        if (Mdl) { MmUnlockPages(Mdl); IoFreeMdl(Mdl); }
+        if (FallbackPfns) ExFreePoolWithTag(FallbackPfns, SANTONI_GPU_TAG);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -1278,8 +1333,8 @@ static NTSTATUS HandleBoImportUva(PSANTONI_GPU_DEV G, PFILE_OBJECT FileObj,
     if (!L3Ok) {
         RtlClearBits(&G->IovaBitmap, StartPage, NumPages);
         ExReleaseFastMutex(&G->GpuMutex);
-        MmUnlockPages(Mdl);
-        IoFreeMdl(Mdl);
+        if (Mdl) { MmUnlockPages(Mdl); IoFreeMdl(Mdl); }
+        if (FallbackPfns) ExFreePoolWithTag(FallbackPfns, SANTONI_GPU_TAG);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -1290,6 +1345,7 @@ static NTSTATUS HandleBoImportUva(PSANTONI_GPU_DEV G, PFILE_OBJECT FileObj,
         G->PtL3Va[l2][l3] = (((ULONGLONG)Pfns[i]) << PAGE_SHIFT) | SANTONI_PTE_PAGE_NC;
     }
     SmmuFlushCb0Tlb(G);
+    if (FallbackPfns) ExFreePoolWithTag(FallbackPfns, SANTONI_GPU_TAG);
 
     ULONG Handle = ++G->NextBoHandle;
     if (Handle == 0) Handle = ++G->NextBoHandle;
@@ -1320,6 +1376,14 @@ static NTSTATUS HandleBoImportUva(PSANTONI_GPU_DEV G, PFILE_OBJECT FileObj,
     Rsp->Size      = AlignedSz;
 
     ExReleaseFastMutex(&G->GpuMutex);
+    {
+        LONG ic = InterlockedIncrement(&G->ImportOkCnt);
+        if (ic == 1 || ic == 5 || ic == 20) WriteRegDword(L"DbgImportOk", (ULONG)ic);
+        if (UsedFallback) {
+            LONG fbc = InterlockedIncrement(&G->ImportFallbackCnt);
+            if (fbc == 1 || fbc == 5 || fbc == 20) WriteRegDword(L"DbgImportFallback", (ULONG)fbc);
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1447,6 +1511,10 @@ static NTSTATUS HandleSubmit(PSANTONI_GPU_DEV G, const SANTONI_GPU_SUBMIT_REQ *R
 
     Rsp->Fence = Fence; Rsp->Reserved = 0;
     ExReleaseFastMutex(&G->GpuMutex);
+    {
+        LONG sc = InterlockedIncrement(&G->SubmitCnt);
+        if (sc == 1 || sc == 10 || sc == 50) WriteRegDword(L"DbgSubmits", (ULONG)sc);
+    }
     return STATUS_SUCCESS;
 }
 
