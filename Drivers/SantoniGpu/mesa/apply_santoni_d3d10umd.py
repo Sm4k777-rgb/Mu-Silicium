@@ -278,8 +278,46 @@ Bc250QueryAdapterLuid(const void *, UINT64 *luid)
         "Adapter.cpp probe SantoniGpu cleanly",
     )
 
-    # 8. Patch Device.cpp: strip bc250_host_bootstrap / hosted Vulkan path, use Freedreno screen!
+    # 8. Patch State.h, Device.cpp, OutputMerger.cpp, Rasterizer.cpp:
+    #    - Strip bc250_host_bootstrap / hosted Vulkan path, use Freedreno screen!
+    #    - Create & bind D3D10 default Blend / DepthStencil (ZSA) / Rasterizer states
+    #      and sample_mask=~0u because Freedreno fd5_emit_state() dereferences ctx->zsa,
+    #      ctx->blend, and ctx->rasterizer unconditionally on every draw!
+    state_h = mesa / "src/gallium/frontends/d3d10umd/State.h"
+    replace_exact(
+        state_h,
+        "   void *default_sampler;\n",
+        "   void *default_sampler;\n"
+        "   void *default_blend;\n"
+        "   void *default_zsa;\n"
+        "   void *default_rasterizer;\n",
+        "State.h add default_blend/default_zsa/default_rasterizer",
+    )
+
     device_cpp = mesa / "src/gallium/frontends/d3d10umd/Device.cpp"
+    replace_exact(
+        device_cpp,
+        """         Bc250DeleteDefaultSampler(device);
+         pipe->destroy(pipe);""",
+        """         if (device->default_blend) {
+            pipe->bind_blend_state(pipe, NULL);
+            pipe->delete_blend_state(pipe, device->default_blend);
+            device->default_blend = NULL;
+         }
+         if (device->default_zsa) {
+            pipe->bind_depth_stencil_alpha_state(pipe, NULL);
+            pipe->delete_depth_stencil_alpha_state(pipe, device->default_zsa);
+            device->default_zsa = NULL;
+         }
+         if (device->default_rasterizer) {
+            pipe->bind_rasterizer_state(pipe, NULL);
+            pipe->delete_rasterizer_state(pipe, device->default_rasterizer);
+            device->default_rasterizer = NULL;
+         }
+         Bc250DeleteDefaultSampler(device);
+         pipe->destroy(pipe);""",
+        "Device.cpp guard cleanup default blend/zsa/rasterizer",
+    )
     replace_exact(
         device_cpp,
         '#include "bc250_slice_wait.h"\n\n#include "util/bc250_diag.h"\n#include "util/bc250_host_bootstrap.h"\n',
@@ -801,6 +839,192 @@ Bc250DeleteDefaultSampler(Device *device)
          s->info.cull_distance_array_size = value;
          break;""",
         "tgsi_to_nir.c handle TGSI_PROPERTY_NUM_CULLDIST_ENABLED",
+    )
+
+    replace_exact(
+        device_cpp,
+        """   pipe->bind_vs_state(pipe, pDevice->empty_vs);
+   pipe->bind_fs_state(pipe, pDevice->empty_fs);""",
+        """   pipe->bind_vs_state(pipe, pDevice->empty_vs);
+   pipe->bind_fs_state(pipe, pDevice->empty_fs);
+
+   /* D3D10/11 allows drawing without calling SetBlendState / SetDepthStencilState /
+    * SetRasterizerState (or passing NULL to restore defaults). Freedreno fd5_emit_state()
+    * dereferences ctx->zsa, ctx->blend, and ctx->rasterizer unconditionally!
+    */
+   {
+      struct pipe_blend_state def_blend = {};
+      def_blend.max_rt = MIN2(PIPE_MAX_COLOR_BUFS, D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT) - 1;
+      for (unsigned i = 0; i < MIN2(PIPE_MAX_COLOR_BUFS, D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT); ++i) {
+         def_blend.rt[i].colormask = PIPE_MASK_RGBA;
+         def_blend.rt[i].rgb_func = PIPE_BLEND_ADD;
+         def_blend.rt[i].rgb_src_factor = PIPE_BLENDFACTOR_ONE;
+         def_blend.rt[i].rgb_dst_factor = PIPE_BLENDFACTOR_ZERO;
+         def_blend.rt[i].alpha_func = PIPE_BLEND_ADD;
+         def_blend.rt[i].alpha_src_factor = PIPE_BLENDFACTOR_ONE;
+         def_blend.rt[i].alpha_dst_factor = PIPE_BLENDFACTOR_ZERO;
+      }
+      pDevice->default_blend = pipe->create_blend_state(pipe, &def_blend);
+      if (!pDevice->default_blend) return E_OUTOFMEMORY;
+      pipe->bind_blend_state(pipe, pDevice->default_blend);
+
+      struct pipe_blend_color def_bcolor = { { 1.0f, 1.0f, 1.0f, 1.0f } };
+      pipe->set_blend_color(pipe, &def_bcolor);
+      pipe->set_sample_mask(pipe, ~0u);
+
+      struct pipe_depth_stencil_alpha_state def_zsa = {};
+      def_zsa.depth_enabled = 1;
+      def_zsa.depth_writemask = 1;
+      def_zsa.depth_func = PIPE_FUNC_LESS;
+      pDevice->default_zsa = pipe->create_depth_stencil_alpha_state(pipe, &def_zsa);
+      if (!pDevice->default_zsa) return E_OUTOFMEMORY;
+      pipe->bind_depth_stencil_alpha_state(pipe, pDevice->default_zsa);
+
+      struct pipe_rasterizer_state def_rast = {};
+      def_rast.flatshade_first = 1;
+      def_rast.cull_face = PIPE_FACE_BACK;
+      def_rast.fill_front = PIPE_POLYGON_MODE_FILL;
+      def_rast.fill_back = PIPE_POLYGON_MODE_FILL;
+      def_rast.half_pixel_center = 1;
+      def_rast.clip_halfz = 1;
+      def_rast.depth_clip_near = 1;
+      def_rast.depth_clip_far = 1;
+      def_rast.depth_clamp = 1;
+      def_rast.point_quad_rasterization = 1;
+      def_rast.point_size = 1.0f;
+      def_rast.point_line_tri_clip = 1;
+      def_rast.line_width = 1.0f;
+      pDevice->default_rasterizer = pipe->create_rasterizer_state(pipe, &def_rast);
+      if (!pDevice->default_rasterizer) return E_OUTOFMEMORY;
+      pipe->bind_rasterizer_state(pipe, pDevice->default_rasterizer);
+   }""",
+        "Device.cpp create and bind D3D10 default blend/zsa/rasterizer states",
+    )
+    replace_exact(
+        device_cpp,
+        """   Bc250DeleteDefaultSampler(pDevice);
+   BC250_DIAG("D3D destroy stage 7\\n"); BC250_DIAG_FLUSH();""",
+        """   if (pDevice->default_blend) {
+      pipe->bind_blend_state(pipe, NULL);
+      pipe->delete_blend_state(pipe, pDevice->default_blend);
+      pDevice->default_blend = NULL;
+   }
+   if (pDevice->default_zsa) {
+      pipe->bind_depth_stencil_alpha_state(pipe, NULL);
+      pipe->delete_depth_stencil_alpha_state(pipe, pDevice->default_zsa);
+      pDevice->default_zsa = NULL;
+   }
+   if (pDevice->default_rasterizer) {
+      pipe->bind_rasterizer_state(pipe, NULL);
+      pipe->delete_rasterizer_state(pipe, pDevice->default_rasterizer);
+      pDevice->default_rasterizer = NULL;
+   }
+   Bc250DeleteDefaultSampler(pDevice);
+   BC250_DIAG("D3D destroy stage 7\\n"); BC250_DIAG_FLUSH();""",
+        "Device.cpp destroy default blend/zsa/rasterizer states",
+    )
+
+    om_cpp = mesa / "src/gallium/frontends/d3d10umd/OutputMerger.cpp"
+    replace_exact(
+        om_cpp,
+        """   struct pipe_context *pipe = CastPipeContext(hDevice);
+   void *state = CastPipeBlendState(hState);
+
+   pipe->bind_blend_state(pipe, state);
+
+   struct pipe_blend_color color;
+   color.color[0] = pBlendFactor[0];
+   color.color[1] = pBlendFactor[1];
+   color.color[2] = pBlendFactor[2];
+   color.color[3] = pBlendFactor[3];""",
+        """   Device *pDevice = CastDevice(hDevice);
+   struct pipe_context *pipe = pDevice->pipe;
+   void *state = CastPipeBlendState(hState);
+   if (!state)
+      state = pDevice->default_blend;
+
+   pipe->bind_blend_state(pipe, state);
+
+   struct pipe_blend_color color;
+   if (pBlendFactor) {
+      color.color[0] = pBlendFactor[0];
+      color.color[1] = pBlendFactor[1];
+      color.color[2] = pBlendFactor[2];
+      color.color[3] = pBlendFactor[3];
+   } else {
+      color.color[0] = color.color[1] = color.color[2] = color.color[3] = 1.0f;
+   }""",
+        "OutputMerger.cpp SetBlendState fallback to default_blend",
+    )
+    replace_exact(
+        om_cpp,
+        """   struct pipe_context *pipe = CastPipeContext(hDevice);
+   void *state = CastPipeDepthStencilState(hState);
+   struct pipe_stencil_ref psr;
+
+   psr.ref_value[0] = StencilRef;
+   psr.ref_value[1] = StencilRef;
+
+   pipe->bind_depth_stencil_alpha_state(pipe, state);""",
+        """   Device *pDevice = CastDevice(hDevice);
+   struct pipe_context *pipe = pDevice->pipe;
+   void *state = CastPipeDepthStencilState(hState);
+   if (!state)
+      state = pDevice->default_zsa;
+   struct pipe_stencil_ref psr;
+
+   psr.ref_value[0] = StencilRef;
+   psr.ref_value[1] = StencilRef;
+
+   pipe->bind_depth_stencil_alpha_state(pipe, state);""",
+        "OutputMerger.cpp SetDepthStencilState fallback to default_zsa",
+    )
+
+    rast_cpp = mesa / "src/gallium/frontends/d3d10umd/Rasterizer.cpp"
+    replace_exact(
+        rast_cpp,
+        """   struct pipe_context *pipe = CastPipeContext(hDevice);
+   void *state = CastPipeRasterizerState(hRasterizerState);
+
+   pipe->bind_rasterizer_state(pipe, state);""",
+        """   Device *pDevice = CastDevice(hDevice);
+   struct pipe_context *pipe = pDevice->pipe;
+   void *state = CastPipeRasterizerState(hRasterizerState);
+   if (!state)
+      state = pDevice->default_rasterizer;
+
+   pipe->bind_rasterizer_state(pipe, state);""",
+        "Rasterizer.cpp SetRasterizerState fallback to default_rasterizer",
+    )
+
+    # 8f. Guard Freedreno fd5_emit_state() when no depth/stencil buffer is bound (D3D10/11
+    #     default ZSA has DepthEnable=TRUE even when OMSetRenderTargets binds DSV=NULL!).
+    fd5_emit_c = mesa / "src/gallium/drivers/freedreno/a5xx/fd5_emit.c"
+    replace_exact(
+        fd5_emit_c,
+        """      OUT_PKT4(ring, REG_A5XX_RB_STENCIL_CONTROL, 1);
+      OUT_RING(ring, zsa->rb_stencil_control);""",
+        """      OUT_PKT4(ring, REG_A5XX_RB_STENCIL_CONTROL, 1);
+      OUT_RING(ring, pfb->zsbuf.texture ? zsa->rb_stencil_control : 0);""",
+        "fd5_emit.c disable stencil HW when no zsbuf is bound",
+    )
+    replace_exact(
+        fd5_emit_c,
+        """   if (dirty & (FD_DIRTY_ZSA | FD_DIRTY_RASTERIZER | FD_DIRTY_PROG)) {
+      struct fd5_zsa_stateobj *zsa = fd5_zsa_stateobj(ctx->zsa);
+      bool fragz = fp->no_earlyz || fp->has_kill || zsa->base.alpha_enabled ||
+                   fp->writes_pos;
+
+      OUT_PKT4(ring, REG_A5XX_RB_DEPTH_CNTL, 1);
+      OUT_RING(ring, zsa->rb_depth_cntl);""",
+        """   if (dirty & (FD_DIRTY_ZSA | FD_DIRTY_RASTERIZER | FD_DIRTY_PROG | FD_DIRTY_FRAMEBUFFER)) {
+      struct fd5_zsa_stateobj *zsa = fd5_zsa_stateobj(ctx->zsa);
+      bool fragz = fp->no_earlyz || fp->has_kill || zsa->base.alpha_enabled ||
+                   fp->writes_pos;
+
+      OUT_PKT4(ring, REG_A5XX_RB_DEPTH_CNTL, 1);
+      OUT_RING(ring, pfb->zsbuf.texture ? zsa->rb_depth_cntl : 0);""",
+        "fd5_emit.c disable depth HW when no zsbuf is bound",
     )
 
     # 8c. Fix Freedreno ir3 separate texture/sampler prefetch typo (texture_index -> sampler_index)
