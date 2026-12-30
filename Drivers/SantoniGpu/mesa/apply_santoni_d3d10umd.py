@@ -361,6 +361,36 @@ HRESULT Bc250WaitPresentIdle(Device *) { return S_OK; }
     )
     replace_exact(
         device_cpp,
+        """static void
+Bc250DeleteDefaultSampler(Device *device)
+{
+   if (!device->default_sampler) return;
+   void *unbound[PIPE_MAX_SAMPLERS] = {};
+   auto *pipe = device->pipe;
+   for (auto stage : {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_GEOMETRY})
+      pipe->bind_sampler_states(pipe, stage, 0, PIPE_MAX_SAMPLERS, unbound);
+   pipe->delete_sampler_state(pipe, device->default_sampler);
+   device->default_sampler = NULL;
+}""",
+        """static void
+Bc250DeleteDefaultSampler(Device *device)
+{
+   if (!device->default_sampler) return;
+   void *unbound[PIPE_MAX_SAMPLERS] = {};
+   auto *pipe = device->pipe;
+   for (auto stage : {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_GEOMETRY}) {
+      const unsigned max_samplers = MIN2((unsigned)PIPE_MAX_SAMPLERS,
+                                         (unsigned)pipe->screen->shader_caps[stage].max_texture_samplers);
+      if (max_samplers > 0)
+         pipe->bind_sampler_states(pipe, stage, 0, max_samplers, unbound);
+   }
+   pipe->delete_sampler_state(pipe, device->default_sampler);
+   device->default_sampler = NULL;
+}""",
+        "Device.cpp clamp Bc250DeleteDefaultSampler to hardware max_texture_samplers (FD505)",
+    )
+    replace_exact(
+        device_cpp,
         """   for (auto stage : {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_GEOMETRY}) {
       for (unsigned i = 0; i < PIPE_MAX_SAMPLERS; ++i)
          pDevice->samplers[stage][i] = pDevice->default_sampler;
@@ -385,6 +415,466 @@ HRESULT Bc250WaitPresentIdle(Device *) { return S_OK; }
    if (max_samplers > 0)
       pipe->bind_sampler_states(pipe, shader_type, 0, max_samplers, samplers);""",
         "Shader.cpp clamp SetSamplers to hardware max_texture_samplers (FD505)",
+    )
+    replace_exact(
+        shader_cpp,
+        """   memset(&pShader->state, 0, sizeof pShader->state);
+   pShader->state.tokens = Shader_tgsi_translate(pCode, pShader->output_mapping);
+
+   pShader->handle = pipe->create_vs_state(pipe, &pShader->state);""",
+        """   memset(&pShader->state, 0, sizeof pShader->state);
+   pShader->state.tokens = Shader_tgsi_translate(pCode, pShader->output_mapping);
+   if (!pShader->state.tokens) {
+      pShader->handle = NULL;
+      SetError(hDevice, E_OUTOFMEMORY);
+      return;
+   }
+
+   pShader->handle = pipe->create_vs_state(pipe, &pShader->state);""",
+        "Shader.cpp guard CreateVertexShader null tokens",
+    )
+    replace_exact(
+        shader_cpp,
+        """   memset(&pShader->state, 0, sizeof pShader->state);
+   pShader->state.tokens = Shader_tgsi_translate(pShaderCode, pShader->output_mapping);
+
+   pShader->handle = pipe->create_gs_state(pipe, &pShader->state);""",
+        """   memset(&pShader->state, 0, sizeof pShader->state);
+   if (!pipe->screen->shader_caps[MESA_SHADER_GEOMETRY].max_instructions) {
+      pShader->handle = NULL;
+      SetError(hDevice, E_NOTIMPL);
+      return;
+   }
+   pShader->state.tokens = Shader_tgsi_translate(pShaderCode, pShader->output_mapping);
+   if (!pShader->state.tokens) {
+      pShader->handle = NULL;
+      SetError(hDevice, E_OUTOFMEMORY);
+      return;
+   }
+
+   pShader->handle = pipe->create_gs_state(pipe, &pShader->state);""",
+        "Shader.cpp guard CreateGeometryShader on FD505 (no HW GS)",
+    )
+    replace_exact(
+        shader_cpp,
+        """   if (pShader && !pShader->state.tokens) {
+      pDevice->bound_empty_gs = pShader;
+   } else {
+      pDevice->bound_empty_gs = NULL;
+      pipe->bind_gs_state(pipe, state);
+   }""",
+        """   if (pShader && (!pShader->state.tokens || !pShader->handle)) {
+      pDevice->bound_empty_gs = pShader;
+      pipe->bind_gs_state(pipe, NULL);
+   } else {
+      pDevice->bound_empty_gs = NULL;
+      pipe->bind_gs_state(pipe, state);
+   }""",
+        "Shader.cpp guard GsSetShader null handle",
+    )
+    replace_exact(
+        shader_cpp,
+        """   pShader->handle = pipe->create_gs_state(pipe, &pShader->state);
+}
+
+
+/*
+ * ----------------------------------------------------------------------
+ *
+ * SoSetTargets --""",
+        """   if (!pipe->screen->shader_caps[MESA_SHADER_GEOMETRY].max_instructions || !pShader->state.tokens) {
+      pShader->handle = NULL;
+      SetError(hDevice, E_NOTIMPL);
+      return;
+   }
+   pShader->handle = pipe->create_gs_state(pipe, &pShader->state);
+}
+
+
+/*
+ * ----------------------------------------------------------------------
+ *
+ * SoSetTargets --""",
+        "Shader.cpp guard CreateGeometryShaderWithStreamOutput on FD505",
+    )
+    replace_exact(
+        shader_cpp,
+        """   memset(&pShader->state, 0, sizeof pShader->state);
+   pShader->state.tokens = Shader_tgsi_translate(pShaderCode,
+                                                 pShader->output_mapping);
+
+   pShader->handle = pipe->create_fs_state(pipe, &pShader->state);""",
+        """   memset(&pShader->state, 0, sizeof pShader->state);
+   pShader->state.tokens = Shader_tgsi_translate(pShaderCode,
+                                                 pShader->output_mapping);
+   if (!pShader->state.tokens) {
+      pShader->handle = NULL;
+      SetError(hDevice, E_OUTOFMEMORY);
+      return;
+   }
+
+   pShader->handle = pipe->create_fs_state(pipe, &pShader->state);""",
+        "Shader.cpp guard CreatePixelShader null tokens",
+    )
+
+    # 8b. CRITICAL: Patch src/gallium/auxiliary/nir/tgsi_to_nir.c for D3D10/11
+    #     TGSI_OPCODE_SAMPLE*, TGSI_OPCODE_SVIEWINFO, separate TGSI_FILE_SAMPLER_VIEW
+    #     & TGSI_FILE_SAMPLER bindings, and post-sample Src[1] swizzle (DWM drop shadows!).
+    #     Without this, upstream Mesa 26.2.7 tgsi_to_nir.c calls abort() on the VERY
+    #     FIRST textured DWM pixel shader inside CreatePixelShader!
+    ttn_c = mesa / "src/gallium/auxiliary/nir/tgsi_to_nir.c"
+    replace_exact(
+        ttn_c,
+        "   nir_variable *samplers[PIPE_MAX_SAMPLERS];\n",
+        "   nir_variable *samplers[PIPE_MAX_SAMPLERS];\n"
+        "   nir_variable *separate_samplers[PIPE_MAX_SAMPLERS];\n",
+        "tgsi_to_nir.c add separate_samplers array",
+    )
+    replace_exact(
+        ttn_c,
+        "   } else if (tgsi_src->File == TGSI_FILE_SAMPLER ||\n"
+        "              tgsi_src->File == TGSI_FILE_IMAGE ||\n",
+        "   } else if (tgsi_src->File == TGSI_FILE_SAMPLER ||\n"
+        "              tgsi_src->File == TGSI_FILE_SAMPLER_VIEW ||\n"
+        "              tgsi_src->File == TGSI_FILE_IMAGE ||\n",
+        "tgsi_to_nir.c accept TGSI_FILE_SAMPLER_VIEW in ttn_get_src",
+    )
+    replace_exact(
+        ttn_c,
+        """   unsigned num_srcs, samp = 1, sview, i;
+
+   switch (tgsi_inst->Instruction.Opcode) {
+   case TGSI_OPCODE_TEX:""",
+        """   unsigned num_srcs, samp = 1, sview, i;
+   unsigned opcode = tgsi_inst->Instruction.Opcode;
+   bool separate = tgsi_inst->Src[1].Register.File == TGSI_FILE_SAMPLER_VIEW;
+   unsigned texture = separate ?
+      c->scan->sampler_targets[tgsi_inst->Src[1].Register.Index] :
+      tgsi_inst->Texture.Texture;
+   bool compare = opcode == TGSI_OPCODE_SAMPLE_C || opcode == TGSI_OPCODE_SAMPLE_C_LZ;
+
+   switch (tgsi_inst->Instruction.Opcode) {
+   case TGSI_OPCODE_SAMPLE:
+   case TGSI_OPCODE_SAMPLE_C:
+      op = nir_texop_tex; num_srcs = 1; samp = 2; break;
+   case TGSI_OPCODE_SAMPLE_B:
+      op = nir_texop_txb; num_srcs = 2; samp = 2; break;
+   case TGSI_OPCODE_SAMPLE_L:
+   case TGSI_OPCODE_SAMPLE_C_LZ:
+      op = nir_texop_txl; num_srcs = 2; samp = 2; break;
+   case TGSI_OPCODE_SAMPLE_D:
+      op = nir_texop_txd; num_srcs = 3; samp = 2; break;
+   case TGSI_OPCODE_SAMPLE_I:
+      op = (texture == TGSI_TEXTURE_2D_MSAA || texture == TGSI_TEXTURE_2D_ARRAY_MSAA)
+         ? nir_texop_txf_ms : nir_texop_txf;
+      num_srcs = 2; samp = 1; break;
+   case TGSI_OPCODE_TEX:""",
+        "tgsi_to_nir.c add SAMPLE* opcodes in ttn_tex",
+    )
+    replace_exact(
+        ttn_c,
+        """   if (tgsi_inst->Texture.Texture == TGSI_TEXTURE_SHADOW1D ||""",
+        """   if (compare || texture == TGSI_TEXTURE_SHADOW1D ||""",
+        "tgsi_to_nir.c shadow compare count",
+    )
+    replace_exact(
+        ttn_c,
+        """   get_texture_info(tgsi_inst->Texture.Texture,
+                    &instr->sampler_dim, &instr->is_shadow, &instr->is_array);
+
+   instr->coord_components =
+      glsl_get_sampler_dim_coordinate_components(instr->sampler_dim);
+
+   if (instr->is_array)
+      instr->coord_components++;
+
+   assert(tgsi_inst->Src[samp].Register.File == TGSI_FILE_SAMPLER);
+
+   /* TODO if we supported any opc's which take an explicit SVIEW
+    * src, we would use that here instead.  But for the "legacy"
+    * texture opc's the SVIEW index is same as SAMP index:
+    */
+   sview = tgsi_inst->Src[samp].Register.Index;""",
+        """   get_texture_info(texture,
+                    &instr->sampler_dim, &instr->is_shadow, &instr->is_array);
+
+   instr->is_shadow |= compare;
+
+   instr->coord_components =
+      glsl_get_sampler_dim_coordinate_components(instr->sampler_dim);
+
+   if (instr->is_array)
+      instr->coord_components++;
+
+   assert(tgsi_inst->Src[samp].Register.File == TGSI_FILE_SAMPLER ||
+          (opcode == TGSI_OPCODE_SAMPLE_I && separate));
+
+   sview = tgsi_inst->Src[separate ? 1 : samp].Register.Index;""",
+        "tgsi_to_nir.c use explicit SVIEW index & texture target",
+    )
+    replace_exact(
+        ttn_c,
+        """   nir_deref_instr *deref = nir_build_deref_var(b, var);
+
+   unsigned src_number = 0;
+
+   instr->src[src_number] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
+                                                &deref->def);
+   src_number++;
+   instr->src[src_number] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref,
+                                                &deref->def);
+   src_number++;
+
+   instr->src[src_number] =
+      nir_tex_src_for_ssa(nir_tex_src_coord,
+                          nir_trim_vector(b, src[0], instr->coord_components));
+   src_number++;""",
+        """   nir_deref_instr *deref = nir_build_deref_var(b, var);
+
+   /* Direct3D texture and sampler bindings are independent. */
+   nir_deref_instr *sampler_deref = deref;
+   if (separate && opcode != TGSI_OPCODE_SAMPLE_I) {
+      unsigned binding = tgsi_inst->Src[samp].Register.Index;
+      assert(binding < PIPE_MAX_SAMPLERS);
+      nir_variable *sampler = c->separate_samplers[binding];
+      if (!sampler) {
+         sampler = nir_variable_create(b->shader, nir_var_uniform,
+            glsl_bare_sampler_type(), "d3d_sampler");
+         sampler->data.binding = binding;
+         sampler->data.explicit_binding = true;
+         c->separate_samplers[binding] = sampler;
+      }
+      sampler_deref = nir_build_deref_var(b, sampler);
+      BITSET_SET(b->shader->info.samplers_used, binding);
+   }
+   unsigned src_number = 0;
+
+   instr->src[src_number] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
+                                                &deref->def);
+   src_number++;
+   instr->src[src_number] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref,
+                                                &sampler_deref->def);
+   src_number++;
+
+   instr->src[src_number] =
+      nir_tex_src_for_ssa(nir_tex_src_coord,
+                          nir_trim_vector(b, src[0], instr->coord_components));
+   src_number++;
+
+   if (opcode == TGSI_OPCODE_SAMPLE_B || opcode == TGSI_OPCODE_SAMPLE_L ||
+       opcode == TGSI_OPCODE_SAMPLE_C_LZ) {
+      instr->src[src_number++] = nir_tex_src_for_ssa(
+         opcode == TGSI_OPCODE_SAMPLE_B ? nir_tex_src_bias : nir_tex_src_lod,
+         opcode == TGSI_OPCODE_SAMPLE_C_LZ ? nir_imm_float(b, 0.0f) : ttn_channel(b, src[3], X));
+   }
+   if (opcode == TGSI_OPCODE_SAMPLE_D) {
+      instr->src[src_number] = nir_tex_src_for_ssa(nir_tex_src_ddx,
+         nir_trim_vector(b, src[3], instr->coord_components - instr->is_array));
+      src_number++;
+      instr->src[src_number] = nir_tex_src_for_ssa(nir_tex_src_ddy,
+         nir_trim_vector(b, src[4], instr->coord_components - instr->is_array));
+      src_number++;
+   }""",
+        "tgsi_to_nir.c separate sampler deref & SAMPLE_B/L/C_LZ/D operands",
+    )
+    replace_exact(
+        ttn_c,
+        """   if (tgsi_inst->Instruction.Opcode == TGSI_OPCODE_TXF) {""",
+        """   if (opcode == TGSI_OPCODE_SAMPLE_I ||
+       opcode == TGSI_OPCODE_TXF) {""",
+        "tgsi_to_nir.c handle SAMPLE_I lod/ms_index",
+    )
+    replace_exact(
+        ttn_c,
+        """   if (instr->is_shadow) {
+      if (instr->coord_components == 4)""",
+        """   if (instr->is_shadow) {
+      if (compare)
+         instr->src[src_number].src = nir_src_for_ssa(ttn_channel(b, src[3], X));
+      else if (instr->coord_components == 4)""",
+        "tgsi_to_nir.c handle SAMPLE_C comparator",
+    )
+    replace_exact(
+        ttn_c,
+        """   nir_def_init(&instr->instr, &instr->def,
+                nir_tex_instr_dest_size(instr), 32);
+   nir_builder_instr_insert(b, &instr->instr);
+   return nir_pad_vector_imm_int(b, &instr->def, 0, 4);
+}""",
+        """   nir_def_init(&instr->instr, &instr->def,
+                nir_tex_instr_dest_size(instr), 32);
+   nir_builder_instr_insert(b, &instr->instr);
+   nir_def *res = nir_pad_vector_imm_int(b, &instr->def, 0, 4);
+   /* D3D10/11 SAMPLE* and SAMPLE_I carry the post-sample channel swizzle on
+    * Src[1] (TGSI_FILE_SAMPLER_VIEW), needed for DWM drop shadows (.xxxx). */
+   if (separate) {
+      const struct tgsi_src_register *sview_reg = &tgsi_inst->Src[1].Register;
+      unsigned swiz[4] = {
+         sview_reg->SwizzleX,
+         sview_reg->SwizzleY,
+         sview_reg->SwizzleZ,
+         sview_reg->SwizzleW,
+      };
+      if (swiz[0] != TGSI_SWIZZLE_X || swiz[1] != TGSI_SWIZZLE_Y ||
+          swiz[2] != TGSI_SWIZZLE_Z || swiz[3] != TGSI_SWIZZLE_W) {
+         res = nir_swizzle(b, res, swiz, 4);
+      }
+   }
+   return res;
+}""",
+        "tgsi_to_nir.c apply post-sample Src[1] swizzle",
+    )
+    replace_exact(
+        ttn_c,
+        """   nir_tex_instr *txs, *qlv;
+
+   txs = nir_tex_instr_create(b->shader, 2);
+   txs->op = nir_texop_txs;
+   txs->dest_type = nir_type_uint32;
+   txs->can_speculate = true;
+   get_texture_info(tgsi_inst->Texture.Texture,
+                    &txs->sampler_dim, &txs->is_shadow, &txs->is_array);
+
+   qlv = nir_tex_instr_create(b->shader, 1);
+   qlv->op = nir_texop_query_levels;
+   qlv->dest_type = nir_type_uint32;
+   qlv->can_speculate = true;
+   get_texture_info(tgsi_inst->Texture.Texture,
+                    &qlv->sampler_dim, &qlv->is_shadow, &qlv->is_array);
+
+   assert(tgsi_inst->Src[1].Register.File == TGSI_FILE_SAMPLER);""",
+        """   nir_tex_instr *txs, *qlv;
+   unsigned texture = tgsi_inst->Instruction.Opcode == TGSI_OPCODE_SVIEWINFO ?
+      c->scan->sampler_targets[tgsi_inst->Src[1].Register.Index] : tgsi_inst->Texture.Texture;
+
+   txs = nir_tex_instr_create(b->shader, 2);
+   txs->op = nir_texop_txs;
+   txs->dest_type = nir_type_uint32;
+   txs->can_speculate = true;
+   get_texture_info(texture,
+                    &txs->sampler_dim, &txs->is_shadow, &txs->is_array);
+
+   qlv = nir_tex_instr_create(b->shader, 1);
+   qlv->op = nir_texop_query_levels;
+   qlv->dest_type = nir_type_uint32;
+   qlv->can_speculate = true;
+   get_texture_info(texture,
+                    &qlv->sampler_dim, &qlv->is_shadow, &qlv->is_array);
+
+   assert(tgsi_inst->Src[1].Register.File == TGSI_FILE_SAMPLER ||
+          tgsi_inst->Src[1].Register.File == TGSI_FILE_SAMPLER_VIEW);""",
+        "tgsi_to_nir.c support TGSI_OPCODE_SVIEWINFO in ttn_txq",
+    )
+    replace_exact(
+        ttn_c,
+        """   case TGSI_OPCODE_TEX:
+   case TGSI_OPCODE_TXP:""",
+        """   case TGSI_OPCODE_SAMPLE:
+   case TGSI_OPCODE_SAMPLE_B:
+   case TGSI_OPCODE_SAMPLE_L:
+   case TGSI_OPCODE_SAMPLE_D:
+   case TGSI_OPCODE_SAMPLE_C:
+   case TGSI_OPCODE_SAMPLE_C_LZ:
+   case TGSI_OPCODE_SAMPLE_I:
+   case TGSI_OPCODE_TEX:
+   case TGSI_OPCODE_TXP:""",
+        "tgsi_to_nir.c dispatch SAMPLE* to ttn_tex",
+    )
+    replace_exact(
+        ttn_c,
+        """   case TGSI_OPCODE_TXQ:
+      dst = ttn_txq(c, src);""",
+        """   case TGSI_OPCODE_SVIEWINFO:
+   case TGSI_OPCODE_TXQ:
+      dst = ttn_txq(c, src);""",
+        "tgsi_to_nir.c dispatch SVIEWINFO to ttn_txq",
+    )
+    replace_exact(
+        ttn_c,
+        """      case TGSI_PROPERTY_NUM_CLIPDIST_ENABLED:
+         s->info.clip_distance_array_size = value;
+         break;""",
+        """      case TGSI_PROPERTY_NUM_CLIPDIST_ENABLED:
+         s->info.clip_distance_array_size = value;
+         break;
+      case TGSI_PROPERTY_NUM_CULLDIST_ENABLED:
+         s->info.cull_distance_array_size = value;
+         break;""",
+        "tgsi_to_nir.c handle TGSI_PROPERTY_NUM_CULLDIST_ENABLED",
+    )
+
+    # 8c. Fix Freedreno ir3 separate texture/sampler prefetch typo (texture_index -> sampler_index)
+    ir3_nir_c = mesa / "src/freedreno/ir3/ir3_compiler_nir.c"
+    replace_exact(
+        ir3_nir_c,
+        """         sampler = create_immed_typed(b, tex->sampler_index, TYPE_U16);
+         info.samp_idx = tex->texture_index;""",
+        """         sampler = create_immed_typed(b, tex->sampler_index, TYPE_U16);
+         info.samp_idx = tex->sampler_index;""",
+        "ir3_compiler_nir.c fix separate D3D10 sampler_index prefetch typo",
+    )
+
+    # 8d. Reserve 8 MB stack on Windows worker threads (Freedreno ir3q async shader compiler in dwm.exe!)
+    threads_w32 = mesa / "src/c11/impl/threads_win32.c"
+    replace_exact(
+        threads_w32,
+        "    handle = _beginthreadex(NULL, 0, impl_thrd_routine, pack, CREATE_SUSPENDED, NULL);",
+        "    handle = _beginthreadex(NULL, 8 * 1024 * 1024, impl_thrd_routine, pack,\n"
+        "                           CREATE_SUSPENDED | STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);",
+        "threads_win32.c reserve 8 MB stack for ir3q compiler threads",
+    )
+
+    # 8e. NULL-deref guards in u_inlines.h (D-Ogi DWM hardening)
+    u_inlines_h = mesa / "src/gallium/auxiliary/util/u_inlines.h"
+    replace_exact(
+        u_inlines_h,
+        """   } while (pipe_reference_described(res ? &res->reference : NULL,
+                                     NULL,
+                                     (debug_reference_descriptor)
+                                     debug_describe_resource));""",
+        """   } while (res && pipe_reference_described(&res->reference,
+                                     NULL,
+                                     (debug_reference_descriptor)
+                                     debug_describe_resource));""",
+        "u_inlines.h pipe_resource_destroy null guard",
+    )
+    replace_exact(
+        u_inlines_h,
+        """   if (pipe_reference_described_nonatomic(old_dst ? &old_dst->reference : NULL,
+                                          src ? &src->reference : NULL,
+                                          (debug_reference_descriptor)
+                                          debug_describe_sampler_view))""",
+        """   if (pipe_reference_described_nonatomic(old_dst ? &old_dst->reference : NULL,
+                                          src ? &src->reference : NULL,
+                                          (debug_reference_descriptor)
+                                          debug_describe_sampler_view) && old_dst)""",
+        "u_inlines.h pipe_sampler_view_reference null guard",
+    )
+    replace_exact(
+        u_inlines_h,
+        """   if (pipe_reference_described(old_dst ? &old_dst->reference : NULL,
+                     src ? &src->reference : NULL,
+                     (debug_reference_descriptor)debug_describe_so_target))""",
+        """   if (pipe_reference_described(old_dst ? &old_dst->reference : NULL,
+                     src ? &src->reference : NULL,
+                     (debug_reference_descriptor)debug_describe_so_target) && old_dst)""",
+        "u_inlines.h pipe_so_target_reference null guard",
+    )
+    replace_exact(
+        u_inlines_h,
+        """   if (pipe_reference(old_dst ? &old_dst->reference : NULL,
+                      src ? &src->reference : NULL))""",
+        """   if (pipe_reference(old_dst ? &old_dst->reference : NULL,
+                      src ? &src->reference : NULL) && old_dst)""",
+        "u_inlines.h pipe_vertex_state_reference null guard",
+    )
+    replace_exact(
+        u_inlines_h,
+        """   return !!s1 == !!s2 && s1->texture == s2->texture &&""",
+        """   if (!s1 || !s2)
+      return s1 == s2;
+   return s1->texture == s2->texture &&""",
+        "u_inlines.h pipe_surface_equal null guard",
     )
     replace_exact(
         device_cpp,

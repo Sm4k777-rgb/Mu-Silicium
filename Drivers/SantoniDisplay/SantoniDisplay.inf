@@ -9,7 +9,7 @@ Signature   = "$Windows NT$"
 Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
-DriverVer   = 12/30/2026,2.0.10.0
+DriverVer   = 12/30/2026,2.0.11.0
 CatalogFile = SantoniDisplay.cat
 PnpLockdown = 1
 

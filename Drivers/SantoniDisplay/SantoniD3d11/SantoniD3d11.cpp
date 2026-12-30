@@ -63,6 +63,11 @@ enum UmdStage2Bit : UINT32 {
     kS2AllocCb        = 13,
     kS2Lock2Cb        = 14,
     kS2MakeResCb      = 15,
+    kS2ShaderDone     = 16,
+    kS2CreateView     = 17,
+    kS2CreateState    = 18,
+    kS2Flush          = 19,
+    kS2Crash          = 20,
 };
 
 static volatile LONG g_Stage2Sent = 0;
@@ -522,6 +527,7 @@ static BOOL APIENTRY ThunkFlush(D3D10DDI_HDEVICE hDevice, UINT flushFlags)
 {
     (void)flushFlags;
     FRONT_DEVICE(hDevice, TRUE)
+    if (dev->adapter) SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2Flush);
     dev->hosted.pfnFlush(hDevice);
     return TRUE;
 }
@@ -682,9 +688,18 @@ static VOID APIENTRY ThunkCreateSrv(D3D10DDI_HDEVICE hDevice, CONST D3D11DDIARG_
                                     D3D10DDI_HSHADERRESOURCEVIEW hView, D3D10DDI_HRTSHADERRESOURCEVIEW hRTView)
 {
     FRONT_DEVICE(hDevice, )
+    if (dev->adapter) SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2CreateView);
     D3D10DDIARG_CREATESHADERRESOURCEVIEW tr;
     if (!TranslateSrv(args, &tr)) { CreateFailed(dev); return; }
     dev->hosted.pfnCreateShaderResourceView(hDevice, &tr, hView, hRTView);
+}
+
+static VOID APIENTRY ThunkCreateRtv(D3D10DDI_HDEVICE hDevice, CONST D3D10DDIARG_CREATERENDERTARGETVIEW *args,
+                                    D3D10DDI_HRENDERTARGETVIEW hView, D3D10DDI_HRTRENDERTARGETVIEW hRTView)
+{
+    FRONT_DEVICE(hDevice, )
+    if (dev->adapter) SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2CreateView);
+    dev->hosted.pfnCreateRenderTargetView(hDevice, args, hView, hRTView);
 }
 
 static SIZE_T APIENTRY ThunkCalcDsvSize(D3D10DDI_HDEVICE hDevice, CONST D3D11DDIARG_CREATEDEPTHSTENCILVIEW *args)
@@ -716,6 +731,7 @@ static VOID APIENTRY ThunkCreateBlend(D3D10DDI_HDEVICE hDevice, CONST D3D11_1_DD
                                       D3D10DDI_HBLENDSTATE hState, D3D10DDI_HRTBLENDSTATE hRTState)
 {
     FRONT_DEVICE(hDevice, )
+    if (dev->adapter) SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2CreateState);
     D3D10_DDI_BLEND_DESC tr;
     TranslateBlend(desc, &tr);
     dev->hosted.pfnCreateBlendState(hDevice, &tr, hState, hRTState);
@@ -753,6 +769,7 @@ static VOID APIENTRY ThunkCreate##Name(D3D10DDI_HDEVICE hDevice, CONST UINT *cod
     if (dev->adapter) SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2CreateShader); \
     SigBuffer sb;                                                                             \
     dev->hosted.pfnCreate##Name(hDevice, code, hSh, hRTSh, TranslateSig(sigs, &sb));          \
+    if (dev->adapter) SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2ShaderDone); \
 }
 FRONT_SHADER(VertexShader)
 FRONT_SHADER(GeometryShader)
@@ -983,7 +1000,7 @@ static void FillDeviceFuncs(D3D11_1DDI_DEVICEFUNCS *out, const D3D10DDI_DEVICEFU
     out->pfnCreateShaderResourceView = ThunkCreateSrv;
     out->pfnDestroyShaderResourceView = h.pfnDestroyShaderResourceView;
     out->pfnCalcPrivateRenderTargetViewSize = h.pfnCalcPrivateRenderTargetViewSize;
-    out->pfnCreateRenderTargetView = h.pfnCreateRenderTargetView;
+    out->pfnCreateRenderTargetView = ThunkCreateRtv;
     out->pfnDestroyRenderTargetView = h.pfnDestroyRenderTargetView;
     out->pfnCalcPrivateDepthStencilViewSize = ThunkCalcDsvSize;
     out->pfnCreateDepthStencilView = ThunkCreateDsv;
@@ -1519,6 +1536,51 @@ static bool InstallFront(D3D10DDIARG_OPENADAPTER *args)
     return true;
 }
 
+static HMODULE g_SelfMod = nullptr;
+static PVOID   g_VehHandle = nullptr;
+static volatile LONG g_CrashLogged = 0;
+
+static LONG CALLBACK SantoniUmdCrashHook(EXCEPTION_POINTERS *ep)
+{
+    if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION &&
+        code != EXCEPTION_ILLEGAL_INSTRUCTION &&
+        code != EXCEPTION_STACK_OVERFLOW &&
+        code != 0xC0000409u && /* STATUS_STACK_BUFFER_OVERRUN / FAST_FAIL */
+        code != 0x40000015u)   /* STATUS_FATAL_APP_EXIT / abort() */
+    {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    if (InterlockedCompareExchange(&g_CrashLogged, 1, 0) != 0) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    ULONG_PTR addr = (ULONG_PTR)ep->ExceptionRecord->ExceptionAddress;
+    UINT32 encodedRva = 0;
+    HMODULE mod = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)addr, &mod) && mod) {
+        UINT32 rva = (UINT32)((addr - (ULONG_PTR)mod) & 0x3FFFFFFFu);
+        if (mod == g_HostedMod)     encodedRva = 0x80000000u | rva; // SantoniD3d10.dll
+        else if (mod == g_SelfMod)  encodedRva = 0x40000000u | rva; // SantoniD3d11.dll
+        else                        encodedRva = rva;               // external DLL
+    }
+
+    // Lock-free peek at first live device to report crash code + RVA to kernel registry
+    Device *dev = g_Devices[0].record;
+    if (dev && dev->magic == kDeviceMagic && dev->adapter) {
+        if (code != EXCEPTION_STACK_OVERFLOW) {
+            SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2Crash);
+        }
+        SendDiagEscape(dev->adapter->rt_adapter.handle, dev->hKmtDevice, dev->kt.pfnEscapeCb,
+                       12, (UINT32)code, encodedRva);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 } // namespace santonid3d11
 
 // ============================================================================
@@ -1564,7 +1626,17 @@ extern "C" HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *args)
     return hr;
 }
 
-BOOL WINAPI DllMain(HINSTANCE, DWORD, LPVOID)
+BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID)
 {
+    using namespace santonid3d11;
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_SelfMod = (HMODULE)hInst;
+        g_VehHandle = AddVectoredExceptionHandler(1, SantoniUmdCrashHook);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        if (g_VehHandle) {
+            RemoveVectoredExceptionHandler(g_VehHandle);
+            g_VehHandle = nullptr;
+        }
+    }
     return TRUE;
 }

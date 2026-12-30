@@ -280,6 +280,8 @@ typedef struct _SANTONI_DEVICE_CONTEXT {
     volatile LONG               DiagUmdAllocHr;
     volatile LONG               DiagUmdLockHr;
     volatile LONG               DiagUmdBgCaps;
+    volatile LONG               DiagUmdCrashCode;
+    volatile LONG               DiagUmdCrashRva;
     volatile LONG               DiagMfSigOk;
     volatile LONG               DiagMfSigMiss;
     volatile LONG               DiagUmdOpen;
@@ -1796,6 +1798,8 @@ static VOID SantoniFlipThreadProc(PVOID Context)
                 SantoniDiagWriteDword(L"DiagUmdAllocHr", (ULONG)ctx->DiagUmdAllocHr);
                 SantoniDiagWriteDword(L"DiagUmdLockHr",  (ULONG)ctx->DiagUmdLockHr);
                 SantoniDiagWriteDword(L"DiagUmdBgCaps",  (ULONG)ctx->DiagUmdBgCaps);
+                SantoniDiagWriteDword(L"DiagUmdCrashCd", (ULONG)ctx->DiagUmdCrashCode);
+                SantoniDiagWriteDword(L"DiagUmdCrashRv", (ULONG)ctx->DiagUmdCrashRva);
                 SantoniDiagWriteDword(L"DiagMfSigOk",    (ULONG)ctx->DiagMfSigOk);
                 SantoniDiagWriteDword(L"DiagMfSigMiss",  (ULONG)ctx->DiagMfSigMiss);
                 SantoniDiagWriteDword(L"DiagFbPhys",     (ULONG)ctx->FbPhys.QuadPart);
@@ -4149,6 +4153,13 @@ static NTSTATUS APIENTRY SantoniEscape(_In_ CONST HANDLE hAdapter, _In_ CONST DX
                 InterlockedExchange(&ctx->DiagUmdBgCaps, (LONG)ping->Param2);
                 SantoniDiagWriteDword(L"DiagUmdBgCaps", ping->Param2);
                 break;
+            case 12:
+                InterlockedExchange(&ctx->DiagUmdCrashCode, (LONG)ping->Param1);
+                InterlockedExchange(&ctx->DiagUmdCrashRva,  (LONG)ping->Param2);
+                SantoniDiagWriteDword(L"DiagUmdCrashCd", ping->Param1);
+                SantoniDiagWriteDword(L"DiagUmdCrashRv", ping->Param2);
+                SantoniFlushParamsKey();
+                break;
             default:
                 break;
         }
@@ -4216,7 +4227,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     // Arm boot-safe strike counter (flushed immediately to eMMC via ZwFlushKey;
     // cleared to 0 ONLY after 30 REAL NON-BLACK frames blit to 0x90000000!)
     SantoniWriteBootStrikes(bootStrikes + 1UL);
-    SantoniDiagWriteDword(L"DiagVer", 0x0002000AUL);
+    SantoniDiagWriteDword(L"DiagVer", 0x0002000BUL);
     SantoniDiagWriteDword(L"DiagStep", 0x0001UL);
     g_WddmMode = TRUE;
 
