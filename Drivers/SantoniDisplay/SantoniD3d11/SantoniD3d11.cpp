@@ -46,6 +46,42 @@ enum UmdStageBit : UINT32 {
     kStageFirstPresent  = 10,
 };
 
+enum UmdStage2Bit : UINT32 {
+    kS2CheckFmt       = 0,
+    kS2BgRtOk         = 1,
+    kS2BgRtZero       = 2,
+    kS2MpoCaps        = 3,
+    kS2CreateRes      = 4,
+    kS2CreateResPrim  = 5,
+    kS2OpenRes        = 6,
+    kS2CreateShader   = 7,
+    kS2SetDispMode    = 8,
+    kS2DrawOrClear    = 9,
+    kS2PresentOrBlt   = 10,
+    kS2SetError       = 11,
+    kS2DestroyDev     = 12,
+    kS2AllocCb        = 13,
+    kS2Lock2Cb        = 14,
+    kS2MakeResCb      = 15,
+};
+
+static volatile LONG g_Stage2Sent = 0;
+
+static void SendDiagStage2(D3D10DDI_HRTADAPTER rtAdapter,
+                           PFND3DDDI_QUERYADAPTERINFOCB qaiCb,
+                           UINT32 bit)
+{
+    if (!qaiCb || !rtAdapter.handle || bit >= 32u) return;
+    LONG mask = (LONG)(1u << bit);
+    if ((InterlockedOr(&g_Stage2Sent, mask) & mask) != 0) return;
+    BYTE buf[0x1040];
+    D3DDDICB_QUERYADAPTERINFO req;
+    ZeroMemory(&req, sizeof(req));
+    req.pPrivateDriverData    = buf;
+    req.PrivateDriverDataSize = 0x1020u + bit;
+    (void)qaiCb(rtAdapter.handle, &req);
+}
+
 struct UmdDiagPing {
     UINT32 Magic;
     UINT32 Event;
@@ -165,7 +201,9 @@ struct Device {
     D3D10DDI_DEVICEFUNCS hosted;
     DXGI_DDI_BASE_FUNCTIONS hosted_dxgi;
     const D3D10DDI_CORELAYER_DEVICECALLBACKS *um;
+    D3D10DDI_CORELAYER_DEVICECALLBACKS um_wrap;
     D3DDDI_DEVICECALLBACKS kt;
+    D3DDDI_DEVICECALLBACKS kt_wrap;
     HANDLE hKmtDevice;
     D3D10DDI_HRTDEVICE hRTDevice;
     D3D10DDI_HRTCORELAYER hRTCoreLayer;
@@ -284,6 +322,7 @@ static void NotePresent(DXGI_DDI_HDEVICE hDevice, UINT kind)
         Device *dev = DeviceOf(dh);
         if (dev && dev->adapter) {
             SendDiagStage(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kStageFirstPresent);
+            SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2PresentOrBlt);
             SendDiagEscape(dev->adapter->rt_adapter.handle, dev->hKmtDevice, dev->kt.pfnEscapeCb, 7, kind, dev->interface_version);
         }
     }
@@ -517,10 +556,116 @@ static SIZE_T APIENTRY ThunkCalcResSize(D3D10DDI_HDEVICE hDevice, CONST D3D11DDI
         hDevice, reinterpret_cast<CONST D3D10DDIARG_CREATERESOURCE *>(args));
 }
 
+static Device *FindDevByKmt(HANDLE hDev)
+{
+    for (UINT i = 0; i < kDeviceSlots; ++i) {
+        void *slot = *(void *volatile *)&g_Devices[i].base;
+        if (!slot) return nullptr;
+        Device *r = g_Devices[i].record;
+        if (r && r->hKmtDevice == hDev) return r;
+    }
+    return nullptr;
+}
+
+static Device *FindDevByCore(D3D10DDI_HRTCORELAYER hCore)
+{
+    for (UINT i = 0; i < kDeviceSlots; ++i) {
+        void *slot = *(void *volatile *)&g_Devices[i].base;
+        if (!slot) return nullptr;
+        Device *r = g_Devices[i].record;
+        if (r && r->hRTCoreLayer.handle == hCore.handle) return r;
+    }
+    return nullptr;
+}
+
+static VOID APIENTRY WrapSetErrorCb(D3D10DDI_HRTCORELAYER hCore, HRESULT hr)
+{
+    Device *dev = FindDevByCore(hCore);
+    if (dev && dev->adapter) {
+        SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2SetError);
+        SendDiagEscape(dev->adapter->rt_adapter.handle, dev->hKmtDevice, dev->kt.pfnEscapeCb, 8, 0, (UINT32)hr);
+    }
+    if (dev && dev->um && dev->um->pfnSetErrorCb) dev->um->pfnSetErrorCb(hCore, hr);
+}
+
+static HRESULT APIENTRY WrapAllocateCb(HANDLE hDev, D3DDDICB_ALLOCATE *pData)
+{
+    Device *dev = FindDevByKmt(hDev);
+    HRESULT hr = (dev && dev->kt.pfnAllocateCb) ? dev->kt.pfnAllocateCb(hDev, pData) : E_FAIL;
+    if (dev && dev->adapter) {
+        SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2AllocCb);
+        SendDiagEscape(dev->adapter->rt_adapter.handle, dev->hKmtDevice, dev->kt.pfnEscapeCb, 9, 0, (UINT32)hr);
+    }
+    return hr;
+}
+
+static HRESULT APIENTRY WrapLock2Cb(HANDLE hDev, D3DDDICB_LOCK2 *pData)
+{
+    Device *dev = FindDevByKmt(hDev);
+    HRESULT hr = (dev && dev->kt.pfnLock2Cb) ? dev->kt.pfnLock2Cb(hDev, pData) : E_FAIL;
+    if (dev && dev->adapter) {
+        SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2Lock2Cb);
+        SendDiagEscape(dev->adapter->rt_adapter.handle, dev->hKmtDevice, dev->kt.pfnEscapeCb, 10, 0, (UINT32)hr);
+    }
+    return hr;
+}
+
+static HRESULT APIENTRY WrapMakeResidentCb(HANDLE hDev, D3DDDI_MAKERESIDENT *pData)
+{
+    Device *dev = FindDevByKmt(hDev);
+    HRESULT hr = (dev && dev->kt.pfnMakeResidentCb) ? dev->kt.pfnMakeResidentCb(hDev, pData) : E_FAIL;
+    if (dev && dev->adapter) {
+        SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2MakeResCb);
+    }
+    return hr;
+}
+
+static VOID APIENTRY ThunkCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT fmt, UINT *caps)
+{
+    FRONT_DEVICE(hDevice, )
+    dev->hosted.pfnCheckFormatSupport(hDevice, fmt, caps);
+    if (dev->adapter) {
+        SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2CheckFmt);
+        if (fmt == DXGI_FORMAT_B8G8R8A8_UNORM && caps) {
+            SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info,
+                           (*caps & D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET) ? kS2BgRtOk : kS2BgRtZero);
+            SendDiagEscape(dev->adapter->rt_adapter.handle, dev->hKmtDevice, dev->kt.pfnEscapeCb, 11, (UINT32)fmt, *caps);
+        }
+    }
+}
+
+static VOID APIENTRY ThunkOpenRes(D3D10DDI_HDEVICE hDevice, CONST D3D10DDIARG_OPENRESOURCE *args,
+                                  D3D10DDI_HRESOURCE hRes, D3D10DDI_HRTRESOURCE hRTRes)
+{
+    FRONT_DEVICE(hDevice, )
+    if (dev->adapter) SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2OpenRes);
+    dev->hosted.pfnOpenResource(hDevice, args, hRes, hRTRes);
+}
+
+static VOID APIENTRY ThunkDraw(D3D10DDI_HDEVICE hDevice, UINT vc, UINT sv)
+{
+    FRONT_DEVICE(hDevice, )
+    if (dev->adapter) SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2DrawOrClear);
+    dev->hosted.pfnDraw(hDevice, vc, sv);
+}
+
+static VOID APIENTRY ThunkClearRtv(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRENDERTARGETVIEW v, FLOAT rgba[4])
+{
+    FRONT_DEVICE(hDevice, )
+    if (dev->adapter) SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2DrawOrClear);
+    dev->hosted.pfnClearRenderTargetView(hDevice, v, rgba);
+}
+
 static VOID APIENTRY ThunkCreateRes(D3D10DDI_HDEVICE hDevice, CONST D3D11DDIARG_CREATERESOURCE *args,
                                     D3D10DDI_HRESOURCE hRes, D3D10DDI_HRTRESOURCE hRTRes)
 {
     FRONT_DEVICE(hDevice, )
+    if (dev->adapter) {
+        SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2CreateRes);
+        if (args && (args->pPrimaryDesc || (args->BindFlags & D3D10_DDI_BIND_PRESENT))) {
+            SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2CreateResPrim);
+        }
+    }
     dev->hosted.pfnCreateResource(
         hDevice, reinterpret_cast<CONST D3D10DDIARG_CREATERESOURCE *>(args), hRes, hRTRes);
 }
@@ -605,6 +750,7 @@ static VOID APIENTRY ThunkCreate##Name(D3D10DDI_HDEVICE hDevice, CONST UINT *cod
                                        CONST D3D11_1DDIARG_STAGE_IO_SIGNATURES *sigs)         \
 {                                                                                             \
     FRONT_DEVICE(hDevice, )                                                                   \
+    if (dev->adapter) SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2CreateShader); \
     SigBuffer sb;                                                                             \
     dev->hosted.pfnCreate##Name(hDevice, code, hSh, hRTSh, TranslateSig(sigs, &sb));          \
 }
@@ -639,6 +785,7 @@ static VOID APIENTRY ThunkCreateGsSo(D3D10DDI_HDEVICE hDevice,
 static VOID APIENTRY ThunkDestroyDevice(D3D10DDI_HDEVICE hDevice)
 {
     FRONT_DEVICE(hDevice, )
+    if (dev->adapter) SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2DestroyDev);
     PFND3D10DDI_DESTROYDEVICE hosted = dev->hosted.pfnDestroyDevice;
     RetireDevice(dev);
     hosted(hDevice);
@@ -778,7 +925,7 @@ static void FillDeviceFuncs(D3D11_1DDI_DEVICEFUNCS *out, const D3D10DDI_DEVICEFU
     out->pfnPsSetSamplers = h.pfnPsSetSamplers;
     out->pfnVsSetShader = h.pfnVsSetShader;
     out->pfnDrawIndexed = h.pfnDrawIndexed;
-    out->pfnDraw = h.pfnDraw;
+    out->pfnDraw = ThunkDraw;
     out->pfnDynamicIABufferMapNoOverwrite = h.pfnDynamicIABufferMapNoOverwrite;
     out->pfnDynamicIABufferUnmap = h.pfnDynamicIABufferUnmap;
     out->pfnDynamicConstantBufferMapDiscard = h.pfnDynamicConstantBufferMapDiscard;
@@ -815,7 +962,7 @@ static void FillDeviceFuncs(D3D11_1DDI_DEVICEFUNCS *out, const D3D10DDI_DEVICEFU
     out->pfnDrawAuto = h.pfnDrawAuto;
     out->pfnSetViewports = h.pfnSetViewports;
     out->pfnSetScissorRects = h.pfnSetScissorRects;
-    out->pfnClearRenderTargetView = h.pfnClearRenderTargetView;
+    out->pfnClearRenderTargetView = ThunkClearRtv;
     out->pfnClearDepthStencilView = h.pfnClearDepthStencilView;
     out->pfnSetPredication = h.pfnSetPredication;
     out->pfnQueryGetData = h.pfnQueryGetData;
@@ -830,7 +977,7 @@ static void FillDeviceFuncs(D3D11_1DDI_DEVICEFUNCS *out, const D3D10DDI_DEVICEFU
     out->pfnCalcPrivateResourceSize = ThunkCalcResSize;
     out->pfnCalcPrivateOpenedResourceSize = h.pfnCalcPrivateOpenedResourceSize;
     out->pfnCreateResource = ThunkCreateRes;
-    out->pfnOpenResource = h.pfnOpenResource;
+    out->pfnOpenResource = ThunkOpenRes;
     out->pfnDestroyResource = h.pfnDestroyResource;
     out->pfnCalcPrivateShaderResourceViewSize = ThunkCalcSrvSize;
     out->pfnCreateShaderResourceView = ThunkCreateSrv;
@@ -866,7 +1013,7 @@ static void FillDeviceFuncs(D3D11_1DDI_DEVICEFUNCS *out, const D3D10DDI_DEVICEFU
     out->pfnCalcPrivateQuerySize = h.pfnCalcPrivateQuerySize;
     out->pfnCreateQuery = h.pfnCreateQuery;
     out->pfnDestroyQuery = h.pfnDestroyQuery;
-    out->pfnCheckFormatSupport = h.pfnCheckFormatSupport;
+    out->pfnCheckFormatSupport = ThunkCheckFormatSupport;
     out->pfnCheckMultisampleQualityLevels = h.pfnCheckMultisampleQualityLevels;
     out->pfnCheckCounterInfo = h.pfnCheckCounterInfo;
     out->pfnCheckCounter = h.pfnCheckCounter;
@@ -996,9 +1143,21 @@ static HRESULT APIENTRY DxgiReclaimResources(DXGI_DDI_ARG_RECLAIMRESOURCES *args
 }
 
 // BD-198: Win11 d3d11.dll treats ANY non-S_OK from MPO caps as DriverInternalError!
+static HRESULT APIENTRY DxgiSetDisplayModeWrap(DXGI_DDI_ARG_SETDISPLAYMODE *args)
+{
+    if (!args) return E_INVALIDARG;
+    D3D10DDI_HDEVICE dh = { (void *)args->hDevice };
+    Device *dev = DeviceOf(dh);
+    if (dev && dev->adapter) SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2SetDispMode);
+    return (dev && dev->hosted_dxgi.pfnSetDisplayMode) ? dev->hosted_dxgi.pfnSetDisplayMode(args) : E_NOTIMPL;
+}
+
 static HRESULT APIENTRY DxgiGetMpoCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS *args)
 {
     if (!args) return E_INVALIDARG;
+    D3D10DDI_HDEVICE dh = { (void *)args->hDevice };
+    Device *dev = DeviceOf(dh);
+    if (dev && dev->adapter) SendDiagStage2(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kS2MpoCaps);
     ZeroMemory(&args->MultiplaneOverlayCaps, sizeof(args->MultiplaneOverlayCaps));
     args->MultiplaneOverlayCaps.MaxPlanes           = 1;
     args->MultiplaneOverlayCaps.NumCapabilityGroups = 0;
@@ -1066,7 +1225,7 @@ static void FillDxgiFuncs(DXGI1_2_DDI_BASE_FUNCTIONS *out, const DXGI_DDI_BASE_F
     g_HostedPresent = h.pfnPresent;
     out->pfnPresent                          = DxgiPresentWrap;
     out->pfnGetGammaCaps                     = h.pfnGetGammaCaps;
-    out->pfnSetDisplayMode                   = h.pfnSetDisplayMode;
+    out->pfnSetDisplayMode                   = DxgiSetDisplayModeWrap;
     out->pfnSetResourcePriority              = h.pfnSetResourcePriority;
     out->pfnQueryResourceResidency           = h.pfnQueryResourceResidency;
     out->pfnRotateResourceIdentities         = h.pfnRotateResourceIdentities;
@@ -1261,7 +1420,17 @@ static HRESULT APIENTRY AdapterCreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDI
     record->self              = record;
     record->adapter           = a;
     record->um                = args->pUMCallbacks;
-    if (args->pKTCallbacks) record->kt = *args->pKTCallbacks;
+    if (args->pUMCallbacks) {
+        record->um_wrap = *args->pUMCallbacks;
+        record->um_wrap.pfnSetErrorCb = WrapSetErrorCb;
+    }
+    if (args->pKTCallbacks) {
+        record->kt = *args->pKTCallbacks;
+        record->kt_wrap = *args->pKTCallbacks;
+        if (record->kt.pfnAllocateCb)     record->kt_wrap.pfnAllocateCb     = WrapAllocateCb;
+        if (record->kt.pfnLock2Cb)        record->kt_wrap.pfnLock2Cb        = WrapLock2Cb;
+        if (record->kt.pfnMakeResidentCb) record->kt_wrap.pfnMakeResidentCb = WrapMakeResidentCb;
+    }
     record->hKmtDevice        = args->hRTDevice.handle;
     record->hRTDevice         = args->hRTDevice;
     record->hRTCoreLayer      = args->hRTCoreLayer;
@@ -1271,6 +1440,8 @@ static HRESULT APIENTRY AdapterCreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDI
     D3D10DDIARG_CREATEDEVICE hostedArgs = *args;
     hostedArgs.Interface    = D3D10_0_DDI_INTERFACE_VERSION;
     hostedArgs.pDeviceFuncs = &record->hosted;
+    if (args->pUMCallbacks) hostedArgs.pUMCallbacks = &record->um_wrap;
+    if (args->pKTCallbacks) hostedArgs.pKTCallbacks = &record->kt_wrap;
 
     const HRESULT hr = a->hosted.pfnCreateDevice(hAdapter, &hostedArgs);
     SendDiagStage(a->rt_adapter, a->query_adapter_info, SUCCEEDED(hr) ? kStageCreateDevOk : kStageCreateDevFail);

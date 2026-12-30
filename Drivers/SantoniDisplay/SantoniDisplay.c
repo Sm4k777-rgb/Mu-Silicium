@@ -275,6 +275,13 @@ typedef struct _SANTONI_DEVICE_CONTEXT {
     volatile LONG               DiagRawPte;
     volatile LONG               DiagFirstPfn;
     volatile LONG               DiagUmdStage;
+    volatile LONG               DiagUmdStage2;
+    volatile LONG               DiagUmdErrHr;
+    volatile LONG               DiagUmdAllocHr;
+    volatile LONG               DiagUmdLockHr;
+    volatile LONG               DiagUmdBgCaps;
+    volatile LONG               DiagMfSigOk;
+    volatile LONG               DiagMfSigMiss;
     volatile LONG               DiagUmdOpen;
     volatile LONG               DiagUmdCaps;
     volatile LONG               DiagUmdDev;
@@ -1784,6 +1791,13 @@ static VOID SantoniFlipThreadProc(PVOID Context)
                 SantoniDiagWriteDword(L"DiagRawPte",     (ULONG)ctx->DiagRawPte);
                 SantoniDiagWriteDword(L"DiagFirstPfn",   (ULONG)ctx->DiagFirstPfn);
                 SantoniDiagWriteDword(L"DiagUmdStage",   (ULONG)ctx->DiagUmdStage);
+                SantoniDiagWriteDword(L"DiagUmdStage2",  (ULONG)ctx->DiagUmdStage2);
+                SantoniDiagWriteDword(L"DiagUmdErrHr",   (ULONG)ctx->DiagUmdErrHr);
+                SantoniDiagWriteDword(L"DiagUmdAllocHr", (ULONG)ctx->DiagUmdAllocHr);
+                SantoniDiagWriteDword(L"DiagUmdLockHr",  (ULONG)ctx->DiagUmdLockHr);
+                SantoniDiagWriteDword(L"DiagUmdBgCaps",  (ULONG)ctx->DiagUmdBgCaps);
+                SantoniDiagWriteDword(L"DiagMfSigOk",    (ULONG)ctx->DiagMfSigOk);
+                SantoniDiagWriteDword(L"DiagMfSigMiss",  (ULONG)ctx->DiagMfSigMiss);
                 SantoniDiagWriteDword(L"DiagFbPhys",     (ULONG)ctx->FbPhys.QuadPart);
                 SantoniDiagWriteDword(L"DiagCreateDev",  (ULONG)ctx->DiagCreateDev);
                 SantoniDiagWriteDword(L"DiagPresent",    (ULONG)ctx->DiagPresent);
@@ -2264,6 +2278,13 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
                 RtlZeroMemory(pArg->pOutputData, pArg->OutputDataSize);
                 return STATUS_SUCCESS;
             }
+            if (pArg->OutputDataSize >= 0x1020UL && pArg->OutputDataSize < 0x1040UL) {
+                ULONG bit = pArg->OutputDataSize - 0x1020UL;
+                LONG mask = InterlockedOr(&ctx->DiagUmdStage2, (LONG)(1UL << bit));
+                SantoniDiagWriteDword(L"DiagUmdStage2", (ULONG)(mask | (1UL << bit)));
+                RtlZeroMemory(pArg->pOutputData, pArg->OutputDataSize);
+                return STATUS_SUCCESS;
+            }
             RtlZeroMemory(pArg->pOutputData, pArg->OutputDataSize);
             if (pArg->OutputDataSize >= sizeof(LUID)) {
                 RtlCopyMemory(pArg->pOutputData, &ctx->StartInfo.AdapterLuid, sizeof(LUID));
@@ -2283,8 +2304,13 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
             caps->MemoryManagementCaps.GpuMmuSupported = 1;
             caps->MemoryManagementCaps.SectionBackedPrimary = 1;
             caps->FlipCaps.FlipOnVSyncMmIo = 1;
+            caps->FlipCaps.FlipImmediateMmIo = 1;
+            caps->FlipCaps.FlipIndependent = 1;
             caps->MaxQueuedFlipOnVSync = 1;
             caps->PresentationCaps.AlignmentShift = 2;
+            caps->PresentationCaps.DriverSupportsCddDwmInterop = 1;
+            caps->PresentationCaps.MaxTextureWidthShift = 2;
+            caps->PresentationCaps.MaxTextureHeightShift = 2;
             caps->PresentationCaps.NoScreenToScreenBlt = 1;
             caps->PresentationCaps.NoOverlapScreenBlt = 1;
             caps->PresentationCaps.NoSameBitmapBitBlt = 1;
@@ -2294,15 +2320,16 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
             caps->PresentationCaps.NoSameBitmapStretchBlt = 1;
             caps->PresentationCaps.NoSameBitmapOverlappedStretchBlt = 1;
             caps->PresentationCaps.NoSameBitmapTransparentBlt = 1;
-            caps->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_NONE;
-            caps->PreemptionCaps.ComputePreemptionGranularity  = D3DKMDT_COMPUTE_PREEMPTION_NONE;
+            caps->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
+            caps->PreemptionCaps.ComputePreemptionGranularity  = D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
             caps->SchedulingCaps.MultiEngineAware = 1;
             caps->SchedulingCaps.PreemptionAware = 1;
+            caps->SchedulingCaps.LowIrqlPreemptCommand = 1;
             caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
             caps->SupportNonVGA = 1;
             caps->SupportDirectFlip = 0;
-            caps->SupportSmoothRotation = 0;
-            caps->SupportPerEngineTDR = 0;
+            caps->SupportSmoothRotation = 1;
+            caps->SupportPerEngineTDR = 1;
             return STATUS_SUCCESS;
         }
         case DXGKQAITYPE_QUERYSEGMENT3:
@@ -2352,6 +2379,7 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
             desc->Flags.Aperture = 1;
             desc->Flags.CacheCoherent = 1;
             desc->Flags.CpuVisible = 0;
+            desc->Flags.LocalBudgetGroup = 1;
             desc->Flags.DirectFlip = 1;
             return STATUS_SUCCESS;
         }
@@ -2897,7 +2925,7 @@ static NTSTATUS APIENTRY SantoniBuildPagingBuffer(
                 upt->NumPageTableEntries > 0 && !upt->Flags.Use64KBPages) {
                 ULONGLONG vaBase = (ULONGLONG)upt->FirstPteVirtualAddress & ~((ULONGLONG)PAGE_SIZE - 1);
                 BOOLEAN repeat = upt->Flags.Repeat ? TRUE : FALSE;
-                BOOLEAN mayInsert = (upt->NumPageTableEntries <= 16);
+                BOOLEAN mayInsert = (upt->NumPageTableEntries <= 64);
                 UINT i;
                 for (i = 0; i < upt->NumPageTableEntries; i++) {
                     const DXGK_PTE *pte = &upt->pPageTableEntries[repeat ? 0 : i];
@@ -2923,6 +2951,7 @@ static NTSTATUS APIENTRY SantoniBuildPagingBuffer(
             if (SantoniVaShadowLookup(ctx, fenceVa, &phys)) {
                 volatile UINT64 *kva = SantoniMFenceGetKva(ctx, phys);
                 if (kva) {
+                    InterlockedIncrement(&ctx->DiagMfSigOk);
                     if (pArg->pDmaBufferPrivateData &&
                         pArg->DmaBufferPrivateDataSize >= sizeof(SANTONI_PAGING_PRIV)) {
                         SANTONI_PAGING_PRIV *priv = (SANTONI_PAGING_PRIV *)pArg->pDmaBufferPrivateData;
@@ -2939,7 +2968,11 @@ static NTSTATUS APIENTRY SantoniBuildPagingBuffer(
                         *kva = fenceVal;
                         KeMemoryBarrier();
                     }
+                } else {
+                    InterlockedIncrement(&ctx->DiagMfSigMiss);
                 }
+            } else {
+                InterlockedIncrement(&ctx->DiagMfSigMiss);
             }
             return STATUS_SUCCESS;
         }
@@ -4100,6 +4133,22 @@ static NTSTATUS APIENTRY SantoniEscape(_In_ CONST HANDLE hAdapter, _In_ CONST DX
                 SantoniDiagWriteDword(L"DiagUmdPresKind", ping->Param1);
                 break;
             }
+            case 8:
+                InterlockedExchange(&ctx->DiagUmdErrHr, (LONG)ping->Param2);
+                SantoniDiagWriteDword(L"DiagUmdErrHr", ping->Param2);
+                break;
+            case 9:
+                InterlockedExchange(&ctx->DiagUmdAllocHr, (LONG)ping->Param2);
+                SantoniDiagWriteDword(L"DiagUmdAllocHr", ping->Param2);
+                break;
+            case 10:
+                InterlockedExchange(&ctx->DiagUmdLockHr, (LONG)ping->Param2);
+                SantoniDiagWriteDword(L"DiagUmdLockHr", ping->Param2);
+                break;
+            case 11:
+                InterlockedExchange(&ctx->DiagUmdBgCaps, (LONG)ping->Param2);
+                SantoniDiagWriteDword(L"DiagUmdBgCaps", ping->Param2);
+                break;
             default:
                 break;
         }
@@ -4167,7 +4216,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     // Arm boot-safe strike counter (flushed immediately to eMMC via ZwFlushKey;
     // cleared to 0 ONLY after 30 REAL NON-BLACK frames blit to 0x90000000!)
     SantoniWriteBootStrikes(bootStrikes + 1UL);
-    SantoniDiagWriteDword(L"DiagVer", 0x00020008UL);
+    SantoniDiagWriteDword(L"DiagVer", 0x0002000AUL);
     SantoniDiagWriteDword(L"DiagStep", 0x0001UL);
     g_WddmMode = TRUE;
 

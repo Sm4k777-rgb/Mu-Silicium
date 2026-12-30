@@ -258,6 +258,26 @@ int main(void)
            (unsigned long)hr, (void *)devFuncs.pfnDraw, (void *)dxgiFuncs.pfnPresent);
     fflush(stdout);
 
+    if (SUCCEEDED(hr) && devFuncs.pfnCheckFormatSupport) {
+        static const struct { DXGI_FORMAT fmt; const char *name; } fmts[] = {
+            { DXGI_FORMAT_B8G8R8A8_UNORM,     "B8G8R8A8_UNORM" },
+            { DXGI_FORMAT_B8G8R8X8_UNORM,     "B8G8R8X8_UNORM" },
+            { DXGI_FORMAT_R8G8B8A8_UNORM,     "R8G8B8A8_UNORM" },
+            { DXGI_FORMAT_R16G16B16A16_FLOAT, "R16G16B16A16_FLOAT" },
+            { DXGI_FORMAT_R10G10B10A2_UNORM,  "R10G10B10A2_UNORM" },
+            { DXGI_FORMAT_A8_UNORM,           "A8_UNORM" },
+            { DXGI_FORMAT_D24_UNORM_S8_UINT,  "D24_UNORM_S8_UINT" },
+            { DXGI_FORMAT_R8_UNORM,           "R8_UNORM" },
+        };
+        printf("[6b] CheckFormatSupport on FD505:\n");
+        for (size_t i = 0; i < sizeof(fmts)/sizeof(fmts[0]); i++) {
+            UINT caps = 0;
+            devFuncs.pfnCheckFormatSupport(cd.hDrvDevice, fmts[i].fmt, &caps);
+            printf("     %-20s = 0x%08X\n", fmts[i].name, caps);
+        }
+        fflush(stdout);
+    }
+
     if (SUCCEEDED(hr) && devFuncs.pfnDestroyDevice) {
         printf("[7] Calling DestroyDevice...\n");
         fflush(stdout);
