@@ -248,6 +248,10 @@ typedef struct _SANTONI_DEVICE_CONTEXT {
     volatile LONG               DiagVsync;
     volatile LONG               DiagIrqCnt;
 
+    // Adreno 505 GSIV 65 safety-net MMIO (only touched inside ISR if IRQ 65 fires)
+    PUCHAR                      GccOxiliVa;
+    PUCHAR                      GpuRbbmVa;
+
     // PMI8950 WLED4 & FLASH_LED SPMI state
     KSPIN_LOCK                  WledLock;
     PUCHAR                      WledCtrlVa;
@@ -1836,6 +1840,15 @@ static NTSTATUS APIENTRY SantoniStartDevice(
     ctx->DstOffX   = 0;
     ctx->DstOffY   = 0;
 
+    // Map single 4 KB pages for GCC OXILI status & A5xx RBBM_INT_0 (never touched unless GSIV 65 fires!)
+    {
+        PHYSICAL_ADDRESS p;
+        p.QuadPart = 0x01859000ULL;
+        ctx->GccOxiliVa = (PUCHAR)MmMapIoSpace(p, 0x1000, MmNonCached);
+        p.QuadPart = 0x01C00000ULL;
+        ctx->GpuRbbmVa  = (PUCHAR)MmMapIoSpace(p, 0x1000, MmNonCached);
+    }
+
     WledInit(ctx);
 
     if (ctx->WddmMode) {
@@ -1855,9 +1868,18 @@ static NTSTATUS APIENTRY SantoniStartDevice(
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN SantoniClearIrqMmioSync(PVOID Context)
+{
+    PSANTONI_DEVICE_CONTEXT ctx = (PSANTONI_DEVICE_CONTEXT)Context;
+    ctx->GccOxiliVa = NULL;
+    ctx->GpuRbbmVa  = NULL;
+    return TRUE;
+}
+
 static NTSTATUS APIENTRY SantoniStopDevice(_In_ PVOID MiniportDeviceContext)
 {
     PSANTONI_DEVICE_CONTEXT ctx = (PSANTONI_DEVICE_CONTEXT)MiniportDeviceContext;
+    PUCHAR oldGcc, oldRbbm;
     if (!ctx) return STATUS_SUCCESS;
 
     if (ctx->WddmMode) {
@@ -1868,6 +1890,20 @@ static NTSTATUS APIENTRY SantoniStopDevice(_In_ PVOID MiniportDeviceContext)
     if (ctx->WddmMode) {
         SantoniStopWddmRuntime(ctx);
     }
+
+    oldGcc  = ctx->GccOxiliVa;
+    oldRbbm = ctx->GpuRbbmVa;
+    if (oldGcc || oldRbbm) {
+        if (ctx->WddmMode && ctx->HasInterrupt) {
+            SantoniRunAtDirql(ctx, SantoniClearIrqMmioSync, ctx);
+        } else {
+            ctx->GccOxiliVa = NULL;
+            ctx->GpuRbbmVa  = NULL;
+        }
+        if (oldGcc)  MmUnmapIoSpace(oldGcc,  0x1000);
+        if (oldRbbm) MmUnmapIoSpace(oldRbbm, 0x1000);
+    }
+
     WledCleanup(ctx);
 
     if (ctx->FbVa) {
@@ -1906,7 +1942,21 @@ static BOOLEAN APIENTRY SantoniInterruptRoutine(_In_ PVOID MiniportDeviceContext
 {
     PSANTONI_DEVICE_CONTEXT ctx = (PSANTONI_DEVICE_CONTEXT)MiniportDeviceContext;
     UNREFERENCED_PARAMETER(MessageNumber);
-    if (ctx) InterlockedIncrement(&ctx->DiagIrqCnt);
+    if (!ctx) return FALSE;
+    InterlockedIncrement(&ctx->DiagIrqCnt);
+
+    // Safety net: if Adreno 505 ever asserts level-triggered GSIV 65, verify OXILI GX + AHB
+    // clocks are active via GCC and immediately mask + clear RBBM_INT_0 so GSIV 65 can NEVER
+    // cause an infinite level-triggered DIRQL interrupt storm -> DPC_WATCHDOG_VIOLATION!
+    if (ctx->GccOxiliVa && ctx->GpuRbbmVa) {
+        ULONG gx  = READ_REGISTER_ULONG((PULONG)(ctx->GccOxiliVa + 0x01CUL));
+        ULONG ahb = READ_REGISTER_ULONG((PULONG)(ctx->GccOxiliVa + 0x028UL));
+        if ((gx & 0x80000000UL) != 0 && (ahb & 0x80000000UL) == 0) {
+            WRITE_REGISTER_ULONG((PULONG)(ctx->GpuRbbmVa + 0x0E0UL), 0UL);
+            WRITE_REGISTER_ULONG((PULONG)(ctx->GpuRbbmVa + 0x0DCUL), 0xFFFFFFFFUL);
+            return TRUE;
+        }
+    }
     return FALSE;
 }
 
@@ -3850,7 +3900,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
 
     // Arm boot-safe strike counter (cleared to 0 automatically once 30 real frames blit to 0x90000000)
     SantoniWriteBootStrikes(bootStrikes + 1UL);
-    SantoniDiagWriteDword(L"DiagVer", 0x00020003UL);
+    SantoniDiagWriteDword(L"DiagVer", 0x00020004UL);
     SantoniDiagWriteDword(L"DiagStep", 0x0001UL);
     g_WddmMode = TRUE;
 

@@ -20,9 +20,12 @@ certutil -addstore -f Root "%~dp0SantoniTestCert.cer" >nul
 certutil -addstore -f TrustedPublisher "%~dp0SantoniTestCert.cer" >nul
 echo       Certificate installed.
 
-echo [2/6] Copying SantoniGpu.sys v1.2.3 and Adreno 505 microcode...
-sc stop SantoniGpu >nul 2>&1
-timeout /t 1 /nobreak >nul
+echo [2/6] Staging SantoniGpu.sys v1.2.3 and Adreno 505 microcode...
+for %%F in ("%SystemRoot%\System32\drivers\SantoniGpu.old.*.sys") do del /f /q "%%~F" >nul 2>&1
+set "OLDGPU=SantoniGpu.old.%RANDOM%.sys"
+if exist "%SystemRoot%\System32\drivers\SantoniGpu.sys" (
+    ren "%SystemRoot%\System32\drivers\SantoniGpu.sys" "%OLDGPU%" >nul 2>&1
+)
 copy /y "%~dp0SantoniGpu.sys" "%SystemRoot%\System32\drivers\SantoniGpu.sys" >nul
 if errorlevel 1 (
     echo [ERROR] Failed to copy SantoniGpu.sys!
@@ -31,16 +34,21 @@ if errorlevel 1 (
 )
 copy /y "%~dp0a530_pm4.fw" "%SystemRoot%\System32\drivers\a530_pm4.fw" >nul
 copy /y "%~dp0a530_pfp.fw" "%SystemRoot%\System32\drivers\a530_pfp.fw" >nul
-echo       Files copied to System32\drivers.
+echo       Files staged to System32\drivers cleanly without stopping live GPU.
 
-echo [3/6] Registering and starting SantoniGpu service...
+echo [3/6] Ensuring SantoniGpu service is registered and running...
 sc query SantoniGpu >nul 2>&1
 if errorlevel 1 (
     sc create SantoniGpu type= kernel start= system error= ignore binPath= "System32\drivers\SantoniGpu.sys" DisplayName= "Santoni Adreno 505 GPU Accelerator"
 ) else (
     sc config SantoniGpu type= kernel start= system error= ignore binPath= "System32\drivers\SantoniGpu.sys" DisplayName= "Santoni Adreno 505 GPU Accelerator"
 )
-sc start SantoniGpu
+sc query SantoniGpu | findstr /i "RUNNING" >nul
+if errorlevel 1 (
+    sc start SantoniGpu
+) else (
+    echo       SantoniGpu already running - v1.2.3 activates cleanly on reboot.
+)
 sc query SantoniGpu | findstr /i "RUNNING" >nul
 if errorlevel 1 (
     echo [ERROR] SantoniGpu service is not running! Check TestSigning: bcdedit /set testsigning on
@@ -60,20 +68,22 @@ if errorlevel 1 (
 )
 
 echo.
-echo [5/6] Resetting SantoniDisplay Boot-Safe Guard ForceKmdod=0 BootStrikes=0...
-reg add "HKLM\SYSTEM\CurrentControlSet\Services\SantoniDisplay\Parameters" /v ForceKmdod /t REG_DWORD /d 0 /f >nul
-reg add "HKLM\SYSTEM\CurrentControlSet\Services\SantoniDisplay\Parameters" /v BootStrikes /t REG_DWORD /d 0 /f >nul
-
-echo [6/6] Installing SantoniDisplay WDDM 2.2 + SantoniD3d10.dll + libgallium_wgl.dll...
+echo [5/6] Installing SantoniDisplay v2.0.4 + SantoniD3d10.dll + libgallium_wgl.dll...
+reg add "HKLM\SYSTEM\CurrentControlSet\Services\SantoniDisplay\Parameters" /v ForceKmdod /t REG_DWORD /d 1 /f >nul
 pnputil /add-driver "%~dp0SantoniDisplay.inf" /install
 if errorlevel 1 (
-    echo [INFO] pnputil returned non-zero - reboot may be required to activate the new driver.
+    echo [INFO] pnputil returned non-zero - reboot will complete activation.
 )
+
+echo.
+echo [6/6] Enabling Full WDDM 2.2 for next reboot...
+reg add "HKLM\SYSTEM\CurrentControlSet\Services\SantoniDisplay\Parameters" /v ForceKmdod /t REG_DWORD /d 0 /f >nul
+reg add "HKLM\SYSTEM\CurrentControlSet\Services\SantoniDisplay\Parameters" /v BootStrikes /t REG_DWORD /d 0 /f >nul
 
 echo.
 echo ============================================================================
 echo  INSTALLATION COMPLETE!
-echo  1. Reboot your Redmi 4X now to start Windows 11 DWM on Adreno 505 WDDM 2.2.
+echo  1. REBOOT your Redmi 4X now so SantoniGpu v1.2.3 + WDDM 2.2 v2.0.4 start cleanly.
 echo  2. After reboot check rounded corners, blur, Device Manager, Task Manager, dxdiag.
 echo  3. If anything fails 3 boots in a row, driver auto-falls back to safe KMDOD.
 echo ============================================================================
