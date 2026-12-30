@@ -9,13 +9,13 @@ echo ===========================================================================
 echo.
 
 net session >nul 2>&1
-if %errorlevel% neq 0 (
+if errorlevel 1 (
     echo [ERROR] Please right-click and "Run as administrator"!
     pause
     exit /b 1
 )
 
-echo [1/6] Installing unified Santoni WoA Test Certificate (2020-2040)...
+echo [1/6] Installing unified Santoni WoA Test Certificate 2020-2040...
 certutil -addstore -f Root "%~dp0SantoniTestCert.cer" >nul
 certutil -addstore -f TrustedPublisher "%~dp0SantoniTestCert.cer" >nul
 echo       Certificate installed.
@@ -33,13 +33,17 @@ copy /y "%~dp0a530_pm4.fw" "%SystemRoot%\System32\drivers\a530_pm4.fw" >nul
 copy /y "%~dp0a530_pfp.fw" "%SystemRoot%\System32\drivers\a530_pfp.fw" >nul
 echo       Files copied to System32\drivers.
 
-echo [3/6] Registering SantoniGpu as system-start service (boot-safe ignore)...
-sc delete SantoniGpu >nul 2>&1
-timeout /t 1 /nobreak >nul
-sc create SantoniGpu type= kernel start= system error= ignore binPath= "System32\drivers\SantoniGpu.sys" DisplayName= "Santoni Adreno 505 GPU Accelerator" >nul
-sc start SantoniGpu
+echo [3/6] Registering and starting SantoniGpu service...
+sc query SantoniGpu >nul 2>&1
 if errorlevel 1 (
-    echo [ERROR] SantoniGpu service failed to start! Check TestSigning (bcdedit /set testsigning on).
+    sc create SantoniGpu type= kernel start= system error= ignore binPath= "System32\drivers\SantoniGpu.sys" DisplayName= "Santoni Adreno 505 GPU Accelerator"
+) else (
+    sc config SantoniGpu type= kernel start= system error= ignore binPath= "System32\drivers\SantoniGpu.sys" DisplayName= "Santoni Adreno 505 GPU Accelerator"
+)
+sc start SantoniGpu
+sc query SantoniGpu | findstr /i "RUNNING" >nul
+if errorlevel 1 (
+    echo [ERROR] SantoniGpu service is not running! Check TestSigning: bcdedit /set testsigning on
     pause
     exit /b 1
 )
@@ -56,25 +60,21 @@ if errorlevel 1 (
 )
 
 echo.
-echo [5/6] Resetting SantoniDisplay Boot-Safe Guard (ForceKmdod=0, BootStrikes=0)...
+echo [5/6] Resetting SantoniDisplay Boot-Safe Guard ForceKmdod=0 BootStrikes=0...
 reg add "HKLM\SYSTEM\CurrentControlSet\Services\SantoniDisplay\Parameters" /v ForceKmdod /t REG_DWORD /d 0 /f >nul
 reg add "HKLM\SYSTEM\CurrentControlSet\Services\SantoniDisplay\Parameters" /v BootStrikes /t REG_DWORD /d 0 /f >nul
 
 echo [6/6] Installing SantoniDisplay WDDM 2.2 + SantoniD3d10.dll + libgallium_wgl.dll...
 pnputil /add-driver "%~dp0SantoniDisplay.inf" /install
 if errorlevel 1 (
-    echo [WARNING] pnputil returned %errorlevel% (reboot may be required to activate).
+    echo [INFO] pnputil returned non-zero - reboot may be required to activate the new driver.
 )
 
 echo.
 echo ============================================================================
 echo  INSTALLATION COMPLETE!
 echo  1. Reboot your Redmi 4X now to start Windows 11 DWM on Adreno 505 WDDM 2.2.
-echo  2. After reboot check:
-echo     - Rounded window corners, Acrylic/Mica transparency, shadows, animations
-echo     - Device Manager ^> Display adapters: Qualcomm Adreno 505 GPU (Santoni WDDM 2.2)
-echo     - Task Manager ^> Performance ^> GPU, and dxdiag ^> Display
-echo  3. Boot-Safe Protection: if anything ever fails 3 boots in a row, the driver
-echo     automatically falls back to safe KMDOD. You can also run rollback_kmdod.bat.
+echo  2. After reboot check rounded corners, blur, Device Manager, Task Manager, dxdiag.
+echo  3. If anything fails 3 boots in a row, driver auto-falls back to safe KMDOD.
 echo ============================================================================
 pause

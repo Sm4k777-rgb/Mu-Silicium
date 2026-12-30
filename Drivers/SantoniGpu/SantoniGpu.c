@@ -15,7 +15,7 @@
 #include "SantoniGpu.h"
 
 #define SANTONI_GPU_TAG                 'uGpS'
-#define SANTONI_GPU_VERSION             0x00010200UL
+#define SANTONI_GPU_VERSION             0x00010201UL
 
 // Dynamic 4 KB SMMU IOVA window at L1[1] (0x40000000..0x7FFFFFFF = 1 GB = 262,144 pages)
 #define SANTONI_IOVA_WIN_BASE           0x40000000ULL
@@ -490,6 +490,22 @@ static BOOLEAN EnableCbcr(PUCHAR Gcc, ULONG Off)
     return FALSE;
 }
 
+static VOID DisableGdsc(PUCHAR Gcc, ULONG GdscrOff, ULONG ClampOff)
+{
+    if (ClampOff != 0) {
+        ULONG c = Rd32(Gcc, ClampOff);
+        Wr32(Gcc, ClampOff, c | 1UL);
+        KeStallExecutionProcessor(20);
+    }
+    ULONG v = Rd32(Gcc, GdscrOff);
+    Wr32(Gcc, GdscrOff, v | 1UL);
+    for (ULONG i = 0; i < 5000; i++) {
+        if ((Rd32(Gcc, GdscrOff) & 0x80000000UL) == 0) break;
+        KeStallExecutionProcessor(10);
+    }
+    KeStallExecutionProcessor(50);
+}
+
 static BOOLEAN EnableGdsc(PUCHAR Gcc, ULONG GdscrOff, ULONG ClampOff)
 {
     ULONG v = Rd32(Gcc, GdscrOff);
@@ -917,7 +933,7 @@ static BOOLEAN GpuProgramAndStartCp(PSANTONI_GPU_DEV G, BOOLEAN DoSwReset, BOOLE
     RbEmit(G, 0x00000000UL);
     RbFlush(G, TRUE);
 
-    return WaitGpuIdle(G, 300);
+    return WaitGpuIdle(G, DoSwReset ? 1000 : 400);
 }
 
 // ============================================================================
@@ -960,6 +976,11 @@ static VOID GpuBringUp(PSANTONI_GPU_DEV G)
     SetGfx3dRcg(G->GccBase, (1UL << 8) | 7UL);
 
     BOOLEAN CxOk = EnableGdsc(G->GccBase, GCC_OXILI_CX_GDSCR, 0);
+    // Warm-restart safety: if GX_GDSC is already powered on (e.g. sc stop + sc start),
+    // cleanly power-cycle GX_GDSC so CP PFP/ME/RB start from an exact cold-boot state!
+    if ((Rd32(G->GccBase, GCC_OXILI_GX_GDSCR) & 0x80000000UL) != 0) {
+        DisableGdsc(G->GccBase, GCC_OXILI_GX_GDSCR, GCC_OXILI_CLAMP_IO_CTRL);
+    }
     BOOLEAN GxOk = EnableGdsc(G->GccBase, GCC_OXILI_GX_GDSCR, GCC_OXILI_CLAMP_IO_CTRL);
     G->Info.GccCxGdsc = Rd32(G->GccBase, GCC_OXILI_CX_GDSCR);
     G->Info.GccGxGdsc = Rd32(G->GccBase, GCC_OXILI_GX_GDSCR);

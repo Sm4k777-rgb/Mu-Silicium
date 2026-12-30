@@ -173,6 +173,7 @@ typedef struct _SANTONI_ALLOCATION {
     PFN_NUMBER                      *PfnArray;
     ULONG                            PageCount;
     ULONG                            FilledPages;
+    BOOLEAN                          HasAperturePages;
     BOOLEAN                          PagesDirty;
     PMDL                             Mdl;
     PUCHAR                           KernelVa;
@@ -236,6 +237,15 @@ typedef struct _SANTONI_DEVICE_CONTEXT {
     BOOLEAN                     HasInterrupt;
     ULONG                       DiagStep;
     LONG                        DiagSyncSt;
+    volatile LONG               DiagAptMap;
+    volatile LONG               DiagPteSeg0;
+    volatile LONG               DiagPteSeg1;
+    volatile LONG               DiagFlip;
+    volatile LONG               DiagBlitOk;
+    volatile LONG               DiagBlitNull;
+    volatile LONG               DiagCreateDev;
+    volatile LONG               DiagPresent;
+    volatile LONG               DiagVsync;
 
     // PMI8950 WLED4 & FLASH_LED SPMI state
     KSPIN_LOCK                  WledLock;
@@ -1064,6 +1074,10 @@ static PUCHAR SantoniAllocMapKernelVa(PSANTONI_ALLOCATION Alloc)
         __try {
             va = (PUCHAR)MmMapLockedPagesSpecifyCache(
                 mdl, KernelMode, MmWriteCombined, NULL, FALSE, NormalPagePriority);
+            if (!va) {
+                va = (PUCHAR)MmMapLockedPagesSpecifyCache(
+                    mdl, KernelMode, MmCached, NULL, FALSE, NormalPagePriority);
+            }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             va = NULL;
         }
@@ -1101,6 +1115,7 @@ static VOID SantoniAllocRecordMdlPages(PSANTONI_ALLOCATION Alloc, PMDL SrcMdl, S
             Alloc->PfnArray[i] = srcPfns[MdlOffset + i];
             Alloc->FilledPages++;
         }
+        Alloc->HasAperturePages = (Alloc->FilledPages > 0);
         Alloc->PagesDirty = TRUE;
     }
     KeReleaseSpinLock(&Alloc->PageLock, irql);
@@ -1119,6 +1134,7 @@ static VOID SantoniAllocClearPages(PSANTONI_ALLOCATION Alloc)
         for (i = 0; i < Alloc->PageCount; i++) Alloc->PfnArray[i] = (PFN_NUMBER)-1;
     }
     Alloc->FilledPages = 0;
+    Alloc->HasAperturePages = FALSE;
     Alloc->PagesDirty = TRUE;
     KeReleaseSpinLock(&Alloc->PageLock, irql);
     ExReleaseFastMutex(&Alloc->MapMutex);
@@ -1154,7 +1170,12 @@ static VOID SantoniAllocHandlePteUpdate(PSANTONI_ALLOCATION Alloc, const DXGK_BU
                     changed = TRUE;
                 }
                 Alloc->PfnArray[page] = pfn;
-            } else {
+                if (Alloc->Adapter) InterlockedIncrement(&Alloc->Adapter->DiagPteSeg0);
+            } else if (pte->Valid && !pte->Zero && pte->Segment != 0) {
+                // CRITICAL: Allocation lives in Aperture Segment 1 — its real PFNs were
+                // captured by DXGK_OPERATION_MAP_APERTURE_SEGMENT; NEVER wipe them here!
+                if (Alloc->Adapter) InterlockedIncrement(&Alloc->Adapter->DiagPteSeg1);
+            } else if (!Alloc->HasAperturePages) {
                 if (Alloc->PfnArray[page] != (PFN_NUMBER)-1) {
                     Alloc->PfnArray[page] = (PFN_NUMBER)-1;
                     if (Alloc->FilledPages > 0) Alloc->FilledPages--;
@@ -1388,20 +1409,43 @@ static VOID SantoniVsyncTimerCb(PEX_TIMER Timer, PVOID Context)
     if (ctx) KeSetEvent(&ctx->VsyncEvent, IO_NO_INCREMENT, FALSE);
 }
 
+static __forceinline KIRQL SantoniAcquireFlipLock(PSANTONI_DEVICE_CONTEXT Ctx)
+{
+    KIRQL irql = KeGetCurrentIrql();
+    if (irql >= DISPATCH_LEVEL) {
+        KeAcquireSpinLockAtDpcLevel(&Ctx->FlipLock);
+        return irql;
+    }
+    KeAcquireSpinLock(&Ctx->FlipLock, &irql);
+    return irql;
+}
+
+static __forceinline VOID SantoniReleaseFlipLock(PSANTONI_DEVICE_CONTEXT Ctx, KIRQL Irql)
+{
+    if (Irql >= DISPATCH_LEVEL) {
+        KeReleaseSpinLockFromDpcLevel(&Ctx->FlipLock);
+    } else {
+        KeReleaseSpinLock(&Ctx->FlipLock, Irql);
+    }
+}
+
 static VOID SantoniScanoutPrimary(PSANTONI_DEVICE_CONTEXT Ctx)
 {
     KIRQL irql;
     PSANTONI_ALLOCATION alloc = NULL;
     PHYSICAL_ADDRESS latchedAddr;
     PUCHAR srcVa;
+    BOOLEAN blitted = FALSE;
 
-    if (!InterlockedExchange(&Ctx->FlipNeeded, 0)) return;
+    if (!InterlockedExchange(&Ctx->FlipNeeded, 0)) {
+        if (InterlockedOr(&Ctx->DiagBlitOk, 0) > 0 || Ctx->ActivePrimary == NULL) return;
+    }
 
-    KeAcquireSpinLock(&Ctx->FlipLock, &irql);
+    irql = SantoniAcquireFlipLock(Ctx);
     alloc = Ctx->ActivePrimary;
     latchedAddr = Ctx->ActivePrimaryAddr;
     if (alloc) SantoniAllocAddRef(alloc);
-    KeReleaseSpinLock(&Ctx->FlipLock, irql);
+    SantoniReleaseFlipLock(Ctx, irql);
 
     if (alloc && Ctx->FbVa && Ctx->SourceVisible) {
         srcVa = SantoniAllocMapKernelVa(alloc);
@@ -1438,19 +1482,28 @@ static VOID SantoniScanoutPrimary(PSANTONI_DEVICE_CONTEXT Ctx)
                 } else {
                     BltRectRotated(Ctx, srcVa, (INT)alloc->Pitch, &fullRect, rot, useNeon);
                 }
+                blitted = TRUE;
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 // Ignore transient mapping faults during mode switch
             }
+        } else {
+            InterlockedIncrement(&Ctx->DiagBlitNull);
+            // Retry on next VSync once MAP_APERTURE_SEGMENT / UPDATE_PAGE_TABLE finishes!
+            InterlockedExchange(&Ctx->FlipNeeded, 1);
         }
+    }
+
+    if (blitted) {
+        InterlockedIncrement(&Ctx->DiagBlitOk);
     }
 
     if (alloc) SantoniAllocReleasePassive(alloc);
 
-    KeAcquireSpinLock(&Ctx->FlipLock, &irql);
+    irql = SantoniAcquireFlipLock(Ctx);
     if (latchedAddr.QuadPart != 0) {
         Ctx->DisplayedAddr = latchedAddr;
     }
-    KeReleaseSpinLock(&Ctx->FlipLock, irql);
+    SantoniReleaseFlipLock(Ctx, irql);
 }
 
 static VOID SantoniFlipThreadProc(PVOID Context)
@@ -1458,6 +1511,7 @@ static VOID SantoniFlipThreadProc(PVOID Context)
     PSANTONI_DEVICE_CONTEXT ctx = (PSANTONI_DEVICE_CONTEXT)Context;
     PVOID waitObjs[2] = { &ctx->VsyncEvent, &ctx->FlipReadyEvent };
     ULONGLONG nextDue;
+    ULONG diagFlushDiv = 0;
 
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
     nextDue = KeQueryInterruptTime() + (ULONGLONG)SANTONI_VSYNC_PERIOD_100NS;
@@ -1480,15 +1534,15 @@ static VOID SantoniFlipThreadProc(PVOID Context)
             // Scan out any pending flip BEFORE reporting CRTC_VSYNC!
             SantoniScanoutPrimary(ctx);
 
-            // Report CRTC_VSYNC ONLY once StartDevice finished and VSync is enabled!
-            if (ctx->Started && InterlockedOr(&ctx->VSyncEnabled, 0) != 0) {
+            // Report CRTC_VSYNC once StartDevice finished and VSync is enabled (or a primary is latched)
+            if (ctx->Started && (InterlockedOr(&ctx->VSyncEnabled, 0) != 0 || ctx->ActivePrimaryAddr.QuadPart != 0)) {
                 KIRQL irql;
                 PHYSICAL_ADDRESS dispAddr;
                 SANTONI_SYNC_NOTIFY n;
 
-                KeAcquireSpinLock(&ctx->FlipLock, &irql);
+                irql = SantoniAcquireFlipLock(ctx);
                 dispAddr = (ctx->DisplayedAddr.QuadPart != 0) ? ctx->DisplayedAddr : ctx->ActivePrimaryAddr;
-                KeReleaseSpinLock(&ctx->FlipLock, irql);
+                SantoniReleaseFlipLock(ctx, irql);
 
                 RtlZeroMemory(&n, sizeof(n));
                 n.Ctx = ctx;
@@ -1497,15 +1551,26 @@ static VOID SantoniFlipThreadProc(PVOID Context)
                 n.Interrupt.CrtcVsync.PhysicalAddress = dispAddr;
 
                 SantoniDispatchNotify(ctx, &n);
+                InterlockedIncrement(&ctx->DiagVsync);
 
-                // Boot-Safe Guard: once WDDM 2.2 desktop has run cleanly for 15 seconds, clear BootStrikes!
-                if (!ctx->BootStrikesCleared) {
-                    LONG ticks = InterlockedIncrement(&ctx->VSyncTickCount);
-                    if (ticks >= SANTONI_HEALTHY_VSYNC_TICKS) {
-                        ctx->BootStrikesCleared = TRUE;
-                        SantoniWriteBootStrikes(0);
-                    }
+                // Boot-Safe Guard: ONLY clear BootStrikes once REAL frames have blitted to 0x90000000!
+                if (!ctx->BootStrikesCleared && InterlockedOr(&ctx->DiagBlitOk, 0) >= 30) {
+                    ctx->BootStrikesCleared = TRUE;
+                    SantoniWriteBootStrikes(0);
                 }
+            }
+
+            // Periodically flush live diagnostic counters (every ~1 sec)
+            if ((++diagFlushDiv % 60UL) == 0 && ctx->Started) {
+                SantoniDiagWriteDword(L"DiagAptMap",    (ULONG)ctx->DiagAptMap);
+                SantoniDiagWriteDword(L"DiagPteSeg0",   (ULONG)ctx->DiagPteSeg0);
+                SantoniDiagWriteDword(L"DiagPteSeg1",   (ULONG)ctx->DiagPteSeg1);
+                SantoniDiagWriteDword(L"DiagFlip",      (ULONG)ctx->DiagFlip);
+                SantoniDiagWriteDword(L"DiagBlitOk",    (ULONG)ctx->DiagBlitOk);
+                SantoniDiagWriteDword(L"DiagBlitNull",  (ULONG)ctx->DiagBlitNull);
+                SantoniDiagWriteDword(L"DiagCreateDev", (ULONG)ctx->DiagCreateDev);
+                SantoniDiagWriteDword(L"DiagPresent",   (ULONG)ctx->DiagPresent);
+                SantoniDiagWriteDword(L"DiagVsync",     (ULONG)ctx->DiagVsync);
             }
         } else {
             SantoniScanoutPrimary(ctx);
@@ -1574,12 +1639,12 @@ static VOID SantoniStopWddmRuntime(PSANTONI_DEVICE_CONTEXT Ctx)
     }
     KeFlushQueuedDpcs();
 
-    KeAcquireSpinLock(&Ctx->FlipLock, &irql);
+    irql = SantoniAcquireFlipLock(Ctx);
     oldPrimary = Ctx->ActivePrimary;
     Ctx->ActivePrimary = NULL;
     Ctx->ActivePrimaryAddr.QuadPart = 0;
     Ctx->DisplayedAddr.QuadPart = 0;
-    KeReleaseSpinLock(&Ctx->FlipLock, irql);
+    SantoniReleaseFlipLock(Ctx, irql);
 
     if (oldPrimary) SantoniAllocReleasePassive(oldPrimary);
     SantoniMFenceReleaseAll(Ctx);
@@ -2400,6 +2465,7 @@ static NTSTATUS APIENTRY SantoniOpenAllocation(
 
     if (!dev || dev->Magic != SANTONI_DEV_MAGIC || !pArg) return STATUS_INVALID_PARAMETER;
     ctx = dev->Adapter;
+    InterlockedIncrement(&ctx->DiagPresent);
     SantoniDiagMark(ctx, 0x1000UL);
 
     for (i = 0; i < pArg->NumAllocations; i++) {
@@ -2531,6 +2597,7 @@ static NTSTATUS APIENTRY SantoniBuildPagingBuffer(
                     pArg->MapApertureSegment.pMdl,
                     pArg->MapApertureSegment.MdlOffset,
                     pArg->MapApertureSegment.NumberOfPages);
+                InterlockedIncrement(&ctx->DiagAptMap);
             }
             return STATUS_SUCCESS;
         }
@@ -2626,6 +2693,7 @@ static NTSTATUS APIENTRY SantoniCreateDevice(_In_ CONST HANDLE hAdapter, _Inout_
     if (!dev) return STATUS_NO_MEMORY;
     dev->Magic   = SANTONI_DEV_MAGIC;
     dev->Adapter = ctx;
+    InterlockedIncrement(&ctx->DiagCreateDev);
     SantoniDiagMark(ctx, 0x0800UL);
     pArg->hDevice = dev;
     return STATUS_SUCCESS;
@@ -2718,6 +2786,7 @@ static NTSTATUS APIENTRY SantoniPresent(_In_ CONST HANDLE hContext, _Inout_ DXGK
 
     if (!dev || dev->Magic != SANTONI_DEV_MAGIC || !pArg) return STATUS_INVALID_PARAMETER;
     ctx = dev->Adapter;
+    InterlockedIncrement(&ctx->DiagPresent);
     SantoniDiagMark(ctx, 0x1000UL);
 
     if (pArg->pDmaBufferPrivateData && pArg->DmaBufferPrivateDataSize >= sizeof(SANTONI_PAGING_PRIV)) {
@@ -2736,11 +2805,12 @@ static NTSTATUS APIENTRY SantoniPresent(_In_ CONST HANDLE hContext, _Inout_ DXGK
                 KIRQL irql;
                 PSANTONI_ALLOCATION oldAlloc;
                 SantoniAllocAddRef(srcAlloc);
-                KeAcquireSpinLock(&ctx->FlipLock, &irql);
+                irql = SantoniAcquireFlipLock(ctx);
                 oldAlloc = ctx->ActivePrimary;
                 ctx->ActivePrimary = srcAlloc;
-                KeReleaseSpinLock(&ctx->FlipLock, irql);
+                SantoniReleaseFlipLock(ctx, irql);
                 if (oldAlloc) SantoniAllocReleasePassive(oldAlloc);
+                InterlockedIncrement(&ctx->DiagFlip);
                 InterlockedExchange(&ctx->FlipNeeded, 1);
                 KeSetEvent(&ctx->FlipReadyEvent, IO_NO_INCREMENT, FALSE);
             }
@@ -2784,9 +2854,9 @@ static NTSTATUS APIENTRY SantoniPresent(_In_ CONST HANDLE hContext, _Inout_ DXGK
             {
                 KIRQL irql;
                 BOOLEAN isScanout;
-                KeAcquireSpinLock(&ctx->FlipLock, &irql);
+                irql = SantoniAcquireFlipLock(ctx);
                 isScanout = (ctx->ActivePrimary == dstAlloc);
-                KeReleaseSpinLock(&ctx->FlipLock, irql);
+                SantoniReleaseFlipLock(ctx, irql);
                 if (isScanout) {
                     InterlockedExchange(&ctx->FlipNeeded, 1);
                     KeSetEvent(&ctx->FlipReadyEvent, IO_NO_INCREMENT, FALSE);
@@ -2871,14 +2941,15 @@ static NTSTATUS APIENTRY SantoniSetVidPnSourceAddress(
     if (newAlloc && newAlloc->Magic != SANTONI_ALLOC_MAGIC) newAlloc = NULL;
     if (newAlloc) SantoniAllocAddRef(newAlloc);
 
-    KeAcquireSpinLock(&ctx->FlipLock, &irql);
+    irql = SantoniAcquireFlipLock(ctx);
     oldAlloc = ctx->ActivePrimary;
     ctx->ActivePrimary     = newAlloc;
     ctx->ActivePrimaryAddr = pArg->PrimaryAddress;
-    KeReleaseSpinLock(&ctx->FlipLock, irql);
+    SantoniReleaseFlipLock(ctx, irql);
 
     if (oldAlloc) SantoniAllocReleaseDeferred(oldAlloc);
 
+    InterlockedIncrement(&ctx->DiagFlip);
     InterlockedExchange(&ctx->FlipNeeded, 1);
     if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
         KeSetEvent(&ctx->FlipReadyEvent, IO_NO_INCREMENT, FALSE);
@@ -2907,7 +2978,8 @@ static NTSTATUS APIENTRY SantoniControlInterrupt(
     _In_ CONST HANDLE hAdapter, _In_ CONST DXGK_INTERRUPT_TYPE InterruptType, _In_ BOOLEAN EnableInterrupt)
 {
     PSANTONI_DEVICE_CONTEXT ctx = (PSANTONI_DEVICE_CONTEXT)hAdapter;
-    if (ctx && InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
+    if (ctx && (InterruptType == DXGK_INTERRUPT_CRTC_VSYNC ||
+                InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY)) {
         InterlockedExchange(&ctx->VSyncEnabled, EnableInterrupt ? 1L : 0L);
         if (EnableInterrupt) SantoniDiagMark(ctx, 0x0400UL);
     }
@@ -2918,7 +2990,8 @@ static NTSTATUS APIENTRY SantoniControlInterrupt2(
     _In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_CONTROLINTERRUPT2 InterruptControl)
 {
     PSANTONI_DEVICE_CONTEXT ctx = (PSANTONI_DEVICE_CONTEXT)hAdapter;
-    if (ctx && InterruptControl.InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
+    if (ctx && (InterruptControl.InterruptType == DXGK_INTERRUPT_CRTC_VSYNC ||
+                InterruptControl.InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY)) {
         BOOLEAN en = (InterruptControl.CrtcVsyncState == DXGK_VSYNC_ENABLE);
         InterlockedExchange(&ctx->VSyncEnabled, en ? 1L : 0L);
         if (en) SantoniDiagMark(ctx, 0x0400UL);
@@ -3687,9 +3760,9 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         return DxgkInitializeDisplayOnlyDriver(DriverObject, RegistryPath, &dodInit);
     }
 
-    // Arm boot-safe strike counter (cleared to 0 automatically after 15s of healthy VSyncs)
+    // Arm boot-safe strike counter (cleared to 0 automatically once 30 real frames blit to 0x90000000)
     SantoniWriteBootStrikes(bootStrikes + 1UL);
-    SantoniDiagWriteDword(L"DiagVer", 0x00020001UL);
+    SantoniDiagWriteDword(L"DiagVer", 0x00020002UL);
     SantoniDiagWriteDword(L"DiagStep", 0x0001UL);
     g_WddmMode = TRUE;
 
