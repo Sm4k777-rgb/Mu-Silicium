@@ -272,6 +272,9 @@ typedef struct _SANTONI_DEVICE_CONTEXT {
     volatile LONG               DiagBltDstRc;
     volatile LONG               DiagSrcDim;
     volatile LONG               DiagDstDim;
+    volatile LONG               DiagRawPte;
+    volatile LONG               DiagFirstPfn;
+    volatile LONG               DiagUmdStage;
     volatile LONG               DiagUmdOpen;
     volatile LONG               DiagUmdCaps;
     volatile LONG               DiagUmdDev;
@@ -1134,14 +1137,19 @@ static PUCHAR SantoniAllocMapKernelVa(PSANTONI_ALLOCATION Alloc)
         RtlCopyMemory(dstPfns, pfnSnap, (SIZE_T)count * sizeof(PFN_NUMBER));
         mdl->MdlFlags |= MDL_PAGES_LOCKED;
         __try {
+            // CRITICAL ON ARM64 (Cortex-A53): dxgmms2 maps Segment 0 system memory (CDD SHADOWSURFACE,
+            // SHAREDPRIMARYSURFACE) as MmCached (Normal-WB). Mapping the same PFNs as MmWriteCombined
+            // (Normal-NC) causes ARM64 mismatched-attribute cache bypass -> reads all-zero DRAM!
+            // Always map MmCached first so CPU-written pixels in L1/L2 cache are immediately visible;
+            // SantoniScanoutPrimary calls KeFlushIoBuffers (DC CIVAC) for Adreno 505 GPU coherency.
             va = (PUCHAR)MmMapLockedPagesSpecifyCache(
-                mdl, KernelMode, MmWriteCombined, NULL, FALSE, NormalPagePriority);
+                mdl, KernelMode, MmCached, NULL, FALSE, NormalPagePriority);
             if (va) {
-                if (Alloc->Adapter) InterlockedOr(&Alloc->Adapter->DiagMapCache, 1L);
+                if (Alloc->Adapter) InterlockedOr(&Alloc->Adapter->DiagMapCache, 2L);
             } else {
                 va = (PUCHAR)MmMapLockedPagesSpecifyCache(
-                    mdl, KernelMode, MmCached, NULL, FALSE, NormalPagePriority);
-                if (Alloc->Adapter) InterlockedOr(&Alloc->Adapter->DiagMapCache, va ? 2L : 4L);
+                    mdl, KernelMode, MmWriteCombined, NULL, FALSE, NormalPagePriority);
+                if (Alloc->Adapter) InterlockedOr(&Alloc->Adapter->DiagMapCache, va ? 1L : 4L);
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             if (Alloc->Adapter) InterlockedOr(&Alloc->Adapter->DiagMapCache, 8L);
@@ -1228,7 +1236,14 @@ static VOID SantoniAllocHandlePteUpdate(PSANTONI_ALLOCATION Alloc, const DXGK_BU
             ULONG page = firstPage + i;
             if (page >= Alloc->PageCount) break;
             if (pte->Valid && !pte->Zero && !pte->LargePage && pte->Segment == 0) {
-                PFN_NUMBER pfn = (PFN_NUMBER)pte->PageAddress;
+                ULONGLONG rawAddr = (ULONGLONG)pte->PageAddress;
+                PFN_NUMBER pfn = (rawAddr >= 0x40000000ULL && (rawAddr & 0xFFFULL) == 0)
+                    ? (PFN_NUMBER)(rawAddr >> PAGE_SHIFT)
+                    : (PFN_NUMBER)rawAddr;
+                if (Alloc->Adapter && InterlockedOr(&Alloc->Adapter->DiagFirstPfn, 0) == 0) {
+                    InterlockedExchange(&Alloc->Adapter->DiagRawPte, (LONG)(rawAddr & 0xFFFFFFFFULL));
+                    InterlockedExchange(&Alloc->Adapter->DiagFirstPfn, (LONG)(pfn & 0xFFFFFFFFULL));
+                }
                 if (Alloc->PfnArray[page] == (PFN_NUMBER)-1) {
                     Alloc->FilledPages++;
                     changed = TRUE;
@@ -1620,6 +1635,12 @@ static VOID SantoniScanoutPrimary(PSANTONI_DEVICE_CONTEXT Ctx)
             if (rot != D3DKMDT_VPPR_IDENTITY) useNeon = TRUE;
 #endif
             __try {
+                // Clean+invalidate CPU cache lines for this MDL (DC CIVAC on ARM64) so both
+                // CPU-written (CDD MmCached) and GPU-written (Adreno 505 SMMU Normal-NC) pixels
+                // are 100% coherent before blitting to 0x90000000!
+                if (alloc->Mdl) {
+                    KeFlushIoBuffers(alloc->Mdl, TRUE, TRUE);
+                }
                 // Sample a 4x4 grid inside the primary surface to verify real non-black pixels!
                 ULONG samplePx = 0;
                 LONG gx, gy;
@@ -1760,6 +1781,9 @@ static VOID SantoniFlipThreadProc(PVOID Context)
                 SantoniDiagWriteDword(L"DiagRot",        (ULONG)ctx->CurrentRotation);
                 SantoniDiagWriteDword(L"DiagSrcDim",     (ULONG)ctx->DiagSrcDim);
                 SantoniDiagWriteDword(L"DiagDstDim",     (ULONG)ctx->DiagDstDim);
+                SantoniDiagWriteDword(L"DiagRawPte",     (ULONG)ctx->DiagRawPte);
+                SantoniDiagWriteDword(L"DiagFirstPfn",   (ULONG)ctx->DiagFirstPfn);
+                SantoniDiagWriteDword(L"DiagUmdStage",   (ULONG)ctx->DiagUmdStage);
                 SantoniDiagWriteDword(L"DiagFbPhys",     (ULONG)ctx->FbPhys.QuadPart);
                 SantoniDiagWriteDword(L"DiagCreateDev",  (ULONG)ctx->DiagCreateDev);
                 SantoniDiagWriteDword(L"DiagPresent",    (ULONG)ctx->DiagPresent);
@@ -2231,53 +2255,13 @@ static NTSTATUS APIENTRY SantoniQueryAdapterInfo(
     switch (pArg->Type) {
         case DXGKQAITYPE_UMDRIVERPRIVATE:
         {
-            SANTONI_UMD_DIAG_PING ping;
-            BOOLEAN isDiagPing = FALSE;
-            if (pArg->pInputData && pArg->InputDataSize >= sizeof(SANTONI_UMD_DIAG_PING)) {
-                RtlCopyMemory(&ping, pArg->pInputData, sizeof(ping));
-                if (ping.Magic == SANTONI_UMD_DIAG_MAGIC) isDiagPing = TRUE;
-            } else if (pArg->pOutputData && pArg->OutputDataSize >= sizeof(SANTONI_UMD_DIAG_PING)) {
-                RtlCopyMemory(&ping, pArg->pOutputData, sizeof(ping));
-                if (ping.Magic == SANTONI_UMD_DIAG_MAGIC) isDiagPing = TRUE;
-            }
-            if (isDiagPing) {
-                switch (ping.Event) {
-                    case 1: {
-                        LONG c = InterlockedIncrement(&ctx->DiagUmdOpen);
-                        SantoniDiagWriteDword(L"DiagUmdOpen", (ULONG)c);
-                        SantoniDiagWriteDword(L"DiagUmdOpenIf", ping.Param2);
-                        break;
-                    }
-                    case 2:
-                        SantoniDiagWriteDword(L"DiagUmdLoadErr", ping.Param2);
-                        break;
-                    case 3:
-                        SantoniDiagWriteDword(L"DiagUmdOpenHr", ping.Param2);
-                        break;
-                    case 4:
-                        SantoniDiagWriteDword(L"DiagUmdVers", (ping.Param1 << 16) | (ping.Param2 & 0xFFFFUL));
-                        break;
-                    case 5: {
-                        LONG c = InterlockedIncrement(&ctx->DiagUmdCaps);
-                        SantoniDiagWriteDword(L"DiagUmdCaps", (ULONG)c);
-                        break;
-                    }
-                    case 6: {
-                        LONG c = InterlockedIncrement(&ctx->DiagUmdDev);
-                        SantoniDiagWriteDword(L"DiagUmdDev", (ULONG)c);
-                        SantoniDiagWriteDword(L"DiagUmdDevIf", ping.Param1);
-                        SantoniDiagWriteDword(L"DiagUmdDevHr", ping.Param2);
-                        break;
-                    }
-                    case 7: {
-                        LONG c = InterlockedIncrement(&ctx->DiagUmdPresent);
-                        SantoniDiagWriteDword(L"DiagUmdPresent", (ULONG)c);
-                        SantoniDiagWriteDword(L"DiagUmdPresKind", ping.Param1);
-                        break;
-                    }
-                    default:
-                        break;
-                }
+            // Size-encoded UMD diagnostic stage bit (0x1000..0x101F): works even though dxgkrnl
+            // zeroes pOutputData on D3DDDICB_QUERYADAPTERINFO!
+            if (pArg->OutputDataSize >= 0x1000UL && pArg->OutputDataSize < 0x1020UL) {
+                ULONG bit = pArg->OutputDataSize - 0x1000UL;
+                LONG mask = InterlockedOr(&ctx->DiagUmdStage, (LONG)(1UL << bit));
+                SantoniDiagWriteDword(L"DiagUmdStage", (ULONG)(mask | (1UL << bit)));
+                RtlZeroMemory(pArg->pOutputData, pArg->OutputDataSize);
                 return STATUS_SUCCESS;
             }
             RtlZeroMemory(pArg->pOutputData, pArg->OutputDataSize);
@@ -2919,7 +2903,11 @@ static NTSTATUS APIENTRY SantoniBuildPagingBuffer(
                     const DXGK_PTE *pte = &upt->pPageTableEntries[repeat ? 0 : i];
                     ULONGLONG va = vaBase + ((ULONGLONG)i << PAGE_SHIFT);
                     if (mayInsert && pte->Valid && !pte->Zero && !pte->LargePage && pte->Segment == 0) {
-                        SantoniVaShadowInsert(ctx, upt->hProcess, va, ((ULONGLONG)pte->PageAddress) << PAGE_SHIFT);
+                        ULONGLONG rawAddr = (ULONGLONG)pte->PageAddress;
+                        ULONGLONG physPa = (rawAddr >= 0x40000000ULL && (rawAddr & 0xFFFULL) == 0)
+                            ? (rawAddr & ~0xFFFULL)
+                            : (rawAddr << PAGE_SHIFT);
+                        SantoniVaShadowInsert(ctx, upt->hProcess, va, physPa);
                     } else {
                         SantoniVaShadowRemove(ctx, upt->hProcess, va);
                     }
@@ -4096,6 +4084,27 @@ static NTSTATUS APIENTRY SantoniEscape(_In_ CONST HANDLE hAdapter, _In_ CONST DX
     }
 
     PSANTONI_FLASH_ESCAPE esc = (PSANTONI_FLASH_ESCAPE)pEscape->pPrivateDriverData;
+    if (esc->Magic == SANTONI_UMD_DIAG_MAGIC) {
+        const SANTONI_UMD_DIAG_PING *ping = (const SANTONI_UMD_DIAG_PING *)pEscape->pPrivateDriverData;
+        switch (ping->Event) {
+            case 6: {
+                LONG c = InterlockedIncrement(&ctx->DiagUmdDev);
+                SantoniDiagWriteDword(L"DiagUmdDev", (ULONG)c);
+                SantoniDiagWriteDword(L"DiagUmdDevIf", ping->Param1);
+                SantoniDiagWriteDword(L"DiagUmdDevHr", ping->Param2);
+                break;
+            }
+            case 7: {
+                LONG c = InterlockedIncrement(&ctx->DiagUmdPresent);
+                SantoniDiagWriteDword(L"DiagUmdPresent", (ULONG)c);
+                SantoniDiagWriteDword(L"DiagUmdPresKind", ping->Param1);
+                break;
+            }
+            default:
+                break;
+        }
+        return STATUS_SUCCESS;
+    }
     if (esc->Magic != SANTONI_ESCAPE_MAGIC) return STATUS_NOT_SUPPORTED;
 
     if (esc->Command == SANTONI_ESCAPE_FLASH_SET) {
@@ -4158,7 +4167,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     // Arm boot-safe strike counter (flushed immediately to eMMC via ZwFlushKey;
     // cleared to 0 ONLY after 30 REAL NON-BLACK frames blit to 0x90000000!)
     SantoniWriteBootStrikes(bootStrikes + 1UL);
-    SantoniDiagWriteDword(L"DiagVer", 0x00020007UL);
+    SantoniDiagWriteDword(L"DiagVer", 0x00020008UL);
     SantoniDiagWriteDword(L"DiagStep", 0x0001UL);
     g_WddmMode = TRUE;
 

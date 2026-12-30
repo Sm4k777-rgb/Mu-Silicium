@@ -25,20 +25,25 @@
 namespace santonid3d11 {
 
 // ============================================================================
-// Kernel-Mode UMD Diagnostic Ping (via pfnQueryAdapterInfoCb -> UMDRIVERPRIVATE)
+// Kernel-Mode UMD Diagnostic Telemetry:
+//   - Size-encoded stage bits (0x1000 + bit) via pfnQueryAdapterInfoCb (immune to dxgkrnl zeroing)
+//   - Bidirectional 16-byte "PMDU" escape via pfnEscapeCb inside CreateDevice / Present
 // ============================================================================
 
 static const UINT32 kUmdDiagMagic = 0x554D4450u; // "PMDU"
 
-enum UmdDiagEvent : UINT32 {
-    kDiagOpenEnter    = 1,
-    kDiagLoadFail     = 2,
-    kDiagOpenDone     = 3,
-    kDiagGetVersions  = 4,
-    kDiagGetCaps3D    = 5,
-    kDiagCreateDev    = 6,
-    kDiagFirstPresent = 7,
-    kDiagRefusal      = 8,
+enum UmdStageBit : UINT32 {
+    kStageOpen10Enter   = 0,
+    kStageOpen10_2Enter = 1,
+    kStageLoadFail      = 2,
+    kStageHostedOk      = 3,
+    kStageHostedFail    = 4,
+    kStageGetVersions   = 5,
+    kStageGetCaps3D     = 6,
+    kStageCreateDevIn   = 7,
+    kStageCreateDevOk   = 8,
+    kStageCreateDevFail = 9,
+    kStageFirstPresent  = 10,
 };
 
 struct UmdDiagPing {
@@ -48,17 +53,32 @@ struct UmdDiagPing {
     UINT32 Param2;
 };
 
-static void SendDiagPing(D3D10DDI_HRTADAPTER rtAdapter,
-                         PFND3DDDI_QUERYADAPTERINFOCB qaiCb,
-                         UINT32 evt, UINT32 p1, UINT32 p2)
+static void SendDiagStage(D3D10DDI_HRTADAPTER rtAdapter,
+                          PFND3DDDI_QUERYADAPTERINFOCB qaiCb,
+                          UINT32 stageBit)
 {
-    if (!qaiCb || !rtAdapter.handle) return;
-    UmdDiagPing ping = { kUmdDiagMagic, evt, p1, p2 };
+    if (!qaiCb || !rtAdapter.handle || stageBit >= 32u) return;
+    BYTE buf[0x1020];
     D3DDDICB_QUERYADAPTERINFO req;
     ZeroMemory(&req, sizeof(req));
-    req.pPrivateDriverData = &ping;
-    req.PrivateDriverDataSize = sizeof(ping);
+    req.pPrivateDriverData    = buf;
+    req.PrivateDriverDataSize = 0x1000u + stageBit;
     (void)qaiCb(rtAdapter.handle, &req);
+}
+
+static void SendDiagEscape(HANDLE hKmtAdapter,
+                           HANDLE hKmtDevice,
+                           PFND3DDDI_ESCAPECB escapeCb,
+                           UINT32 evt, UINT32 p1, UINT32 p2)
+{
+    if (!escapeCb || !hKmtAdapter) return;
+    UmdDiagPing ping = { kUmdDiagMagic, evt, p1, p2 };
+    D3DDDICB_ESCAPE esc;
+    ZeroMemory(&esc, sizeof(esc));
+    esc.hDevice               = hKmtDevice;
+    esc.pPrivateDriverData    = &ping;
+    esc.PrivateDriverDataSize = sizeof(ping);
+    (void)escapeCb(hKmtAdapter, &esc);
 }
 
 // ============================================================================
@@ -145,6 +165,8 @@ struct Device {
     D3D10DDI_DEVICEFUNCS hosted;
     DXGI_DDI_BASE_FUNCTIONS hosted_dxgi;
     const D3D10DDI_CORELAYER_DEVICECALLBACKS *um;
+    D3DDDI_DEVICECALLBACKS kt;
+    HANDLE hKmtDevice;
     D3D10DDI_HRTDEVICE hRTDevice;
     D3D10DDI_HRTCORELAYER hRTCoreLayer;
     UINT interface_version;
@@ -261,8 +283,8 @@ static void NotePresent(DXGI_DDI_HDEVICE hDevice, UINT kind)
         dh.pDrvPrivate = (void *)hDevice;
         Device *dev = DeviceOf(dh);
         if (dev && dev->adapter) {
-            SendDiagPing(dev->adapter->rt_adapter, dev->adapter->query_adapter_info,
-                         kDiagFirstPresent, kind, dev->interface_version);
+            SendDiagStage(dev->adapter->rt_adapter, dev->adapter->query_adapter_info, kStageFirstPresent);
+            SendDiagEscape(dev->adapter->rt_adapter.handle, dev->hKmtDevice, dev->kt.pfnEscapeCb, 7, kind, dev->interface_version);
         }
     }
 }
@@ -1100,7 +1122,7 @@ static HRESULT APIENTRY AdapterGetSupportedVersions(D3D10DDI_HADAPTER hAdapter, 
     HRESULT hr = a->hosted.pfnGetSupportedVersions(hAdapter, &hostedCount, nullptr);
     if (FAILED(hr)) return hr;
 
-    const UINT32 total = hostedCount + 2u; // + D3D11_1_DDI_SUPPORTED + D3DWDDM1_3_DDI_SUPPORTED
+    const UINT32 total = hostedCount + 1u; // + D3D11_1_DDI_SUPPORTED (proven Win11 DWM default)
     if (!versions) {
         *entries = total;
         return S_OK;
@@ -1110,13 +1132,12 @@ static HRESULT APIENTRY AdapterGetSupportedVersions(D3D10DDI_HADAPTER hAdapter, 
     UINT32 written = *entries;
     hr = a->hosted.pfnGetSupportedVersions(hAdapter, &written, versions);
     if (FAILED(hr)) return hr;
-    if (written != hostedCount || written + 2u > total) return E_UNEXPECTED;
+    if (written != hostedCount || written + 1u > total) return E_UNEXPECTED;
 
-    versions[written]     = D3D11_1_DDI_SUPPORTED;
-    versions[written + 1] = D3DWDDM1_3_DDI_SUPPORTED;
+    versions[written] = D3D11_1_DDI_SUPPORTED;
     *entries = total;
 
-    SendDiagPing(a->rt_adapter, a->query_adapter_info, kDiagGetVersions, hostedCount, total);
+    SendDiagStage(a->rt_adapter, a->query_adapter_info, kStageGetVersions);
     return S_OK;
 }
 
@@ -1145,7 +1166,7 @@ static HRESULT APIENTRY AdapterGetCaps(D3D10DDI_HADAPTER hAdapter, const D3D10_2
     case D3D11DDICAPS_3DPIPELINESUPPORT: {
         D3D11DDI_3DPIPELINESUPPORT_CAPS c;
         c.Caps = D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0);
-        SendDiagPing(a->rt_adapter, a->query_adapter_info, kDiagGetCaps3D, c.Caps, args->DataSize);
+        SendDiagStage(a->rt_adapter, a->query_adapter_info, kStageGetCaps3D);
         return WriteCaps(args, c);
     }
     case D3D11_1DDICAPS_D3D11_OPTIONS: {
@@ -1207,9 +1228,14 @@ static HRESULT APIENTRY AdapterCreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDI
     Adapter *a = AdapterOf(hAdapter);
     if (!a || !args) return E_INVALIDARG;
 
+    SendDiagStage(a->rt_adapter, a->query_adapter_info, kStageCreateDevIn);
+
     if (!IsFrontInterface(args->Interface)) {
         HRESULT hr = a->hosted.pfnCreateDevice(hAdapter, args);
-        SendDiagPing(a->rt_adapter, a->query_adapter_info, kDiagCreateDev, args->Interface, (UINT32)hr);
+        SendDiagStage(a->rt_adapter, a->query_adapter_info, SUCCEEDED(hr) ? kStageCreateDevOk : kStageCreateDevFail);
+        if (args->pKTCallbacks) {
+            SendDiagEscape(a->rt_adapter.handle, args->hRTDevice.handle, args->pKTCallbacks->pfnEscapeCb, 6, args->Interface, (UINT32)hr);
+        }
         return hr;
     }
 
@@ -1235,6 +1261,8 @@ static HRESULT APIENTRY AdapterCreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDI
     record->self              = record;
     record->adapter           = a;
     record->um                = args->pUMCallbacks;
+    if (args->pKTCallbacks) record->kt = *args->pKTCallbacks;
+    record->hKmtDevice        = args->hRTDevice.handle;
     record->hRTDevice         = args->hRTDevice;
     record->hRTCoreLayer      = args->hRTCoreLayer;
     record->interface_version = args->Interface;
@@ -1245,7 +1273,8 @@ static HRESULT APIENTRY AdapterCreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDI
     hostedArgs.pDeviceFuncs = &record->hosted;
 
     const HRESULT hr = a->hosted.pfnCreateDevice(hAdapter, &hostedArgs);
-    SendDiagPing(a->rt_adapter, a->query_adapter_info, kDiagCreateDev, args->Interface, (UINT32)hr);
+    SendDiagStage(a->rt_adapter, a->query_adapter_info, SUCCEEDED(hr) ? kStageCreateDevOk : kStageCreateDevFail);
+    SendDiagEscape(a->rt_adapter.handle, record->hKmtDevice, record->kt.pfnEscapeCb, 6, args->Interface, (UINT32)hr);
     if (FAILED(hr)) return hr;
 
     args->hDrvDevice            = hostedArgs.hDrvDevice;
@@ -1331,15 +1360,15 @@ extern "C" HRESULT APIENTRY OpenAdapter10(D3D10DDIARG_OPENADAPTER *args)
     if (!args) return E_INVALIDARG;
     PFND3DDDI_QUERYADAPTERINFOCB qai =
         args->pAdapterCallbacks ? args->pAdapterCallbacks->pfnQueryAdapterInfoCb : nullptr;
-    SendDiagPing(args->hRTAdapter, qai, kDiagOpenEnter, 10, args->Interface);
+    SendDiagStage(args->hRTAdapter, qai, kStageOpen10Enter);
 
     DWORD loadErr = 0;
     if (!LoadHostedD3d10(&loadErr) || !g_HostedOpen10) {
-        SendDiagPing(args->hRTAdapter, qai, kDiagLoadFail, 10, loadErr);
+        SendDiagStage(args->hRTAdapter, qai, kStageLoadFail);
         return E_FAIL;
     }
     HRESULT hr = g_HostedOpen10(args);
-    SendDiagPing(args->hRTAdapter, qai, kDiagOpenDone, 10, (UINT32)hr);
+    SendDiagStage(args->hRTAdapter, qai, SUCCEEDED(hr) ? kStageHostedOk : kStageHostedFail);
     return hr;
 }
 
@@ -1349,15 +1378,15 @@ extern "C" HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *args)
     if (!args) return E_INVALIDARG;
     PFND3DDDI_QUERYADAPTERINFOCB qai =
         args->pAdapterCallbacks ? args->pAdapterCallbacks->pfnQueryAdapterInfoCb : nullptr;
-    SendDiagPing(args->hRTAdapter, qai, kDiagOpenEnter, 11, args->Interface);
+    SendDiagStage(args->hRTAdapter, qai, kStageOpen10_2Enter);
 
     DWORD loadErr = 0;
     if (!LoadHostedD3d10(&loadErr) || !g_HostedOpen10_2) {
-        SendDiagPing(args->hRTAdapter, qai, kDiagLoadFail, 11, loadErr);
+        SendDiagStage(args->hRTAdapter, qai, kStageLoadFail);
         return E_FAIL;
     }
     HRESULT hr = g_HostedOpen10_2(args);
-    SendDiagPing(args->hRTAdapter, qai, kDiagOpenDone, 11, (UINT32)hr);
+    SendDiagStage(args->hRTAdapter, qai, SUCCEEDED(hr) ? kStageHostedOk : kStageHostedFail);
     if (SUCCEEDED(hr)) {
         (void)InstallFront(args);
     }

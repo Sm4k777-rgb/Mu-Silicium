@@ -68,7 +68,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo [5/6] Installing SantoniDisplay v2.0.7 + SantoniD3d11.dll + SantoniD3d10.dll + libgallium_wgl.dll...
+echo [5/6] Installing SantoniDisplay v2.0.8 + SantoniD3d11.dll + SantoniD3d10.dll + libgallium_wgl.dll...
 reg add "HKLM\SYSTEM\CurrentControlSet\Services\SantoniDisplay\Parameters" /v ForceKmdod /t REG_DWORD /d 1 /f >nul
 pnputil /add-driver "%~dp0SantoniDisplay.inf" /install
 if errorlevel 1 (
@@ -83,7 +83,7 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Services\SantoniDisplay\Parameters" /v Bo
 echo.
 echo ============================================================================
 echo  INSTALLATION COMPLETE!
-echo  1. REBOOT your Redmi 4X now so SantoniGpu v1.2.5 + WDDM 2.2 v2.0.7 + D3D11.1 start cleanly.
+echo  1. REBOOT your Redmi 4X now so SantoniGpu v1.2.5 + WDDM 2.2 v2.0.8 + D3D11.1 start cleanly.
 echo  2. After reboot check rounded corners, blur, Device Manager, Task Manager, dxdiag.
 echo  3. If anything fails 3 boots in a row, driver auto-falls back to safe KMDOD.
 echo ============================================================================
