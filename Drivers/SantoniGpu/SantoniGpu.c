@@ -15,7 +15,7 @@
 #include "SantoniGpu.h"
 
 #define SANTONI_GPU_TAG                 'uGpS'
-#define SANTONI_GPU_VERSION             0x00010201UL
+#define SANTONI_GPU_VERSION             0x00010202UL
 
 // Dynamic 4 KB SMMU IOVA window at L1[1] (0x40000000..0x7FFFFFFF = 1 GB = 262,144 pages)
 #define SANTONI_IOVA_WIN_BASE           0x40000000ULL
@@ -490,6 +490,16 @@ static BOOLEAN EnableCbcr(PUCHAR Gcc, ULONG Off)
     return FALSE;
 }
 
+static VOID DisableCbcr(PUCHAR Gcc, ULONG Off)
+{
+    ULONG v = Rd32(Gcc, Off);
+    Wr32(Gcc, Off, v & ~1UL);
+    for (ULONG i = 0; i < 1000; i++) {
+        if ((Rd32(Gcc, Off) & 0x80000000UL) != 0) break;
+        KeStallExecutionProcessor(5);
+    }
+}
+
 static VOID DisableGdsc(PUCHAR Gcc, ULONG GdscrOff, ULONG ClampOff)
 {
     if (ClampOff != 0) {
@@ -913,8 +923,12 @@ static BOOLEAN GpuProgramAndStartCp(PSANTONI_GPU_DEV G, BOOLEAN DoSwReset, BOOLE
     GpuWr(G,   REG_A5XX_CP_RB_CNTL,           UseNoUpdate ? GPU_RB_CNTL_NO_UPDATE : GPU_RB_CNTL_BASE);
     GpuWr64(G, REG_A5XX_CP_RB_RPTR_ADDR_LO,   G->MemPtrsPa);
 
+    // CRITICAL: Keep RBBM_INT_0_MASK = 0! ACPI\SANT0505 connects level-triggered GSIV 65
+    // to SantoniDisplay.sys (WDDM 2.2), so any unmasked A5xx interrupt would fire an
+    // infinite level-triggered DIRQL IRQ storm -> DPC_WATCHDOG_VIOLATION!
+    // RBBM_INT_0_STATUS still latches all status bits for diagnostics even when masked.
     GpuWr(G, REG_A5XX_RBBM_INT_CLEAR_CMD, 0xFFFFFFFFUL);
-    GpuWr(G, REG_A5XX_RBBM_INT_0_MASK,    A5XX_INT_MASK_DIAG);
+    GpuWr(G, REG_A5XX_RBBM_INT_0_MASK,    0UL);
 
     G->Info.CpCyclesBefore = GpuRd(G, REG_A5XX_RBBM_PERFCTR_CP_0_LO);
 
@@ -977,8 +991,12 @@ static VOID GpuBringUp(PSANTONI_GPU_DEV G)
 
     BOOLEAN CxOk = EnableGdsc(G->GccBase, GCC_OXILI_CX_GDSCR, 0);
     // Warm-restart safety: if GX_GDSC is already powered on (e.g. sc stop + sc start),
-    // cleanly power-cycle GX_GDSC so CP PFP/ME/RB start from an exact cold-boot state!
+    // cleanly gate GX clocks and power-cycle GX_GDSC so CP PFP/ME/RB start from cold state!
     if ((Rd32(G->GccBase, GCC_OXILI_GX_GDSCR) & 0x80000000UL) != 0) {
+        DisableCbcr(G->GccBase, GCC_OXILI_GFX3D_CBCR);
+        DisableCbcr(G->GccBase, GCC_OXILI_GMEM_CBCR);
+        DisableCbcr(G->GccBase, GCC_OXILI_TIMER_CBCR);
+        DisableCbcr(G->GccBase, GCC_OXILI_AHB_CBCR);
         DisableGdsc(G->GccBase, GCC_OXILI_GX_GDSCR, GCC_OXILI_CLAMP_IO_CTRL);
     }
     BOOLEAN GxOk = EnableGdsc(G->GccBase, GCC_OXILI_GX_GDSCR, GCC_OXILI_CLAMP_IO_CTRL);
@@ -1586,6 +1604,8 @@ static VOID GpuUnload(PDRIVER_OBJECT Drv)
     if (G) {
         for (ULONG i = 0; i < MAX_GPU_BOS; i++) FreeBoSlot(G, &G->Bos[i], FALSE);
         if (G->GpuBase && G->Info.Stage >= 5) {
+            GpuWr(G, REG_A5XX_RBBM_INT_0_MASK, 0UL);
+            GpuWr(G, REG_A5XX_RBBM_INT_CLEAR_CMD, 0xFFFFFFFFUL);
             GpuWr(G, REG_A5XX_CP_PFP_ME_CNTL, 0x3UL);
             GpuWr(G, REG_A5XX_VBIF_XIN_HALT_CTRL0, 0x7UL);
             for (ULONG i = 0; i < 1000; i++) {
